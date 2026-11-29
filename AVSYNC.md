@@ -23,7 +23,7 @@ Contents:
 13. [Tracing](#tracing) — the `-t` / `TRACE` gate in front of the diagnostics below
 14. [Diagnostic log](#diagnostic-log) — reading the `sync` line, tuning the baseline
 15. [Stream-start trace](#stream-start-trace) — the `trace +Nms` timeline of a switch
-16. [Constants](#constants) — the values that shape observable behaviour, and the naming rules
+16. [Constants](#constants) — the values that shape observable behavior, and the naming rules
 
 ## Problem
 
@@ -75,9 +75,9 @@ Three invariants:
 
 1. **Audio is master.** `cAudioProcessor::GetClock()` returns the PTS at the DAC
    output: `playbackPts + (now − lastClockUpdateMs) × 90`. `playbackPts` is
-   republished on every ALSA write as `endPts − snd_pcm_delay()` (i.e. per
-   decoded packet, much faster than the ~25 ms ALSA period); the wall-clock
-   age-extrapolation fills the gaps between writes, so reads stay smooth to ~1 ms.
+   republished on every ALSA write (one decoded frame or IEC61937 burst) as
+   `endPts − snd_pcm_delay()`; the wall-clock age-extrapolation fills the gaps
+   between writes, so reads stay smooth to ~1 ms.
    A seqlock makes the read lock-free. `GetClock()` returns `AV_NOPTS_VALUE`
    while the DAC is not running (below its start threshold `snd_pcm_delay()`
    only counts queued frames, so a clock would advance through audio nobody
@@ -88,15 +88,15 @@ Three invariants:
    - **`Clear()`** (seek / channel change): `snd_pcm_drop`+`prepare`, drain the
      packet queue, and `ResetPlaybackClock()` — `GetClock()` goes NOPTS and the
      decoder freeruns until audio re-anchors.
-   - **`DropOutput()`** (Mute / SetTrickSpeed): `snd_pcm_drop`+`prepare`
+   - **`DropOutput()`** (`Mute()` / `TrickSpeed()`): `snd_pcm_drop`+`prepare`
      and drain the packet queue, but **keep** `playbackPts` — the clock stays
      valid until the next write, so the decoder is not thrown into freerun.
      That write finds the DAC stopped and publishes NOPTS: the picture holds
      until sound is audible again, then re-anchors on the real DAC position.
    - **`PauseOutput()`** / **`ResumeOutput()`** (Freeze / Play): lose nothing.
      The players resume from their read position, so the ring (~800 ms) and the
-     packet queue are part of the stream — dropping them anchored the first
-     write after `Play()` ~1 s ahead and the presenter cut that much video.
+     packet queue are part of the stream: dropping them would anchor the first
+     write after `Play()` ~1 s ahead, and the presenter would cut that much video.
      `snd_pcm_pause` keeps the ring, the worker stops popping, and `GetClock()`
      is **pinned** at the DAC position; `Play()` restarts both where they
      stopped. A packet already popped finishes first (in a paused ring it would
@@ -106,8 +106,9 @@ Three invariants:
      `DropOutput()` ends the pause (the pin stays until the next write), while
      `Mute()` leaves a paused output alone.
 
-   The audio thread also auto-resets the clock on any decoded-PTS jump > 5 s
-   (channel switch, seek, wrap), so paths that bypass `Clear()` still re-anchor.
+   The audio thread also auto-resets the clock when a packet's PTS jumps > 5 s
+   from the end of the written audio (channel switch, seek, wrap), so paths that
+   bypass `Clear()` still re-anchor.
    Volume 0 writes digital silence (zeroed PCM / zeroed IEC61937 burst) rather
    than stopping ALSA, so the master clock keeps advancing while muted.
 
@@ -122,14 +123,16 @@ Three invariants:
    The reopen is one-shot per layout change — passthrough is never affected (its
    IEC61937 carrier is fixed by the stream and the sink, never by a decoded layout).
 
-   Audio-only replay EOF is a deliberate exception to "keep the clock advancing":
-   VDR core ends a replay only when `GetSTC()` reaches the last frame or stalls
-   for 3 s (`StuckAtEof`), and with no video the STC *is* this audio clock. At EOF
+   Audio-only replay EOF before VDR API 30014 (no `cDevice::Drain()`) is a
+   deliberate exception to "keep the clock advancing": VDR core then ends a
+   replay only when `GetSTC()` reaches the last frame or stalls for 3 s
+   (`StuckAtEof`), and with no video the STC *is* this audio clock. At EOF
    `cDvbPlayer` continuously re-pushes the last PES to flush the device, so
    decoding those repeats would keep the DAC clock advancing forever and radio
    replay would never auto-stop. `PlayAudio()` drops the re-delivered PES by exact
    repeated PTS (best-effort; baseline reset on every timeline boundary) so
-   `GetClock()` ages stale and VDR ends the replay itself.
+   `GetClock()` ages stale and VDR ends the replay itself. From API 30014 on,
+   `Drain()` ends it instead (see [End of stream](#end-of-stream)).
 
 2. **Audio is never *adaptively* resampled.** No `swr_set_compensation`, no software PLL.
    The PCM path may do fixed format/channel/rate conversion to the negotiated ALSA format
@@ -137,10 +140,11 @@ Three invariants:
    adapts over time. This keeps the system stateless across channel switches and avoids the
    feedback-loop instabilities of a software audio PLL.
 
-3. **Video is producer-paced to the display rate.** When post-deinterlace output
-   rate differs from the display rate (rational test
-   `outputRateNum ≠ displayHz × outputRateDen`, for any ratio), the filter graph
-   appends `fps=<displayHz>`. The node buffers up/down so the *decoder* consumes
+3. **Video is producer-paced to the display rate.** When the post-deinterlace
+   output rate differs from the display rate by more than
+   `FILTER_RATE_MATCH_TOLERANCE_PPM` (0.2 %, so a 59.94 fps source on a 60 Hz mode
+   counts as matched), the filter graph appends `fps=<display rate>`. The node
+   buffers up/down so the *decoder* consumes
    source at real time; without it the decoder is paced only by `SubmitFrame`'s
    VSync backpressure (= display rate) and drifts (60→50 consumes source at 83%,
    24→50 at 208%). Audio-clocked paths would eventually correct that drift via
@@ -156,7 +160,7 @@ Three invariants:
 ## Decode / present decouple
 
 Decode and presentation run on **two threads** so a slow VPP step never stalls
-the screen. A 4K interlaced → 2160p upscale can spike to ~80 ms — far past the
+the screen. A VPP upscale to 2160p can spike to ~80 ms — far past the
 20 ms frame period — and SW decoders (libdav1d) add their own per-frame variance.
 If the thread filtering the next frame also had to submit the current one on
 time, that spike would surface as a dropped frame.
@@ -197,7 +201,7 @@ lock handshake. A single atomic `clearEpoch` is the generation counter:
 
 - `Clear()`, `FlushForSeek()`, `SetTrickSpeed()` on a trick generation boundary
   other than slow-forward entry, and the deferred trick-exit
-  (`ResolvePendingTrickExit`) bump `clearEpoch`.
+  (`PerformTrickExit`) bump `clearEpoch`.
 - The decode thread stamps each frame's `producedEpoch` from `clearEpoch` while
   holding `codecMutex` for the producing decode, so the stamp is correct
   per-frame regardless of when the handoff happens.
@@ -318,19 +322,21 @@ sustained drift; the time constant is `1 / α` samples (~1 s @ 50 fps). Two phas
    step would round to 0).
 
 `ResetSmoothedDelta()` clears warmup, EMA, residual, hard-debounce counters, and
-catch-up state in one call. Called on channel switch, hard-behind, catch-up exit,
-and `WaitForAudioCatchUp`.
+catch-up state in one call. Called on every flush (channel switch, seek) and trick
+exit, on each freerun or no-clock frame, and after hard-behind, soft-behind,
+catch-up exit and `WaitForAudioCatchUp`.
 
 **Fast-start seed.** A `FlushForSeek()` (same stream, same pipeline) carries the
 pre-seek converged delta across the flush as `seekHintDelta90k` and seeds the EMA
 from it on the first post-seek frame, skipping the 50-sample warmup. The
 GPU-vs-audio offset is a property of the pipeline (decode + VPP + KMS latency vs.
 ALSA hw_ptr), not the playback position, so the pre-seek steady state is the right
-seed and the right catch-up exit target. The hint is captured as the
-*pre-correction* `stableDelta90k` (a sleep's predictive EMA bump makes the live
-value transient during recovery), clamped into the soft corridor, and ages out
-after one cooldown (5 s). Plain `Clear()` (content boundary) drops the
-hint — different content can have different decode latency.
+seed and the right catch-up exit target. The hint prefers the *pre-correction*
+`stableDelta90k` snapshot (a sleep's predictive EMA bump makes the live value
+transient during recovery) while it is younger than one cooldown (5 s), else the
+live `smoothedDelta90k`, and is clamped into the soft corridor. Plain `Clear()`
+(content boundary) drops the hint — different content can have different decode
+latency.
 
 ## Correction regimes
 
@@ -375,15 +381,15 @@ before another soft event can fire.
 | -------------------------------------- | ------ |
 | `rawDelta < −HARD_THRESHOLD` (−200 ms) | Drop `N = round(\|rawDelta\|/frameDur)` frames, reset EMA |
 | `rawDelta > +HARD_THRESHOLD`, replay   | `WaitForAudioCatchUp()` blocks (≤ 5 s) until audio reaches the head, then submit; reset EMA, arm cooldown |
-| `rawDelta > +HARD_THRESHOLD`, live     | One sleep ≤ `HARD_AHEAD_MAX_MS = 500 ms`, submit; `EMA −= measured`, arm cooldown |
+| `rawDelta > +HARD_THRESHOLD`, live     | One sleep of `min(rawDelta, HARD_AHEAD_MAX_MS = 500 ms) + frameDur`, submit; `EMA −= measured`, arm cooldown |
 
 Both directions are **2-sample debounced** (`hardAheadDebounce`,
 `hardBehindDebounce`): a single over-threshold sample submits unpaced and waits
 for the next to confirm. A real PCR discontinuity shifts `pts` for every
 subsequent frame, so the counter reaches 2 within one frame period and the
 correction still fires within ~20 ms. Isolated outliers (`snd_pcm_delay`
-quantization, scheduler hiccups, the `GetClock()` load-pair race) clear on the
-next sample and never trigger a 500 ms freeze.
+quantization, scheduler hiccups) clear on the next sample and never trigger a
+500 ms freeze.
 
 The live hard-ahead path exists because the soft corridor caps at ~40 ms/s and a
 marginal transponder can drift faster. A single ≤ 500 ms glitch back into the
@@ -399,7 +405,7 @@ Three entry conditions, one exit (`rawDelta > −CORRIDOR`):
 | ---------- | ------------------------------------------------------------- | -------- |
 | spike      | `rawDelta < −2 × HARD_THRESHOLD` (−400 ms)                    | Catastrophic backlog (cold start, post-seek, multi-second decoder stall) |
 | warmup     | `!smoothedDeltaValid && rawDelta < −2 × CORRIDOR` (−100 ms)   | Stale pre-roll backlog about to poison the EMA seed |
-| sustained  | `smoothedDeltaValid && smoothedDelta < −2 × CORRIDOR` (−100 ms) | Replay queue lag soft-behind can't clear within its cooldown |
+| sustained  | `smoothedDeltaValid && smoothedDelta90k < −2 × CORRIDOR` (−100 ms) | Replay queue lag soft-behind can't clear within its cooldown |
 
 While `catchingUp`, every incoming frame is dropped silently — no per-event log,
 no EMA churn, no cooldown arm — until `rawDelta` rises above `−CORRIDOR`. Two log
@@ -411,13 +417,13 @@ vaapivideo/decoder: catch-up entered (sustained) avg=-118ms raw=-2738ms
 vaapivideo/decoder: catch-up complete dropped=143 wall=314ms exit-raw=-38ms follow-up=4 (target=+10ms)
 ```
 
-The `sustained` entry additionally carries the `avg=<smoothedDelta>ms` that
-triggered it; `spike` / `warmup` print `raw=` only.
+The `sustained` entry additionally carries the `avg=` (EMA) that triggered it;
+`spike` / `warmup` print `raw=` only.
 
-When catch-up *cycles* (e.g. a VVC SW decode that can't sustain real time), those
-lines are throttled to one per 2 s; suppressed cycles fold into a periodic
-`catch-up cycling sustained: …` line every 10 s, with a final `catch-up cycling
-settled: …` when it stops.
+When catch-up *cycles* (e.g. a VVC SW decode that can't sustain real time), an
+entry within 2 s of the previous one is not logged; suppressed cycles fold into a
+periodic `catch-up cycling sustained: …` line every 10 s, and the run's total
+`catch-up cycling settled: …` line precedes the next isolated entry.
 
 The entry (−100 ms) and exit (−50 ms) thresholds give `CORRIDOR` of hysteresis.
 The exit at `−CORRIDOR` is also the **highest threshold guaranteed reachable**:
@@ -433,7 +439,7 @@ On exit the EMA is reset, the exiting frame is submitted normally, and a small
 past the clock (or to the seek hint) — but only when `jitterBuf` holds enough
 cached frames to satisfy it cheaply. On a drained marginal-VPP pipeline each
 follow-up drop would wait a full VPP cycle and never gain ground, so it is skipped
-there. `SkipStaleJitterFrames()` also lifts its "keep ≥ 1" guard while catching
+there. `DropStaleJitterFrames()` also lifts its "keep ≥ 1" guard while catching
 up, since the kept frame would be dropped next iteration anyway.
 
 The **warmup entry** is the post-`Clear()` safety net: if the input queue still
@@ -445,11 +451,13 @@ silently before they reach the accumulator.
 
 The sync gate is bypassed (frame submitted unpaced) in:
 
-- Trick mode (`SubmitTrickFrame()` paces via its own timer; audio is muted).
+- Trick mode (`SubmitTrickFrame()` paces via its own timer; audio is dropped).
+- Still picture (`StillPicture()`): no clock to align a lone picture on.
 - Freerun window after `Clear()`, trick exit, or `NotifyAudioChange()`.
-- Radio mode / NOPTS frame (no audio processor or no PTS to align on).
-- Audio not yet running (`GetClock()` is NOPTS until the DAC starts, i.e. until
-  the ring holds `AUDIO_ALSA_START_MS`).
+- No audio processor or a NOPTS frame (nothing to align on).
+- No audio clock: `GetClock()` is NOPTS until the DAC starts (the ring holds
+  `AUDIO_ALSA_START_MS`), on a stream without audio, and once the clock is stale;
+  the frame goes out as `no-clock freerun` once the drain's no-clock hold allows.
 
 ## Jitter buffer (unified drain)
 
@@ -461,7 +469,7 @@ thread**: each iteration splices `handoffQueue` into the private `jitterBuf`
 splice: handoffQueue → jitterBuf      (drop frames with producedEpoch < presentEpoch)
 front-purge: drop jitterBuf heads with producedEpoch < presentEpoch
 runaway guard: if jitterBuf > RESERVE_CAPACITY, drop oldest down to cap
-SkipStaleJitterFrames(): bulk-drop heads more than HARD_THRESHOLD behind clock (not paused, not in trick)
+DropStaleJitterFrames(): bulk-drop heads more than HARD_THRESHOLD behind clock (not paused, not in trick)
 loop:
   if devicePaused and not head.stillPicture:    break                     // Freeze: hold, clock pinned
   if trick || freerun || pendingDrops || !ap:   SyncAndSubmitFrame(head)  // due-gate bypassed
@@ -471,7 +479,7 @@ loop:
       hold ≤ NO_CLOCK_HOLD_MS once audio was queued since the Clear() (escape if jitterBuf
       near cap), else no-clock freerun submit
   dueIn = headPts − clock − latency
-  wake  = PresentWakeThreshold90k()             // frameDur if prerender empty (pre-fill), else halfFrame
+  wake  = GetPresentWakeThreshold90k()          // frameDur if prerender empty (pre-fill), else halfFrame
   if dueIn > wake:
       if dueIn > FUTURE_MAX:   drop head; continue                        // PTS discontinuity
       else:                    break                                       // hold (still frame) until due
@@ -494,7 +502,7 @@ Guards against startup / re-anchor / pause stalls:
 
 - **No-clock hold (`DECODER_NO_CLOCK_HOLD_MS = 1.5 s`).** While `GetClock()` is
   NOPTS (audio priming after `Clear()` / seek) the drain *holds* a non-empty
-  `jitterBuf` rather than freerunning pre-anchor video at VSync rate — which would
+  `jitterBuf` rather than free-running pre-anchor video at VSync rate — which would
   land the head far ahead the moment audio anchors. A near-cap escape submits
   anyway if `jitterBuf` approaches `RESERVE_CAPACITY`, so a fast HW decoder can't
   overflow waiting for an anchor that never comes (audio that fails to start). This covers
@@ -509,7 +517,7 @@ Guards against startup / re-anchor / pause stalls:
 
 - **`RESERVE_CAPACITY` (`DECODER_RESERVE_CAPACITY = 64`, ~1.3 s @ 50 fps).**
   Drop-oldest runaway guard for the case the gates above miss
-  (`SkipStaleJitterFrames` only drops heads *behind* the clock, so PTS marching
+  (`DropStaleJitterFrames` only drops heads *behind* the clock, so PTS marching
   ahead with a valid clock could grow `jitterBuf` unbounded). Drop-oldest keeps
   the closest-to-due tail. The same cap bounds each stage of the reserve: the
   decode thread drop-oldest-trims `handoffQueue` if the present thread stalls past
@@ -528,8 +536,8 @@ not VDR's paused flag: VDR starts slow motion from a pause without `Play()`
 which must stop the picture — trick play included.
 
 The **pre-fill bypass** releases the head up to `frameDur / 2` early when the
-display prerender queue is empty (`PresentWakeThreshold90k()` returns `frameDur`
-instead of `halfFrame`), keeping `PendingDepth()` at 1–2 instead of 0–1. The
+display prerender queue is empty (`GetPresentWakeThreshold90k()` returns `frameDur`
+instead of `halfFrame`), keeping `GetPendingDepth()` at 1–2 instead of 0–1. The
 total prefill window is therefore one `frameDur` — the decoder never runs more
 than one frame ahead of strict-due. This absorbs audio-clock vs. VSync phase drift
 that would otherwise tick the underrun counter on a healthy stream.
@@ -543,8 +551,10 @@ The due check is bypassed for:
   one unpaced frame until the clock syncs.
 - **`pendingDrops`** from a soft- or hard-behind burst — one drop per drain
   iteration until exhausted.
+- **Trick frames and still pictures** — `SubmitTrickFrame()` paces the former,
+  the latter is shown unsynced.
 
-`SkipStaleJitterFrames()` runs at the top of every drain pass and bulk-drops
+`DropStaleJitterFrames()` runs at the top of every drain pass and bulk-drops
 heads more than `HARD_THRESHOLD` (200 ms) behind the clock — cheaper than routing
 each through catch-up.
 
@@ -569,13 +579,15 @@ gate's release rate.
 
 ### Audio packet queue (`aq`)
 
-`aq` is the FIFO between `Decode()` and the audio thread. Its healthy depth
-depends on the input path:
+`aq` is the FIFO between `EnqueueData()` / `EnqueuePacket()` and the audio
+thread. Its healthy depth depends on the input path:
 
-- **Live / PES replay** — packets arrive at real time and the thread decodes and
-  writes them immediately, so `aq` drains almost instantly and sits at **0**. A
-  persistently non-zero `aq` here means the audio decoder is falling behind real
-  time (CPU contention, ALSA write stall).
+- **Live** — packets arrive at real time and the thread decodes and writes them
+  immediately, so `aq` drains almost instantly and sits at **0**. A persistently
+  non-zero `aq` here means the audio decoder is falling behind real time (CPU
+  contention, ALSA write stall).
+- **dvbplayer replay** — the feed is held back once `aq` reaches
+  `AUDIO_QUEUE_HIGHWATER` (10), so it stays near or below that.
 - **Mediaplayer** — the single-cursor demux reads the file far faster than real
   time until the audio feed gate stops it, and the audio thread blocks in the
   ALSA write once the ring is full, so `aq` sits **pegged at
@@ -595,33 +607,32 @@ sawtooths with the arrival granularity, because a DVB audio PES is not one frame
 but up to eight: 4608-byte MP2 payloads carry 192 ms, 7680-byte AC-3 payloads
 160 ms, and each arrives one period after the last.
 
-So the cushion has to clear one PES period plus arrival jitter. With the earlier
-`bufferSize / 3` threshold (133 ms) it did not: measured on satip, the ring peaked
-at 144 ms and grazed **8–19 ms** on every PES cycle, and a single late payload
-underran it — `snd_pcm_writei` returned `-EPIPE`, `snd_pcm_recover()` re-prepared,
-and the DAC then stayed silent until the threshold refilled. Audibly: sound
-starts, drops out briefly ~0.5–1 s into the channel switch, and resumes. Nothing
-logged it, because the recovery was silent; it was only visible as `state: XRUN`
-in `/proc/asound/card*/pcm*p/sub*/status`. That recovery now logs (rate-limited),
-and at 300 ms the same measurement gives min 206–226 ms, avg 313–320 ms, no xruns.
+So the cushion has to clear one PES period plus arrival jitter. A 133 ms start
+threshold does not: the level grazes **8–19 ms** on every PES cycle, and a
+single late payload underruns it — `snd_pcm_writei` returns `-EPIPE`,
+`snd_pcm_recover()` re-prepares, and the DAC stays silent until the threshold
+refills. Audibly: sound starts, drops out briefly ~0.5–1 s into the channel
+switch, and resumes. The recovery logs (rate-limited); otherwise it is visible
+only as `state: XRUN` in `/proc/asound/card*/pcm*p/sub*/status`. At 300 ms the
+level stays above ~200 ms.
 
-The cost is paid once per stream start: the DAC starts ~150 ms later, and A/V lock
-follows ~190 ms later, since the video waits for an audio clock that is now
-anchored further back. Volume changes also take up to one ring fill to become
-audible (mute does not — `DropOutput()` drops the ring).
+The cost is paid once per stream start: against 133 ms the DAC starts ~150 ms
+later, and A/V lock follows about as much later, since the video waits for an
+audio clock anchored further back. Volume changes also take up to one ring fill to become audible
+(mute does not — `DropOutput()` drops the ring).
 
 ## Display prerender
 
 `SyncAndSubmitFrame` hands the chosen frame to `cVaapiDisplay::SubmitFrame`, which
 pushes onto `pendingFrames` (a `std::deque`, depth `DISPLAY_PRERENDER_CAPACITY = 8`).
 The display thread pops one per VSync, maps via VAAPI→PRIME, and commits via DRM
-atomic. `SubmitFrame` **blocks** when all slots are full — this VSync backpressure
+atomic. `SubmitFrame` **blocks** (up to 100 ms) when all slots are full — this VSync backpressure
 paces the present thread (and through the handoff, the decoder) to the display
 refresh rate.
 
 This is the **shallow, per-frame** cushion, distinct from the deeper decode-ahead
 reserve upstream. The 8-slot depth (= 160 ms @ 50 fps) absorbs a single UHD VPP /
-memory-bandwidth spike (~80 ms observed on 1280×720 → 3840×2160 upscale) plus
+memory-bandwidth spike (~80 ms on a 720p → 2160p upscale) plus
 SW-decoder per-frame variance (libdav1d 1080p50 spikes 30–40 ms on complex frames)
 without draining the cache. FHD HW paths never fill past 1–2 slots. The whole
 pipeline is delayed in lockstep with audio, not just video, so the extra slots do
@@ -643,7 +654,7 @@ State carried across iterations:
   commit.
 
 Per re-present (only when `lastFrameCommitMs != 0` and outside trick / sync-sleep /
-warmup grace):
+pause / warmup grace):
 
 1. Anchor `gapStartMs = nowMs` if it's `0`.
 2. `currentGapMs = nowMs − gapStartMs`.
@@ -653,22 +664,23 @@ warmup grace):
 4. Else (gap ≥ 10 s): treat as paused / stopped, clear `peakGapMs`, leave
    `gapStartMs` so a long pause doesn't re-anchor every iteration.
 
-`thresholdMs = (DISPLAY_PRERENDER_CAPACITY + 2) × vsyncMs` — at 50 Hz that's
-`10 × 20 ms = 200 ms`. The `+2` gives one VSync of natural prerender absorption
+`thresholdMs = DISPLAY_UNDERRUN_THRESHOLD_VSYNCS × vsyncMs`
+(`DISPLAY_PRERENDER_CAPACITY + 2` VSyncs) — at 50 Hz that's `10 × 20 ms = 200 ms`. The `+2` gives one VSync of natural prerender absorption
 plus one so a single hiccup doesn't trip. On the next fresh commit, if
 `peakGapMs ≥ thresholdMs` the recovery line `queue refilled after Nms; total=M`
 reports the peak; then `gapStartMs`/`peakGapMs` reset.
 
-Onset is rate-limited to once per 2 s. `isClearing`,
-`inTrick`, `inSyncSleep`, and `inPause` (device frozen) each force `gapStartMs = 0`
-so a deliberate hard-ahead sleep (≤ 500 ms), trick hold, or pause does not surface
-its own duration as a fake underrun. A 200 ms watchdog
-force-clears `isFlipPending` if the kernel swallows the page-flip event.
+Onset is rate-limited to once per 2 s. `isClearing`, `inTrick`, `inSyncSleep`,
+`inPause` (device frozen) and a display mode change each force `gapStartMs = 0`
+so a deliberate sync sleep (hard-ahead, `WaitForAudioCatchUp()`), trick hold,
+pause or mode switch does not surface its own duration as a fake underrun. A
+200 ms watchdog force-clears `isFlipPending` if the kernel swallows the page-flip
+event.
 
 ### Warmup grace
 
-A 3 s grace suppresses the underrun gate after the
-decoder resumes from idle. Armed on a fresh commit when:
+A 3 s grace suppresses the underrun gate after the decoder resumes from idle.
+Armed by every display mode change, and on a fresh commit when:
 
 - `lastFrameCommitMs == 0` (post-`Clear()` reset), OR
 - `nowMs − lastFrameCommitMs` > 500 ms (idle resume where
@@ -695,9 +707,9 @@ grace — it does **not** gate the underrun log (the 10 s idle limit above does)
 | Slow-forward entry (from pause)  | unchanged         | unchanged | reserve and filter graph kept: VDR reads on where the pause stopped and never resends it; paced by PTS distance × slowdown, so the reserve's field-rate frames and later ones run at one speed |
 | Trick exit → normal (`Play`)     | reset             | unchanged | reserve purged (epoch bump); freerun armed |
 | Pause / resume (`Freeze`/`Play`) | unchanged         | unchanged | held (drain stops, slow motion included: VDR pauses it with a bare `Freeze()`); packet queues and ALSA ring kept, clock pinned; resume continues gapless; a trick from the pause drops the audio and ends the hold |
-| Audio codec / track change       | unchanged         | unchanged | preserved; freerun armed |
+| Audio codec / track change       | reset (by the freerun frame) | unchanged | preserved; freerun armed |
 | PCM channel-layout change        | unchanged         | unchanged | preserved; ALSA reopens, clock re-anchors (brief NOPTS) |
-| Mediaplayer seek                 | reset             | unchanged | flushed; freerun armed; filter graph **preserved** |
+| Mediaplayer seek                 | reset, seeded from the hint | unchanged | flushed; freerun armed; filter graph **preserved** |
 | Mediaplayer trick entry/exit     | reset             | unchanged | flushed + re-anchored at the shown position (same `FlushForSeek` path as a seek) |
 | Mediaplayer playlist advance     | reset (on reopen) | unchanged | flushed; freerun armed; filter graph rebuilt |
 
@@ -717,45 +729,48 @@ benefit (`FlushForSeek` rebuilds the filter only when the active chain contains 
 `fps` node, which can't survive a seek-sized PTS jump). Entry open/close uses the
 heavier `ClearForMediaPlayer()`, which rebuilds the filter (codec params may differ
 at the next entry). Playlist advance closes the current `cVaapiMediaSource` and
-opens the next; `OpenCodecWithInfo()` performs a full teardown when codecId /
-extradata differ.
+opens the next; `OpenCodecWithInfo()` performs a full teardown when the codec,
+its HW/SW backend or the extradata differ.
 
 Mediaplayer **trick transitions** ride the same seek path: every entry and exit
 re-anchors at the shown position via `SeekToMs()`. This is mandatory — the
-decoder purges its decoded reserve on trick exits and fast/reverse entries
-(`clearEpoch` bump in `SetTrickSpeed`), so continuing from the demux cursor would
-jump the reserve depth ahead of what the viewer saw. The re-anchor flags the re-fed
-preroll with `AV_PKT_FLAG_DISCARD` like every seek (see Architecture above);
-fast-forward entry disarms that window, since its start frame is the keyframe
-at/below the anchor.
+decoder purges its decoded reserve on trick exits and fast/reverse entries (the
+`clearEpoch` bump in `SetTrickSpeed()` / `PerformTrickExit()`), so continuing
+from the demux cursor would jump the reserve depth ahead of what the viewer saw,
+and the pre-trick audio queue must never play into a trick. The re-anchor flags
+the re-fed preroll with `AV_PKT_FLAG_DISCARD` like every seek (see Architecture
+above); fast-forward entry disarms that window, since its start frame is the
+keyframe at/below the anchor.
 Fast/slow reverse feeds isolated keyframes by stepping `av_seek_frame` backward
-(there is no VDR index file), paced through `HasFeedSpace()` exactly like the
-PES trick path. No audio or subtitle packets are fed during any trick mode —
-the lookahead throttle returns NOPTS outside normal play for the same reason.
+(there is no VDR index file), paced through `IsMediaPlayerTrickReady()` (trick
+timer plus the one-deep trick queue, as on the PES trick path). No audio or
+subtitle packets are fed during any trick mode — `GetLookahead90k()` returns
+NOPTS outside normal play for the same reason.
 Two exceptions to the uniform re-anchor: exits immediately followed by another
 repositioning command (jump keys, playlist advance, audio-track switch) skip it
 — that command's own seek/reopen re-anchors, and the Exit seek would only
-double the flush (`LeaveTrickWithoutReanchor`) — and a **failed** transition
-seek fails closed: the player leaves trick mode (`AbortTrick`) rather than
-running a trick on the wrong timeline or retrying a reverse seek forever.
+double the flush (`LeaveTrickWithoutReanchor`) — and a **failed** fast-forward or
+reverse entry seek (or reverse step seek) fails closed: the player leaves trick
+mode (`AbortTrick`) rather than running a trick on the wrong timeline or retrying
+a reverse seek forever. A failed exit seek continues from the demux cursor.
 
 ## Stream start
 
 What a viewer waits for after a zap is, in order: the tuner / stream join
-(outside the plugin — ~1.7 s SAT>IP on the test rig, a multicast join or HTTP
-connect on IPTV), the next keyframe (a random position inside the GOP), the
-pipeline's own startup cost, and finally the moment picture and sound run
-together. The plugin's share is kept to a few tens of milliseconds by three
-rules in `cVaapiDevice::PlayVideo` / `PlayAudio`:
+(outside the plugin — a SAT>IP or multicast join, an HTTP connect on IPTV), the
+next keyframe (a random position inside the GOP), the pipeline's own startup
+cost, and finally the moment picture and sound run together. The plugin's
+share is kept to a few tens of milliseconds by the rules below in
+`cVaapiDevice::PlayVideo` / `PlayAudio`:
 
 - **The first keyframe PES opens the codec, unconditionally.** `DetectVideoCodec`
   only fires on a parameter-set-bearing keyframe PES, so whatever it accepts is
-  the first decodable picture of the new stream. An earlier "same codec as the
-  previous channel → wait for a second detection" guard could only confirm on
-  the *next* keyframe, i.e. it threw away the first one and cost a full GOP on
-  every same-codec switch (0.6–0.9 s on DVB, several seconds on long-GOP IPTV)
-  — the dominant reason video trailed audio after a zap. The old-channel PES
-  residue it guarded against cannot occur with VDR 2.x transfer mode (the old
+  the first decodable picture of the new stream. A "same codec as the previous
+  channel → wait for a second detection" guard could only confirm on the *next*
+  keyframe: it would throw away the first one and cost a full GOP on every
+  same-codec switch (0.6–0.9 s on DVB, several seconds on long-GOP IPTV), leaving
+  video trailing audio after each zap. The old-channel PES residue such a guard
+  would catch cannot occur with VDR 2.x transfer mode (the old
   player is detached and `PlayTs(NULL)` resets the TS→PES assemblers before the
   tuner is re-pointed; the new player attaches only after the new receiver
   exists; the dvb/satip/iptv devices clear their TS rings in `OpenDvr()`).
@@ -798,9 +813,8 @@ rules in `cVaapiDevice::PlayVideo` / `PlayAudio`:
   the plugin's handler runs — and `cAudioProcessor::Clear()` in it can block tens
   of milliseconds on the ALSA mutex. Those leftovers are complete, decisive PES:
   fed to the detector they win the 2-of-2 vote for the codec being left behind,
-  after which the new track's bitstream starves the wrong decoder until the
-  cascade escalation re-detects (measured **9.5 s of silence** on an MP2 → Dolby
-  switch before the fix). A DVB Dolby track always rides in `private_stream_1`,
+  after which the new track's bitstream starves the wrong decoder for seconds,
+  until the cascade escalation re-detects. A DVB Dolby track always rides in `private_stream_1`,
   so `PlayAudio()` drops audio PES with any other stream id until the switch
   lands, bounded by 500 ms so an unusual mux
   costs a hiccup instead of the audio. The gate arms only for an **in-session**
@@ -809,8 +823,7 @@ rules in `cVaapiDevice::PlayVideo` / `PlayAudio`:
   accepted, so the PES-shaped garbage an encrypted channel produces before its
   CAM has keys can neither time it out nor be logged against it. Every other track hook fires *after* the
   assignment, where at most the one PES already complete in `tsToPesAudio` can be
-  stale — that one the 2-of-2 rule covers. Measured after the fix: hook →
-  `confirmed (2-of-2)` in 230–520 ms, both directions, no cascade.
+  stale — that one the 2-of-2 rule covers.
 
 What remains after the keyframe is inherent: decode + VPP build + one VSync
 (a few tens of ms keyframe-PES → CRTC on progressive channels; on 1080i a
@@ -820,8 +833,8 @@ shows the very first picture, `bwdif` shows it one input later), then the
 The first frame is shown unpaced (freerun) the moment it exists, but the audio
 that belongs to its PTS has not even arrived yet — in a DVB mux video is sent
 ~0.5–1 s ahead of its PTS and audio only ~0.1–0.2 s, so the first picture
-freezes for roughly `videoLead − audioLead + AUDIO_ALSA_START_MS` (0.6–1.0 s
-observed, the last term being the ring cushion the stream needs anyway — see
+freezes for roughly `videoLead − audioLead + AUDIO_ALSA_START_MS` (typically 0.6–1.0 s,
+the last term being the ring cushion the stream needs anyway — see
 [Ring cushion](#ring-cushion)) until the audio clock reaches it, and motion starts
 A/V-locked from there. No player can start synced motion earlier than the arrival of that audio;
 the alternatives (muting instead of freezing, or crawling the video) are worse.
@@ -848,14 +861,14 @@ A replay ends when the pipeline has played out, not when the last packet was
 accepted: decode queue (~4 s), decode-ahead reserve (~1.3 s), prerender slots,
 the frame awaiting its flip and the ALSA ring (~800 ms) hold seconds of
 material. Both players drain through the same pair — `RequestEosDrain()` starts
-it, `PendingPlayoutDepth()` counts what is left — and stop at depth 0:
+it, `GetPendingPlayoutDepth()` counts what is left — and stop at depth 0:
 
 - **VDR replay** (API ≥ 30014): `cDvbPlayer` polls `cDevice::Drain()` every
   few ms once its file is exhausted. `Drain()` first delivers the PES VDR holds
   back (a video PES is complete only at the next payload start, which never
   comes at EOF), then calls `DrainDevice()`. That requests the drain once — a
   repeat would re-arm the codec drain and pin the depth above 0. `Clear()` and
-  `SetPlayMode()` cancel it; a PES accepted afterwards re-arms it, because a
+  `SetPlayMode()` cancel it; a PES accepted afterward re-arms it, because a
   growing recording can hit eof and resume without a `Clear()`.
 - **Mediaplayer**: `DrainTailAtEof()` waits on the same depth at real-time pace
   and gives up on a user command, a stall, or a hard cap.
@@ -915,10 +928,10 @@ sync d=+15.2ms avg=+15.1ms av=+812ms lat=20ms buf=40 aq=0 miss=0 drop=0 skip=0
 | `d`    | Interval mean of `rawDelta` since the last log; comparable to `avg` |
 | `avg`  | EMA-smoothed delta; drives every soft-correction decision |
 | `av`   | The multiplex's A/V interleave, sampled at audio ingress — see [Stream-start trace](#stream-start-trace). A feed property, so it holds still while the other fields move; it changes only when the stream does |
-| `lat`  | Active `SyncLatency90k` (1-frame tail + active operator knob) |
+| `lat`  | Active `GetSyncLatency90k` (1-frame tail + active operator knob) |
 | `buf`  | `jitterBuf` depth in frames at log emission |
 | `aq`   | Audio packet queue depth |
-| `miss` | Drain gaps > 2 × output frame period since last log (upstream starvation; deliberate sync sleeps and trick-play holds are excluded via `sleptInLastSubmit`, and the first 3 s after a flush are excluded as transition cost — filter rebuild, mode-switch HDMI retrain, audio re-anchor) |
+| `miss` | Drain gaps > 2 × output frame period since last log (upstream starvation; deliberate sync sleeps (`sleptInLastSubmit`) and trick-play holds are excluded, and the first 3 s after a flush are excluded as transition cost — filter rebuild, mode-switch HDMI retrain, audio re-anchor) |
 | `drop` | Frames dropped (video behind) since last log — soft-behind, hard-behind, catch-up, stale-jitter, and pending-drop bursts combined |
 | `skip` | Render delays (video ahead) since last log — soft sleep + hard-ahead combined |
 
@@ -938,8 +951,8 @@ otherwise repeat it every 2 s).
 **Healthy steady state:** `avg` inside `±CORRIDOR`, `d ≈ avg`,
 `miss = drop = skip = 0`. `buf` depth varies by mode (live: ALSA-cushion-driven;
 replay cold start: ~40–60; replay post-`Clear()`: ~0; mediaplayer: near the
-reserve cap). `aq` is 0 on the live/PES path and pegged at the mediaplayer
-highwater (32) during file replay — see
+reserve cap). `aq` is ~0 live, at most ~10 in dvbplayer replay and pegged at
+the mediaplayer highwater (32) during file replay — see
 [Audio packet queue](#audio-packet-queue-aq).
 
 Both this line and the per-event lines below require [tracing](#tracing).
@@ -959,15 +972,15 @@ or throughput-bound:
 
 - **Gate-bound** (live TV, replay cold start, anything with `buf > 0`): `d`
   settles inside the prefill envelope `[halfFrame, halfFrame + frameDur/2]` — at
-  50 fps `[+10 ms, +20 ms]`, observed around `+15…+18 ms`. The exact position
+  50 fps `[+10 ms, +20 ms]`, typically `+15…+18 ms`. The exact position
   depends on how often the display drains the prerender queue to zero (enabling
   the pre-fill bypass) vs. holding at depth 1+ (gating at strict `halfFrame`).
 - **Throughput-bound** (replay post-`Clear()`, `buf ≈ 0`): `d ≈ −frameDur`
   (~−20 ms @ 50 fps). Each frame is submitted as soon as decoded — no buffered
   lead — and the audio clock has advanced past the latency target by the time
   `SyncAndSubmitFrame` runs. The 1-frame pipeline-latency tail keeps this well
-  inside `CORRIDOR`, leaving ~30 ms of headroom before a typical 10–15 ms/s
-  pipeline/crystal drift could trip soft-behind.
+  inside `CORRIDOR`, leaving ~30 ms of headroom before slow crystal or
+  pipeline drift could trip soft-behind.
 
 To re-center either regime, tune `PcmLatency` / `PassthroughLatency`. Since
 `rawDelta = videoPTS − GetClock() − pipelineLatency`, a **positive** value
@@ -1048,22 +1061,33 @@ depth, and when the sync controller acts. Everything else (log cadences, poll
 slices, retry budgets, watchdogs) is an implementation detail documented at
 its definition. Shared constants are `inline constexpr` in a header,
 single-user ones `constexpr` in the consuming `.cpp`'s anonymous namespace;
-each carries a `///<` comment with purpose and unit.
+each carries a doc comment with purpose and unit (trailing `///<`, `///` above
+when long, `///@{ … ///@}` around a group). Function-local `constexpr` values
+are `kCamelCase` and need none of the rules below.
 
 Naming:
 
 - **Prefix** — the module that defines it: `AUDIO_`, `DECODER_`, `DEVICE_`,
-  `DISPLAY_`, `MEDIAPLAYER_`, `SUBTITLE_`, `FILTER_`, `STREAM_`, `CONFIG_`.
+  `DISPLAY_`, `MEDIAPLAYER_`, `SUBTITLE_`, `FILTER_`, `STREAM_`, `CONFIG_`,
+  `PROBE_` (`vaapivideo-probe`).
   Values fixed by a specification keep its namespace (`EDID_`, `CEA_`, `ELD_`,
   `HDMI_`, `PES_`); values mirrored from VDR carry `VDR_` and VDR's own name
   (`VDR_SPEED_MULT` is dvbplayer.c's `SPEED_MULT`).
 - **Unit suffix** — `_MS`, `_S`, `_90K` (90 kHz PTS ticks, like the `…90k`
   variables), `_HZ`, `_PPM`, `_BYTES`, `_FRAMES`, `_PACKETS`, `_SAMPLES`,
-  `_VSYNCS`. Sizes of a queue or buffer end in `_CAPACITY`, a feed gate in
-  `_HIGHWATER`, a retry / iteration budget in `_LIMIT`. `PTS_TICKS_PER_MS`
-  is the lone exception: there `_MS` means *per* millisecond.
+  `_VSYNCS`. A pixel size is named for its dimension (`_WIDTH` / `_HEIGHT`)
+  and counts as unitless (`CONFIG_VIDEO_WIDTH_MAX`). Sizes of a queue or buffer
+  end in `_CAPACITY`, a feed gate in `_HIGHWATER`, a retry / iteration budget
+  in `_LIMIT`, the number of entries of a setup option in `_COUNT`
+  (`CONFIG_HDR_MODE_COUNT`).
 - **Qualifiers** — `_MIN` / `_MAX` / `_DEFAULT` come right before the unit
-  (`DECODER_SYNC_CORRECTION_MAX_MS`, `MEDIAPLAYER_LOOKAHEAD_MAX_90K`).
+  (`DECODER_SYNC_CORRECTION_MAX_MS`, `MEDIAPLAYER_LOOKAHEAD_MAX_90K`), or last
+  for a unitless value (`CONFIG_ZOOM_LEVEL_MAX`).
+- **Exceptions** — plugin-wide values in `common.h` carry no module prefix
+  (`PLUGIN_NAME`, `SHUTDOWN_TIMEOUT_MS`), nor does `PTS_TICKS_PER_MS`
+  (config.h), where `_MS` means *per* millisecond. The stream-start milestone
+  bits of every module share `TRACE_` (see [Stream-start trace](#stream-start-trace)).
+  `AUDIO_QUEUE_HIGHWATER_MEDIAPLAYER` names its scope after the gate suffix.
 
 **Clock & audio** (config.h, audio.cpp)
 
@@ -1080,7 +1104,7 @@ Naming:
 
 | Constant                            | Value  | Purpose |
 | ----------------------------------- | ------ | ------- |
-| `AUDIO_QUEUE_HIGHWATER`             | 10     | Audio packets queued before the dvbplayer / PES feed is held back (~320 ms AC-3) |
+| `AUDIO_QUEUE_HIGHWATER`             | 10     | Audio packets queued before the dvbplayer replay feed is held back (~320 ms AC-3; live is never held) |
 | `AUDIO_QUEUE_HIGHWATER_MEDIAPLAYER` | 32     | The same gate for the mediaplayer (~1 s AC-3): one demux cursor feeds audio and video, so the audio side needs more slack |
 | `DECODER_QUEUE_CAPACITY`            | 200    | Compressed video packets queued ahead of the decoder (~4 s @ 50 fps) |
 | `DECODER_RESERVE_CAPACITY`          | 64     | Decoded frames held ahead of presentation, handoff queue and jitter buffer together (~1.3 s @ 50 fps); also bounds 4K surface memory |

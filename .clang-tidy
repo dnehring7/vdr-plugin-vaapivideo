@@ -20,8 +20,6 @@ FormatStyle: file
 #   cppcoreguidelines-pro-type-vararg -- VDR's syslog macros and cString::sprintf are printf-style.
 #   readability-function-cognitive-complexity -- the state machines (sync, trick, mode policy) read best whole.
 #   readability-identifier-length -- x/y/w/h, fd and loop counters are clearer short.
-#   readability-trailing-comma -- a trailing comma makes clang-format put each element of a braced list
-#     on its own line.
 Checks: >
   -*,
   bugprone-*,
@@ -43,8 +41,7 @@ Checks: >
   -cppcoreguidelines-pro-type-vararg,
   -readability-function-cognitive-complexity,
   -readability-identifier-length,
-  -readability-magic-numbers,
-  -readability-trailing-comma
+  -readability-magic-numbers
 
 CheckOptions:
   # Variables in an anonymous namespace are file-local state, not globals.
@@ -58,3 +55,5 @@ CheckOptions:
   # if (!ptr) and if (count) are idiomatic; value conversions (bool b = ptr) still need an explicit test.
   readability-implicit-bool-conversion.AllowIntegerConditions: true
   readability-implicit-bool-conversion.AllowPointerConditions: true
+  # A multi-line trailing comma makes clang-format put every element of a braced list on its own line.
+  readability-trailing-comma.MultiLineCommaPolicy: Ignore

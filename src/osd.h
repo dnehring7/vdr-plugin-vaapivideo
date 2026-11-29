@@ -5,12 +5,11 @@
  * @brief OSD overlay using DRM dumb buffers on the KMS OSD plane.
  *
  * Flush() has two paths:
- * - TrueColor skins (32bpp): RenderPixmaps() composites ARGB pixmaps that are
- *   memcpy'd scanline-by-scanline into the dumb buffer.
- * - Legacy indexed-color skins (4/8bpp): dirty bitmaps are palette-converted
- *   per pixel via GetColor() -- slow but only reached by old skins.
+ * - TrueColor skins (32bpp): RenderPixmaps() output is memcpy'd row by row into the dumb buffer.
+ * - Legacy indexed-color skins (4/8bpp): dirty bitmaps are palette-converted per pixel via
+ *   GetColor(); slow, but only old skins get there.
  *
- * See osd.cpp file header for threading and lifetime constraints.
+ * Threading and lifetime rules: see the osd.cpp file header.
  */
 
 #ifndef VDR_VAAPIVIDEO_OSD_H
@@ -42,8 +41,9 @@ class cVaapiOsd;
 /// provider while cVaapiOsd objects may still live, so the mutex must not die with it.
 struct cVaapiOsdProviderState {
     std::vector<cVaapiOsd *> activeOsds; ///< Live OSDs holding DRM resources; guarded by mutex
-    cMutex mutex;                        ///< Serializes activeOsds, provider_ writes, and all dumb-buffer pixel
-                                         ///< access (VDR main thread against SVDRP grab/detach/provider teardown)
+    /// Serializes activeOsds, provider_ writes, display swaps and all dumb-buffer pixel access (VDR main
+    /// thread against SVDRP grab/detach and provider teardown).
+    cMutex mutex;
 };
 
 // ============================================================================
@@ -56,7 +56,7 @@ class cVaapiOsdProvider : public cOsdProvider {
     // ========================================================================
     // === SPECIAL MEMBERS ===
     // ========================================================================
-    /// Registers itself with VDR as the OSD provider; @p display is borrowed and must outlive it.
+    /// The cOsdProvider base ctor installs it as VDR's OSD provider; @p display is borrowed, null while detached.
     explicit cVaapiOsdProvider(cVaapiDisplay *display);
     ~cVaapiOsdProvider() noexcept override;
     cVaapiOsdProvider(const cVaapiOsdProvider &) = delete;
@@ -65,25 +65,33 @@ class cVaapiOsdProvider : public cOsdProvider {
     auto operator=(cVaapiOsdProvider &&) noexcept -> cVaapiOsdProvider & = delete;
 
     // ========================================================================
-    // === PUBLIC API ===
+    // === REGISTRATION ===
+    // ========================================================================
+    /// The registered provider, or nullptr before the first Register(). Kept so the device can swap the display
+    /// under it across SVDRP DETA/ATTA without re-registering with VDR (which has no detach hook).
+    [[nodiscard]] static auto GetInstance() noexcept -> cVaapiOsdProvider * { return instance_; }
+    /// Create the provider for @p display (null while detached); VDR's cOsdProvider ctor installs it, and VDR
+    /// owns it from then on.
+    static auto Register(cVaapiDisplay *display) -> void;
+
+    // ========================================================================
+    // === DISPLAY ATTACHMENT ===
     // ========================================================================
     auto AttachDisplay(cVaapiDisplay *display) noexcept -> void; ///< Swap in a new display after SVDRP ATTA
+    auto DetachDisplay() noexcept -> void;                       ///< Null the display; Flush() stops signaling it
+    auto ReleaseAllOsdResources() -> void; ///< Force-free DRM buffers of all live OSDs before drmDropMaster
+
+    // ========================================================================
+    // === SCREEN GRAB ===
+    // ========================================================================
     /// Alpha-blend the cVaapiOsd whose framebuffer matches @p fbId onto an RGB24 buffer
     /// (@p width x @p height, row pitch @p stride >= width*3). No-op when @p fbId is 0, nothing
     /// matches, or the geometry is malformed. Lets GrabImage include the OSD in captures.
     auto CompositeOntoRgb24(uint8_t *rgb24, int width, int height, int stride, uint32_t fbId) -> void;
-    auto DetachDisplay() noexcept -> void; ///< Null the display ref; Flush() becomes a no-op
-    /// The registered provider, or nullptr before the first Register(). Kept so the device can swap the display
-    /// under it across SVDRP DETA/ATTA without re-registering with VDR (which has no detach hook).
-    [[nodiscard]] static auto Instance() noexcept -> cVaapiOsdProvider * { return instance_; }
-    /// Create the provider for @p display (null while detached); VDR's cOsdProvider ctor installs it, and VDR
-    /// owns it from then on.
-    static auto Register(cVaapiDisplay *display) -> void;
-    auto ReleaseAllOsdResources() -> void; ///< Force-free DRM buffers of all live OSDs before drmDropMaster
 
   protected:
     // ========================================================================
-    // === VDR INTERFACE ===
+    // === cOsdProvider OVERRIDES ===
     // ========================================================================
     /// Returns a cVaapiOsd with its dumb buffer already allocated; on any failure a no-op
     /// cVaapiDummyOsd, never nullptr (VDR would dereference it).
@@ -94,23 +102,22 @@ class cVaapiOsdProvider : public cOsdProvider {
     friend class cVaapiOsd; ///< cVaapiOsd ctor copies state_; dtor calls HideOsd/GetDisplay; Flush() calls UpdateOsd
 
     // ========================================================================
-    // === INTERNAL METHODS ===
+    // === OSD PLANE ===
     // ========================================================================
-    /// Borrowed display; the provider does not own it.
+    /// The borrowed display, or nullptr while detached.
     [[nodiscard]] auto GetDisplay() const noexcept -> cVaapiDisplay *;
-    auto HideOsd(uint32_t fbId) -> void;          ///< Clears OSD plane only if fbId is the currently scanned-out FB
+    auto HideOsd(uint32_t fbId) -> void;          ///< Hide the OSD plane only if @p fbId is the staged overlay
     auto UpdateOsd(cVaapiOsd &osd) const -> void; ///< Push FB id + geometry to display for the next atomic commit
 
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    std::atomic<cVaapiDisplay *> display_{nullptr}; ///< Borrowed; nulled on Detach -- never outlives the device.
-                                                    ///< Atomic: SVDRP thread writes via Attach/Detach, VDR main thread
-                                                    ///< reads from CreateOsd/Flush/destructor. Lifetime is guaranteed
-                                                    ///< separately (display outlives the provider while attached).
+    /// Borrowed display, null while detached. Atomic: the SVDRP thread swaps it (Attach/Detach) while the
+    /// VDR main thread reads it; DetachDisplay() runs before the device frees the display.
+    std::atomic<cVaapiDisplay *> display_{nullptr};
+    /// Shared with every cVaapiOsd it creates; keeps mutex and list alive past provider destruction.
     std::shared_ptr<cVaapiOsdProviderState> state_{std::make_shared<cVaapiOsdProviderState>()};
-    ///< Shared with every cVaapiOsd it creates; keeps mutex + list alive past provider destruction
-    static inline cVaapiOsdProvider *instance_ = nullptr; ///< See Instance(); VDR owns the object
+    static inline cVaapiOsdProvider *instance_ = nullptr; ///< See GetInstance(); VDR owns the object
 };
 
 // ============================================================================
@@ -133,7 +140,7 @@ class cVaapiOsd : public cOsd {
     auto operator=(cVaapiOsd &&) noexcept -> cVaapiOsd & = delete;
 
     // ========================================================================
-    // === VDR INTERFACE ===
+    // === cOsd OVERRIDES ===
     // ========================================================================
     /// Accepts any area config -- the TrueColor pipeline converts palette/depth upstream; only
     /// cOsd's structural validation (count, overlap, dimensions) can reject.
@@ -141,30 +148,34 @@ class cVaapiOsd : public cOsd {
     auto Flush() -> void override; ///< Write dirty pixmaps/bitmaps into the dumb buffer, then signal display
 
   private:
-    friend class cVaapiOsdProvider; ///< CreateOsd() calls Allocate(); UpdateOsd() calls GetFramebufferId/Width/Height
+    friend class cVaapiOsdProvider; ///< Calls Allocate()/DestroyDumbBuffer(); reads FB id, geometry and pixels
 
     // ========================================================================
-    // === INTERNAL METHODS ===
+    // === DUMB BUFFER ===
     // ========================================================================
     [[nodiscard]] auto Allocate() -> bool; ///< Must be called once after construction (CreateOsd does this)
-    /// GEM create -> mmap -> drmModeAddFB2; on any failure it unwinds what it made and returns false.
+    /// GEM create -> drmModeAddFB2 -> mmap; on any failure it unwinds what it made and returns false.
     [[nodiscard]] auto CreateDumbBuffer(uint32_t fbWidth, uint32_t fbHeight) -> bool;
     auto DestroyDumbBuffer() -> void; ///< Idempotent: munmap -> drmModeRmFB -> destroy GEM (reverse alloc order)
+
+    // ========================================================================
+    // === FRAMEBUFFER GEOMETRY ===
+    // ========================================================================
+    [[nodiscard]] auto GetFramebufferHeight() const noexcept -> int;  ///< Dumb-buffer height (px)
     [[nodiscard]] auto GetFramebufferId() const noexcept -> uint32_t; ///< KMS FB id; 0 until Allocate() succeeds
-    [[nodiscard]] auto Height() const noexcept -> int;                ///< Dumb-buffer height (px)
-    [[nodiscard]] auto Width() const noexcept -> int;                 ///< Dumb-buffer width (px)
+    [[nodiscard]] auto GetFramebufferWidth() const noexcept -> int;   ///< Dumb-buffer width (px)
 
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    int drmFd_;                ///< Borrowed from display; outlives all OSDs (see device Detach order)
+    int drmFd_;                ///< Borrowed; DetachHardware() frees the buffers before closing it
     uint32_t framebufferId_{}; ///< KMS FB registered with drmModeAddFB2; 0 = not allocated
     uint32_t gemHandle_{};     ///< GEM dumb-buffer handle; 0 = not allocated
     uint32_t height_{};        ///< FB height = screen height - Top() (not the visible pixmap height)
     size_t mappedSize_{};      ///< Byte length of the mmap region (driver-aligned, >= stride*height)
     uint8_t *pixels_{};        ///< mmap'd ARGB8888 scanout memory; nullptr = released or not yet allocated
-    std::atomic<cVaapiOsdProvider *> provider_{nullptr}; ///< Borrowed; nulled by ~cVaapiOsdProvider if it dies first --
-                                                         ///< read/written only under providerState_->mutex
+    /// Borrowed; nulled by ~cVaapiOsdProvider if it dies first. Read and written only under providerState_->mutex.
+    std::atomic<cVaapiOsdProvider *> provider_{nullptr};
     std::shared_ptr<cVaapiOsdProviderState> providerState_; ///< Keeps mutex + OSD list alive past provider death
     uint32_t stride_{}; ///< Row pitch in bytes from DRM_IOCTL_MODE_CREATE_DUMB; may exceed width*4
     uint32_t width_{};  ///< FB width = screen width - Left()

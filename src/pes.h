@@ -21,8 +21,8 @@
 // === PES PACKET ===
 // ============================================================================
 
-/// private_stream_1 (ISO 13818-1): DVB carries AC-3/E-AC-3/DTS/AAC in it. Shared with the device, which keys
-/// the dolby track switch on it.
+/// private_stream_1 (ISO 13818-1): DVB carries AC-3/E-AC-3/DTS in it (AAC uses 0xC0--0xDF). The device also keys the
+/// dolby track switch and DVD substream detection on it.
 inline constexpr uint8_t PES_STREAM_ID_PRIVATE = 0xBD;
 
 /// DVD private_stream_1 audio payloads start with a substream header (id, frame count, first access-unit
@@ -31,8 +31,8 @@ inline constexpr size_t PES_DVD_SUBSTREAM_HEADER_BYTES = 4;
 
 /// The codec a DVD audio substream id names: AC-3 0x80-0x87, DTS 0x88-0x8F, LPCM 0xA0-0xA7. On DVD the id is
 /// the detection, not the frames: LPCM has no sync word, and a 2 KB pack mostly holds one header of the AC-3 or
-/// DTS frames it splits, which frame detection can't corroborate -- 5.1 AC-3 at 448 kbit/s (1792-byte frames)
-/// never gave two decisive packs in a row, so its re-detection after any in-session reset never confirmed.
+/// DTS frames it splits, which frame detection cannot corroborate (5.1 AC-3 at 448 kbit/s, 1792-byte frames,
+/// never gives two decisive packs in a row, so a re-detection would never confirm).
 [[nodiscard]] constexpr auto DvdSubstreamCodec(uint8_t id) noexcept -> AVCodecID {
     switch (id & 0xF8) {
         case 0x80:
@@ -57,11 +57,11 @@ struct PesPacket {
 };
 
 // ============================================================================
-// === PUBLIC API ===
+// === PES PARSING ===
 // ============================================================================
 
-/// Parse one PES packet from @p data. Returns a zero-initialized PesPacket on any error
-/// (truncated input, bad start code, unsupported stream_id). Never reads past @p data.end().
+/// Parse one PES packet from @p data. On any error (truncated input, bad start code, unsupported
+/// stream_id) the payload stays null and pts/dts AV_NOPTS_VALUE. Never reads past @p data.end().
 [[nodiscard]] auto ParsePes(std::span<const uint8_t> data) noexcept -> PesPacket;
 
 #endif // VDR_VAAPIVIDEO_PES_H

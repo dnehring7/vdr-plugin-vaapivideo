@@ -35,8 +35,7 @@
 
 namespace {
 
-// Audio latency bounds live in config.h (CONFIG_AUDIO_LATENCY_{MIN,MAX}_MS) so the parse path
-// here and the setup-menu UI share one source of truth -- keep them in lockstep.
+// The audio latency bounds live in config.h: the setup menu shares them.
 constexpr uint32_t CONFIG_VIDEO_HEIGHT_MAX = 2160U; ///< 4K UHD ceiling for ParseResolution() (px)
 constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for ParseResolution() (px)
 
@@ -59,8 +58,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
         return false;
     }
 
-    // Required format: WIDTHxHEIGHT@RATE (e.g. "1920x1080@50"). No optional fields, no
-    // whitespace tolerance -- callers feed values straight from setup.conf / CLI args.
+    // Strict WIDTHxHEIGHT@RATE, such as "1920x1080@50": no optional fields, no whitespace.
     const char *widthStart = resolutionStr;
     const char *xPos = std::strchr(widthStart, 'x');
     if (!xPos) [[unlikely]] {
@@ -101,10 +99,9 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
         return false;
     }
 
-    // Sanity bounds, not hardware limits: 640x480 / 23 Hz catches 24p content with rounding
-    // slack; 4K / 120 Hz is the ceiling the VAAPI/DRM stack is exercised against. Anything
-    // outside is almost certainly a typo and would just propagate to a confusing modeset
-    // failure later.
+    // Sanity bounds, not hardware limits: 23 Hz admits 23.976p written as 23, and 4K / 120 Hz is the ceiling the
+    // VAAPI/DRM stack is tested against. A value outside is almost certainly a typo that would surface later as a
+    // confusing modeset failure.
     if (width < 640 || width > CONFIG_VIDEO_WIDTH_MAX) [[unlikely]] {
         esyslog("vaapivideo/config: width %u outside valid range [640, %u]", width, CONFIG_VIDEO_WIDTH_MAX);
         return false;
@@ -127,19 +124,42 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
 }
 
 // ============================================================================
+// === MEDIA BOOKMARKS ===
+// ============================================================================
+
+namespace {
+
+/// VDR's compactspace() (cSetupLine::Parse) trims a value and folds whitespace runs, and a line break ends it: so
+/// '%', control bytes and every space but a lone inner one go out as %XX.
+[[nodiscard]] auto EscapeBookmarkUri(std::string_view uri) -> std::string {
+    std::string out;
+    out.reserve(uri.size());
+    for (size_t i = 0; i < uri.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(uri.at(i));
+        const bool innerSpace =
+            byte == ' ' && i > 0 && i + 1 < uri.size() && uri.at(i - 1) != ' ' && uri.at(i + 1) != ' ';
+        if (byte == '%' || byte < ' ' || (byte == ' ' && !innerSpace)) {
+            out += std::format("%{:02X}", byte);
+        } else {
+            out += static_cast<char>(byte);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+[[nodiscard]] auto FormatBookmarkValue(const MediaBookmark &bm) -> std::string {
+    return std::format("{} {}", bm.positionMs, EscapeBookmarkUri(bm.uri));
+}
+
+// ============================================================================
 // === PLUGIN CONFIGURATION ===
 // ============================================================================
 
-[[nodiscard]] auto VaapiConfig::ZoomLevelOfStop(int stop) const -> int {
-    if (stop < 1 || stop > CONFIG_ZOOM_PRESET_COUNT) {
-        return 0;
-    }
-    return zoomLevel.at(static_cast<size_t>(stop - 1)).load(std::memory_order_relaxed);
-}
-
-[[nodiscard]] auto VaapiConfig::GetSummary() const -> std::string {
-    const std::vector<MediaBookmark> marks = LoadBookmarks(); // locked: a teardown thread may be writing them
-    // Zoom levels are stored in tenths-of-% zoom-in factor; render as a human-readable list.
+[[nodiscard]] auto VaapiConfig::BuildSummary() const -> std::string {
+    const std::vector<MediaBookmark> marks = ReadBookmarks(); // locked: a teardown thread may be writing them
+    // Zoom levels are tenths of a percent.
     std::string zoom;
     for (size_t i = 0; i < zoomLevel.size(); ++i) {
         const int level = zoomLevel.at(i).load(std::memory_order_relaxed);
@@ -163,8 +183,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
     const std::string mark = marks.empty() ? std::string{"none"}
                                            : std::format("{} (latest: {} @ {}ms)", marks.size(), marks.front().uri,
                                                          marks.front().positionMs);
-    // Display mode switching: render the scope switches as a compact source list so an all-off
-    // (i.e. legacy) configuration is obvious at a glance.
+    // Scope switches as a "live+replay" list, "none" when all are off.
     std::string modeScope;
     const auto appendScope = [&modeScope](bool enabled, std::string_view label) -> void {
         if (!enabled) {
@@ -195,15 +214,14 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
                        trace.load(std::memory_order_relaxed) ? "on" : "off", postProc, modeSwitch, zoom, mark);
 }
 
-namespace {
-
-/// Don't promise "the default": the target may already hold an earlier duplicate that parsed. The
-/// line stays on disk until that key is stored again, and with duplicates SetupStore() drops only
-/// the first of them, so more than one save cycle can be needed.
-auto RejectValue(const char *key, const char *value, std::string_view why) -> void {
-    esyslog("vaapivideo/config: %s value '%s' %.*s -- keeping the current value", key, value,
-            static_cast<int>(why.size()), why.data());
+[[nodiscard]] auto VaapiConfig::GetZoomLevelOfStop(int stop) const -> int {
+    if (stop < 1 || stop > CONFIG_ZOOM_PRESET_COUNT) {
+        return 0;
+    }
+    return zoomLevel.at(static_cast<size_t>(stop - 1)).load(std::memory_order_relaxed);
 }
+
+namespace {
 
 /// from_chars over the WHOLE string -- stopping at the first bad character would accept "50x" as 50.
 [[nodiscard]] auto ParseWholeInt(const char *value) -> std::optional<int> {
@@ -216,47 +234,12 @@ auto RejectValue(const char *key, const char *value, std::string_view why) -> vo
     return parsed;
 }
 
-/// Relaxed store: every consumer re-reads on its own cadence (audio latency per packet, zoom per
-/// filter rebuild).
-auto ParseBoundedIntValue(const char *key, const char *value, std::atomic<int> &target, int min, int max) -> void {
-    const auto parsed = ParseWholeInt(value);
-    if (!parsed) [[unlikely]] {
-        RejectValue(key, value, "is not a number");
-        return;
-    }
-    if (*parsed < min || *parsed > max) [[unlikely]] {
-        RejectValue(key, value, std::format("is outside [{},{}]", min, max));
-        return;
-    }
-    target.store(*parsed, std::memory_order_relaxed);
-}
-
-/// Only VDR's canonical 0/1 encoding: anything else is a corrupt line, not an implicit false.
-auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &target) -> void {
-    const std::string_view v{value};
-    if (v != "0" && v != "1") [[unlikely]] {
-        RejectValue(key, value, "is not 0 or 1");
-        return;
-    }
-    target.store(v == "1", std::memory_order_relaxed);
-}
-
-/// VDR's compactspace() (cSetupLine::Parse) trims a value and folds whitespace runs, and a line break ends it: so
-/// '%', control bytes and every space but a lone inner one go out as %XX.
-[[nodiscard]] auto EscapeBookmarkUri(std::string_view uri) -> std::string {
-    std::string out;
-    out.reserve(uri.size());
-    for (size_t i = 0; i < uri.size(); ++i) {
-        const auto byte = static_cast<unsigned char>(uri.at(i));
-        const bool innerSpace =
-            byte == ' ' && i > 0 && i + 1 < uri.size() && uri.at(i - 1) != ' ' && uri.at(i + 1) != ' ';
-        if (byte == '%' || byte < ' ' || (byte == ' ' && !innerSpace)) {
-            out += std::format("%{:02X}", byte);
-        } else {
-            out += static_cast<char>(byte);
-        }
-    }
-    return out;
+/// Log a rejected setup.conf value. It says "keeping the current value", not "the default": an earlier duplicate
+/// of the key may have parsed. The bad line stays on disk until the key is stored again, and SetupStore() replaces
+/// only the first of several duplicates, so that can take more than one save.
+auto RejectValue(const char *key, const char *value, std::string_view why) -> void {
+    esyslog("vaapivideo/config: %s value '%s' %.*s -- keeping the current value", key, value,
+            static_cast<int>(why.size()), why.data());
 }
 
 /// Inverse of EscapeBookmarkUri(); nullopt on a '%' without two hex digits.
@@ -281,7 +264,7 @@ auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &targe
     return out;
 }
 
-/// "<positionMs> <escaped uri>", as FormatBookmarkValue() writes it.
+/// Parse "<positionMs> <escaped uri>", as FormatBookmarkValue() writes it.
 [[nodiscard]] auto ParseBookmarkValue(std::string_view value) -> std::optional<MediaBookmark> {
     const auto space = value.find(' ');
     if (space == std::string_view::npos) [[unlikely]] {
@@ -293,6 +276,31 @@ auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &targe
         return std::nullopt;
     }
     return MediaBookmark{.uri = std::move(*uri), .positionMs = *position};
+}
+
+/// Only VDR's canonical 0/1 encoding: anything else is a corrupt line, not an implicit false.
+auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &target) -> void {
+    const std::string_view v{value};
+    if (v != "0" && v != "1") [[unlikely]] {
+        RejectValue(key, value, "is not 0 or 1");
+        return;
+    }
+    target.store(v == "1", std::memory_order_relaxed);
+}
+
+/// Relaxed store: every consumer re-reads on its own cadence (latency at each frame sync, zoom and filter
+/// strengths at each filter rebuild).
+auto ParseBoundedIntValue(const char *key, const char *value, std::atomic<int> &target, int min, int max) -> void {
+    const auto parsed = ParseWholeInt(value);
+    if (!parsed) [[unlikely]] {
+        RejectValue(key, value, "is not a number");
+        return;
+    }
+    if (*parsed < min || *parsed > max) [[unlikely]] {
+        RejectValue(key, value, std::format("is outside [{},{}]", min, max));
+        return;
+    }
+    target.store(*parsed, std::memory_order_relaxed);
 }
 
 /// Enum indices are contiguous from zero -- that is what cMenuEditStraItem writes -- so @p count
@@ -313,19 +321,14 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
 
 } // namespace
 
-[[nodiscard]] auto FormatBookmarkValue(const MediaBookmark &bm) -> std::string {
-    return std::format("{} {}", bm.positionMs, EscapeBookmarkUri(bm.uri));
-}
-
 [[nodiscard]] auto VaapiConfig::SetupParse(const char *name, const char *value) -> bool {
     if (!name || !value) [[unlikely]] {
         return false;
     }
 
-    // Matched with strcasecmp like the PLUGINS.html reference implementation, and because VDR's own
-    // lookup (cSetupLine::Compare) is: exact matching here would ignore a hand-edited
-    // "vaapivideo.maxrefreshrate" that Store() then happily updates. Key spellings must track the
-    // SetupStore() calls in vaapivideo.cpp -- a typo drops the setting silently.
+    // strcasecmp, like PLUGINS.html and VDR's own lookup (cSetupLine::Compare): exact matching would ignore a
+    // hand-edited "vaapivideo.maxrefreshrate" that Store() then updates. Key spellings must match the SetupStore()
+    // calls (vaapivideo.cpp, mediaplayer.cpp); a typo drops the setting silently.
     if (strcasecmp(name, "PcmLatency") == 0) {
         ParseBoundedIntValue("PcmLatency", value, pcmLatency, CONFIG_AUDIO_LATENCY_MIN_MS, CONFIG_AUDIO_LATENCY_MAX_MS);
         return true;
@@ -379,8 +382,8 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         ParseEnumValue("ScaleMode", value, scaleMode, CONFIG_SCALE_MODE_COUNT);
         return true;
     }
-    // Display mode switching: both match policies and all three scopes default to off, so a
-    // setup.conf predating the feature keeps the legacy fixed-mode behaviour.
+    // Display mode switching: every switch defaults to off, so a setup.conf without these keys keeps the fixed
+    // --resolution mode.
     if (strcasecmp(name, "MatchRefreshRate") == 0) {
         ParseBoolValue("MatchRefreshRate", value, matchRefreshRate);
         return true;
@@ -444,4 +447,4 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
 // ============================================================================
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) -- VDR plugin model, like VDR's Setup
-VaapiConfig vaapiConfig; // process-wide singleton declared extern in config.h
+VaapiConfig vaapiConfig;

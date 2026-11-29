@@ -10,11 +10,11 @@
 
 PLUGIN = vaapivideo
 
-# Every rule is spelled out below; without the built-in rules make no longer probes each
+# Every rule is spelled out below; without the built-in rules make does not probe each
 # prerequisite (Makefile, .clang-tidy, the sources) for RCS/SCCS/compiler rules.
 MAKEFLAGS += --no-builtin-rules
 
-### The version number of this plugin (taken from the main source file):
+### The version number of this plugin (taken from src/common.h):
 
 VERSION = $(shell sed -n 's/.*PLUGIN_VERSION[^"]*"\([^"]*\)".*/\1/p' src/common.h)
 
@@ -150,18 +150,27 @@ SOFILE = libvdr-$(PLUGIN).so
 HEADERS := $(wildcard src/*.h)
 
 # Build Targets
-.PHONY: all clean install install-dirs install-lib install-i18n i18n dist indent lint docs check-docs-defaults probe
+.PHONY: all clean install install-dirs install-lib install-i18n i18n dist indent lint docs check-docs-defaults probe FORCE
 
 all: $(SOFILE) i18n
 
 $(SOFILE): $(OBJECTS)
 	$(CXX) $(SO_LDFLAGS) $(OBJECTS) -o $@ $(LDLIBS)
 
-# Makefile in the prerequisites: a build-flag change (above all SANITIZE=) must invalidate
-# every object. Without it, flipping the sanitizer relinks stale uninstrumented objects into
-# the .so -- TSan then sees only part of the plugin, silently missing races in the untouched
-# translation units while reporting bogus ones where a happens-before edge went unobserved.
-%.o: %.cpp $(HEADERS) Makefile
+# Compiler and flags of the last build, rewritten only when they change. A flag given on the
+# command line (SANITIZE=, DEV_WARNINGS=) touches no file, so without this stamp stale objects
+# would survive the switch: TSan would then see only part of the plugin, missing races in the
+# uninstrumented units and reporting bogus ones where a happens-before edge went unobserved.
+# CXXFLAGS comes from vdr.pc, not the environment, so a packaging `make install` sees the build's.
+BUILD_FLAGS = .build-flags
+$(BUILD_FLAGS): FORCE
+	@flags='$(subst ','\'',$(CXX) $(CXXFLAGS))'; \
+	if [ "$$flags" != "$$(cat $@ 2>/dev/null)" ]; then printf '%s\n' "$$flags" > $@; fi
+
+FORCE:
+
+# Makefile in the prerequisites: a build-flag edit here must invalidate every object.
+%.o: %.cpp $(HEADERS) Makefile $(BUILD_FLAGS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # ------------------------------------------------------------
@@ -201,7 +210,7 @@ PROBE_PKGS = libdrm libva-drm
 
 probe: $(PROBE_BIN)
 
-$(PROBE_BIN): $(PROBE_SRC) Makefile
+$(PROBE_BIN): $(PROBE_SRC) Makefile $(BUILD_FLAGS)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(shell $(PKG_CONFIG) --cflags $(PROBE_PKGS)) \
 		$< $(shell $(PKG_CONFIG) --libs $(PROBE_PKGS)) -o $@
 
@@ -216,7 +225,7 @@ indent:
     fi
 
 clean:
-	@-rm -f $(OBJECTS) $(SOFILE) $(PROBE_BIN)
+	@-rm -f $(OBJECTS) $(SOFILE) $(PROBE_BIN) $(BUILD_FLAGS)
 	@-rm -f *.so *.tgz core* *~ src/*~
 	@-rm -rf docs .lint
 	@-rm -f $(PODIR)/*.mo $(PODIR)/*.pot

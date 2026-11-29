@@ -22,7 +22,7 @@ EXTRACT_ALL            = NO
 WARN_IF_UNDOCUMENTED   = YES
 EXTRACT_PRIVATE        = YES
 EXTRACT_STATIC         = YES
-# Anonymous namespaces hold most of the implementation; without these two lines their undocumented
+# Anonymous namespaces hold most of the implementation; without this setting their undocumented
 # members would pass WARN_IF_UNDOCUMENTED silently.
 EXTRACT_ANON_NSPACES   = YES
 # A ///@{ ... ///@} group shares its first member's comment (rows of parallel members need just one).

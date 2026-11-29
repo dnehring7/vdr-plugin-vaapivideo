@@ -4,11 +4,10 @@
  * @file caps.cpp
  * @brief Hardware capability derivation (GPU, display, audio sink); stateless
  *
- * One section per capability domain, in caps.h struct order (GPU, display, audio).
- * Each section co-locates its file-local helpers (anonymous namespace) with the one
- * public entry point that consumes them, so a domain reads top-to-bottom in isolation.
- * The pure byte-blob parsers (EDID, ELD) live here; the live-handle I/O that feeds them
- * stays with the resource owner (cVaapiDisplay's DRM walk, cAudioProcessor's ALSA read).
+ * One section per capability domain in caps.h order (GPU, display, audio), each with its
+ * anonymous-namespace helpers next to the entry point that uses them, so a domain reads
+ * top to bottom on its own. The live-handle I/O that feeds the EDID/ELD parsers stays with
+ * its owner (see caps.h).
  */
 
 #include "caps.h"
@@ -55,15 +54,54 @@ extern "C" {
 #pragma GCC diagnostic pop
 
 // ============================================================================
-// === GPU CAPABILITIES (VAAPI decode + VPP) ===
+// === GPU CAPABILITIES ===
 // ============================================================================
 
 namespace {
 
-/// Returns true iff @p profile supports VLD (bitstream decode) with @p rtFormat.
-/// Both are required: VLD without the RT format means the driver can decode to a
-/// surface class the filter chain cannot consume. `rtFormat` is VA_RT_FORMAT_YUV420
-/// (8-bit) or VA_RT_FORMAT_YUV420_10 (10-bit / HDR).
+/// RAII guard for the probe's throwaway VADisplay + render fd: vaTerminate() before close(fd), as
+/// libva requires.
+class ProbeVaDisplay {
+  public:
+    /// Takes over @p display and its render node @p fd.
+    ProbeVaDisplay(VADisplay display, int fd) noexcept : display_{display}, fd_{fd} {}
+    ~ProbeVaDisplay() noexcept {
+        if (display_) {
+            vaTerminate(display_);
+        }
+        if (fd_ >= 0) {
+            close(fd_);
+        }
+    }
+    ProbeVaDisplay(const ProbeVaDisplay &) = delete;
+    ProbeVaDisplay(ProbeVaDisplay &&) = delete;
+    auto operator=(const ProbeVaDisplay &) -> ProbeVaDisplay & = delete;
+    auto operator=(ProbeVaDisplay &&) -> ProbeVaDisplay & = delete;
+
+  private:
+    VADisplay display_; ///< Terminated first
+    int fd_;            ///< Render node; closed after vaTerminate()
+};
+
+/// True if the driver allocates a 64x64 surface with exactly @p fourcc. RT formats (YUV420,
+/// YUV420_10) are classes a driver may satisfy with YV12/I010 instead of NV12/P010, while
+/// scale_vaapi and the DRM plane need the exact FourCC.
+[[nodiscard]] auto CanCreateSurfaceFourcc(VADisplay display, unsigned int rtFormat, uint32_t fourcc) noexcept -> bool {
+    VASurfaceAttrib attrib{.type = VASurfaceAttribPixelFormat,
+                           .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                           .value = {.type = VAGenericValueTypeInteger, .value = {.i = static_cast<int>(fourcc)}}};
+
+    VASurfaceID surface = VA_INVALID_SURFACE;
+    if (vaCreateSurfaces(display, rtFormat, 64, 64, &surface, 1, &attrib, 1) != VA_STATUS_SUCCESS) {
+        return false;
+    }
+    vaDestroySurfaces(display, &surface, 1);
+    return true;
+}
+
+/// True iff @p profile offers VLD (bitstream decode) with @p rtFormat, VA_RT_FORMAT_YUV420 (8-bit)
+/// or VA_RT_FORMAT_YUV420_10 (10-bit / HDR). VLD without the RT format may decode into a surface
+/// class the filter chain cannot take.
 [[nodiscard]] auto HasVldDecode(VADisplay display, VAProfile profile, unsigned int rtFormat) noexcept -> bool {
     const int maxEp = vaMaxNumEntrypoints(display);
     if (maxEp <= 0) [[unlikely]] {
@@ -92,54 +130,12 @@ namespace {
     return (attrib.value & rtFormat) != 0U;
 }
 
-/// Probes whether the driver will allocate a surface with exactly this FourCC.
-/// RT-format flags (YUV420, YUV420_10) are class masks -- a driver may satisfy
-/// the class but substitute YV12/I010 for NV12/P010. scale_vaapi and the DRM
-/// plane require the exact FourCC, so the RT-class probe alone is insufficient.
-[[nodiscard]] auto CanCreateSurfaceFourcc(VADisplay display, unsigned int rtFormat, uint32_t fourcc) noexcept -> bool {
-    VASurfaceAttrib attrib{.type = VASurfaceAttribPixelFormat,
-                           .flags = VA_SURFACE_ATTRIB_SETTABLE,
-                           .value = {.type = VAGenericValueTypeInteger, .value = {.i = static_cast<int>(fourcc)}}};
-
-    VASurfaceID surface = VA_INVALID_SURFACE;
-    if (vaCreateSurfaces(display, rtFormat, 64, 64, &surface, 1, &attrib, 1) != VA_STATUS_SUCCESS) {
-        return false;
-    }
-    vaDestroySurfaces(display, &surface, 1);
-    return true;
-}
-
-/// RAII guard for the probe's throwaway VADisplay + render fd.
-/// Destruction order: vaTerminate before close(fd), as libva requires.
-class ProbeVaDisplay {
-  public:
-    /// Takes over @p display and its render node @p fd.
-    ProbeVaDisplay(VADisplay display, int fd) noexcept : display_{display}, fd_{fd} {}
-    ~ProbeVaDisplay() noexcept {
-        if (display_) {
-            vaTerminate(display_);
-        }
-        if (fd_ >= 0) {
-            close(fd_);
-        }
-    }
-    ProbeVaDisplay(const ProbeVaDisplay &) = delete;
-    ProbeVaDisplay(ProbeVaDisplay &&) = delete;
-    auto operator=(const ProbeVaDisplay &) -> ProbeVaDisplay & = delete;
-    auto operator=(ProbeVaDisplay &&) -> ProbeVaDisplay & = delete;
-
-  private:
-    VADisplay display_; ///< Terminated first
-    int fd_;            ///< Render node; closed after vaTerminate()
-};
-
 } // namespace
 
 auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps> {
     GpuCaps caps{};
 
-    // Probe on a throwaway fd, never FFmpeg's VADisplay: destroying the probe context there has
-    // been seen to break every later vaCreateContext on that display (iHD 24.x).
+    // Own fd and VADisplay, never FFmpeg's (see the header).
     const std::string renderPath{renderNode};
     const int renderFd = open(renderPath.c_str(), O_RDWR | O_CLOEXEC);
     if (renderFd < 0) [[unlikely]] {
@@ -147,7 +143,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         return std::nullopt;
     }
 
-    // fd-only RAII guard; released to ProbeVaDisplay below once vaInitialize succeeds.
+    // fd-only guard until vaInitialize() succeeds, then handed to ProbeVaDisplay.
     struct FdGuard {
         int fd;
         explicit FdGuard(int f) noexcept : fd{f} {}
@@ -189,7 +185,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
 #pragma GCC diagnostic pop
 #endif
 
-    // Transfer ownership: ProbeVaDisplay now closes fd in vaTerminate-then-close order.
+    // From here ProbeVaDisplay owns the fd (vaTerminate, then close).
     const ProbeVaDisplay vaRaii{vaDisplay, fdGuard.Release()};
 
     if (const char *vendorStr = vaQueryVendorString(vaDisplay); vendorStr != nullptr) {
@@ -198,7 +194,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     isyslog("vaapivideo/caps: VA-API driver -- %s", caps.vendorName.empty() ? "(unknown)" : caps.vendorName.c_str());
 
     // Probe 8-bit and 10-bit independently per codec: a driver may list Main10 without Main, so
-    // neither bit implies the other. Only broadcast codecs relevant to VDR are probed.
+    // neither bit implies the other. Only the codecs the plugin decodes are probed.
     const int maxProfiles = vaMaxNumProfiles(vaDisplay);
     if (maxProfiles <= 0) [[unlikely]] {
         esyslog("vaapivideo/caps: vaMaxNumProfiles failed");
@@ -240,8 +236,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
                     }
                     break;
                 case VAProfileHEVCMain10:
-                    // Main10 decoders handle 8-bit Main streams too; probe both, since a
-                    // driver may list only Main10.
+                    // Main10 decoders handle 8-bit Main too, and a driver may list only Main10.
                     if (!caps.hwHevc && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
                         caps.hwHevc = true;
                     }
@@ -271,12 +266,9 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
                     // HEVC range extensions / SCC / 12-bit are out of scope: the pipeline is
                     // 4:2:0 only and the scanout path doesn't ingest 12-bit P012 surfaces.
                 case VAProfileVVCMain10:
-                    // VVC / H.266 successor to HEVC. Per ITU-T H.266 the Main 10 profile
-                    // also accepts 8-bit streams, so probe YUV420 in addition to YUV420_10
-                    // and route via separate caps (mirrors AV1's hwAv1 / hwAv1Main10 split).
-                    // lavc gates the actual HW open via avcodec_get_hw_config; if the lavc
-                    // build doesn't ship vvc_vaapi yet, hwVvc/hwVvcMain10=true are harmless
-                    // (HW open returns false, decoder falls back to SW).
+                    // H.266 Main 10 also decodes 8-bit streams, so both RT formats are probed
+                    // (the AV1 split). Without vvc_vaapi in the lavc build the flags are harmless:
+                    // avcodec_get_hw_config() offers no HW config and the decoder falls back to SW.
                     if (!caps.hwVvc && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
                         caps.hwVvc = true;
                     }
@@ -296,8 +288,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
             caps.hwAv1Main10 ? "hw10" : "sw10", caps.hwVp9 ? "hw" : "sw", caps.hwVp9Profile2 ? "hw10" : "sw10",
             caps.hwVvc ? "hw" : "sw", caps.hwVvcMain10 ? "hw10" : "sw10");
 
-    // vaQueryVideoProcFilters requires a live context (config + surface + context).
-    // Build a minimal 64x64 one for the probe, destroyed explicitly before vaRaii runs.
+    // vaQueryVideoProcFilters() needs a live context (config + surface + context): a minimal 64x64
+    // one, destroyed explicitly before vaRaii runs.
     VAConfigID configId = VA_INVALID_ID;
     if (vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &configId) != VA_STATUS_SUCCESS)
         [[unlikely]] {
@@ -305,9 +297,9 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         return std::nullopt;
     }
 
-    // 64x64: a zero-size probe can segfault the driver, and some VPP entrypoints reject
-    // sub-macroblock sizes. NV12 is required: scale_vaapi outputs NV12 on the SDR
-    // path and the DRM video plane consumes it -- no fallback exists if absent.
+    // 64x64: a zero-size probe can crash the driver, and some VPP entrypoints reject
+    // sub-macroblock sizes. NV12 is mandatory: scale_vaapi outputs it on the SDR path and the DRM
+    // video plane consumes it, with no fallback.
     if (!CanCreateSurfaceFourcc(vaDisplay, VA_RT_FORMAT_YUV420, VA_FOURCC_NV12)) [[unlikely]] {
         vaDestroyConfig(vaDisplay, configId);
         esyslog("vaapivideo/caps: VPP probe failed -- driver does not allocate NV12 surfaces "
@@ -322,10 +314,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         return std::nullopt;
     }
 
-    // P010 probe is non-fatal: absence disables HDR passthrough but SDR playback
-    // is unaffected (10-bit streams are downconverted to NV12 via scale_vaapi).
-    // Probe the FourCC explicitly -- a driver accepting YUV420_10 class may return
-    // I010 rather than P010, which the filter chain cannot consume.
+    // P010 is optional: without it HDR passthrough is off, and 10-bit streams are converted to NV12
+    // by scale_vaapi. The exact FourCC, since the YUV420_10 class may mean I010.
     caps.vppP010 = CanCreateSurfaceFourcc(vaDisplay, VA_RT_FORMAT_YUV420_10, VA_FOURCC_P010);
 
     VAContextID contextId = VA_INVALID_ID;
@@ -345,8 +335,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // Driver bug guard: same overflow risk as numProfiles / epCount above.
     const std::span<const VAProcFilterType> validFilters{filters.data(),
                                                          std::min(static_cast<size_t>(numFilters), filters.size())};
-    // Driver support alone is not enough: a reduced FFmpeg build may lack the filter node, and a graph
-    // naming it would fail to build.
+    // Driver support is not enough: a reduced FFmpeg build may lack the filter, and a graph naming it
+    // fails to build.
     for (const auto filter : validFilters) {
         if (filter == VAProcFilterNoiseReduction) {
             caps.vppDenoise = avfilter_get_by_name("denoise_vaapi") != nullptr;
@@ -355,15 +345,15 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         }
     }
 
-    // Quality order: motion_compensated > motion_adaptive > weave > bob.
-    // The decoder passes this string to deinterlace_vaapi on the HW-decode path.
-    // Empty string means no HW deinterlacer; SW-decode path always uses bwdif.
+    // Quality order motion_compensated > motion_adaptive > weave > bob. The best mode feeds
+    // deinterlace_vaapi on the HW-decode path; empty means no HW deinterlacer (SW decode
+    // deinterlaces in software anyway).
     std::array<VAProcFilterCapDeinterlacing, VAProcDeinterlacingCount> deintCaps{};
     auto numDeintCaps = static_cast<unsigned int>(deintCaps.size());
     if (vaQueryVideoProcFilterCaps(vaDisplay, contextId, VAProcFilterDeinterlacing, deintCaps.data(), &numDeintCaps) ==
         VA_STATUS_SUCCESS) {
-        // Mode names come from config.h's VppDeintModeArg() so the probe, ClampDeinterlaceMode
-        // (filter.cpp), and the diagnostic log all share one source of truth for the quality order.
+        // Names from VppDeintModeArg() (config.h): the probe, ClampDeinterlaceMode() and the log share
+        // one quality order.
         struct DeintModeRow {
             VAProcDeinterlacingType type;
             VppDeintMode mode;
@@ -378,9 +368,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         // Driver bug guard: same overflow risk as numFilters / numProfiles.
         const std::span<const VAProcFilterCapDeinterlacing> validDeintCaps{
             deintCaps.data(), std::min(static_cast<size_t>(numDeintCaps), deintCaps.size())};
-        // Mask EVERY advertised mode, not just the best: ClampDeinterlaceMode needs to know which lower
-        // modes actually exist (a GPU may advertise only one). Descending quality
-        // order means the first hit is also the default best mode.
+        // Mask EVERY advertised mode, not just the best: ClampDeinterlaceMode() needs to know which
+        // lower modes exist (a GPU may advertise only one). In descending order the first hit is the best.
         for (const auto &[type, mode] : kDeintModes) {
             if (std::ranges::any_of(validDeintCaps, [type](const auto &c) -> bool { return c.type == type; })) {
                 caps.deinterlaceModeMask |= 1U << static_cast<unsigned>(mode);
@@ -394,9 +383,9 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     vaDestroyContext(vaDisplay, contextId);
     vaDestroySurfaces(vaDisplay, &surface, 1);
     vaDestroyConfig(vaDisplay, configId);
-    // vaRaii destructor runs vaTerminate + close(fd) here.
+    // vaRaii terminates the display and closes the fd on return.
 
-    // Log the full advertised set so ClampDeinterlaceMode's choice on limited drivers is explainable.
+    // The full advertised set, so ClampDeinterlaceMode()'s choice on limited drivers is explainable.
     std::string deintModes;
     for (int rank = 0; rank < CONFIG_VPP_DEINT_MODE_COUNT; ++rank) {
         if ((caps.deinterlaceModeMask & (1U << static_cast<unsigned>(rank))) != 0) {
@@ -414,13 +403,11 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
 }
 
 // ============================================================================
-// === DISPLAY CAPABILITIES (KMS + EDID HDR) ===
+// === DISPLAY CAPABILITIES ===
 // ============================================================================
 
 auto DisplayCaps::CanDriveHdrPlane() const noexcept -> bool {
-    // All seven KMS conditions must hold before attempting an HDR atomic commit.
-    // Missing any one causes the commit to silently fall back or EINVAL at the kernel.
-    // Sink EDID flags are NOT checked here; HdrMode::On bypasses the sink check.
+    // Missing any one of these makes an HDR commit silently fall back or fail with EINVAL.
     return hasHdrOutputMetadata && hasColorspaceEnum && colorspaceBt2020Ycc && hasMaxBpc && maxBpcSupported >= 10 &&
            planeSupportsP010 && planeColorEncodingValid && planeColorEncodingBt2020;
 }
@@ -453,10 +440,10 @@ constexpr size_t EDID_BLOCK_BYTES = 128;                 ///< Every EDID block i
 constexpr size_t EDID_CHECKSUM_OFFSET = 127;             ///< Byte 127 is the block checksum (not a data block)
 constexpr size_t EDID_EXTENSION_COUNT_OFFSET = 126;      ///< Byte 126 of base block: number of extension blocks
 
-/// Parse one 128-byte CTA-861 extension block (tag byte 0x02) for HDR EOTF and BT.2020 YCC.
-/// Per CTA-861-G sec.7.3, a DTD offset of 0 means "no DTDs"; data blocks span [4, checksum).
-/// Malformed blocks are silently ignored. Results are OR'd into @p caps so multiple extension
-/// blocks accumulate rather than overwrite.
+/// Parse one 128-byte CTA-861 extension block (tag 0x02) for HDR EOTF and BT.2020 YCC. Per
+/// CTA-861-G sec.7.3 a DTD offset of 0 means "no DTDs"; data blocks then span [4, checksum).
+/// Malformed blocks are ignored. Results are OR'd into @p caps, so several extension blocks
+/// accumulate.
 auto ParseCtaExtension(std::span<const uint8_t> ext, DisplayCaps &caps) noexcept -> void {
     if (ext.size() < 4 || ext[0] != 0x02) {
         return;
@@ -497,7 +484,7 @@ auto ParseEdidHdrCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcept
     if (edid.size() < EDID_BLOCK_BYTES) {
         return;
     }
-    // Bounded by edid.size() >= EDID_BLOCK_BYTES (128) check above; the offset is < 128.
+    // In bounds: offset 126 < EDID_BLOCK_BYTES, the minimum size checked above.
     const size_t extCount = edid[EDID_EXTENSION_COUNT_OFFSET];
     for (size_t i = 0; i < extCount; ++i) {
         const size_t extOffset = EDID_BLOCK_BYTES * (i + 1);
@@ -509,7 +496,7 @@ auto ParseEdidHdrCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcept
 }
 
 // ============================================================================
-// === AUDIO SINK CAPABILITIES (CEA-861 ELD) ===
+// === AUDIO SINK CAPABILITIES ===
 // ============================================================================
 
 auto AudioSinkCaps::Supports(AVCodecID codec) const noexcept -> bool {
@@ -526,31 +513,47 @@ auto AudioSinkCaps::Supports(AVCodecID codec) const noexcept -> bool {
             return ac4;
         case AV_CODEC_ID_MPEGH_3D_AUDIO:
             return mpegh;
-        // AV_CODEC_ID_AAC / AV_CODEC_ID_AAC_LATM deliberately fall through: the `aac` cap is
-        // probed for diagnostics only, and current routing keeps both codecs on the PCM path.
+        // AV_CODEC_ID_AAC / AV_CODEC_ID_AAC_LATM land here on purpose: `aac` is diagnostics only,
+        // and both codecs stay on the PCM path.
         default:
             return false;
     }
 }
 
+auto FormatSpeakerAlloc(uint8_t alloc) noexcept -> std::string {
+    // Bit order of the CEA-861 Speaker Allocation mask.
+    static constexpr std::array<std::string_view, 7> kSpeakerNames{"FL/FR", "LFE",     "FC",     "RL/RR",
+                                                                   "RC",    "FLC/FRC", "RLC/RRC"};
+    std::string out;
+    for (unsigned bit = 0; bit < kSpeakerNames.size(); ++bit) {
+        if ((alloc & (1U << bit)) != 0U) {
+            if (!out.empty()) {
+                out += ' ';
+            }
+            out.append(kSpeakerNames.at(bit));
+        }
+    }
+    return out.empty() ? std::string{"none"} : out;
+}
+
 namespace {
 
-/// CEA-861 ELD fixed-header length (bytes 0-19); see kernel sound/hda/hda_eld.c.
+/// ELD fixed-header length (bytes 0-19); see kernel sound/hda/hda_eld.c.
 constexpr unsigned ELD_HEADER_BYTES = 20;
 constexpr unsigned CEA_SAD_BYTES = 3; ///< Each CEA-861 Short Audio Descriptor is 3 bytes.
 
 // Audio Format Codes (AFC): CEA-861-D Table 37 / CTA-861-H Table 38. SAD byte 0 bits [6:3].
 constexpr uint8_t CEA_LPCM = 0x01;     ///< Linear PCM (carries the sink's PCM channel/rate caps)
 constexpr uint8_t CEA_AC3 = 0x02;      ///< Dolby Digital (AC-3)
-constexpr uint8_t CEA_AAC = 0x06;      ///< AAC (0x05 = MPEG-2 multichannel, 0x08 = ATRAC)
+constexpr uint8_t CEA_AAC = 0x06;      ///< AAC LC (not 0x05 MPEG-2 multichannel or 0x08 ATRAC)
 constexpr uint8_t CEA_DTS = 0x07;      ///< DTS Coherent Acoustics
 constexpr uint8_t CEA_EAC3 = 0x0A;     ///< Dolby Digital Plus (E-AC-3)
-constexpr uint8_t CEA_DTSHD = 0x0B;    ///< DTS-HD Master Audio
+constexpr uint8_t CEA_DTSHD = 0x0B;    ///< DTS-HD (Master Audio / High Resolution)
 constexpr uint8_t CEA_TRUEHD = 0x0C;   ///< Dolby TrueHD (Atmos is a metadata layer on top)
-constexpr uint8_t CEA_EXTENDED = 0x0F; ///< Extended format escape -- read EAFC from byte 2 [7:3]
+constexpr uint8_t CEA_EXTENDED = 0x0F; ///< Extended format escape: EAFC in byte 2 [7:3]
 
-// EAFC AAC-family advertisements (CTA-861 Audio Coding Extension Type). 0x01/0x02 are the legacy
-// CEA-861-E HE-AAC codes; 0x04-0x0A are the MPEG-4 variants. All map to AudioSinkCaps::aac.
+// EAFC codes (CTA-861 Audio Coding Extension Type). The AAC family maps to AudioSinkCaps::aac:
+// 0x01/0x02 are the legacy CEA-861-E HE-AAC codes, 0x04-0x0A the MPEG-4 ones.
 constexpr uint8_t CEA_EXT_HE_AAC = 0x01;        ///< HE-AAC (legacy)
 constexpr uint8_t CEA_EXT_HE_AAC_V2 = 0x02;     ///< HE-AAC v2 (legacy)
 constexpr uint8_t CEA_EXT_MP4_HE_AAC = 0x04;    ///< MPEG-4 HE-AAC
@@ -578,18 +581,18 @@ auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<Au
     if (eld.size() < ELD_HEADER_BYTES) {
         return std::nullopt;
     }
-    // An all-zero blob is a transient/disconnected ELD, not a real PCM-only sink (a valid ELD has a
-    // non-zero version/length header). Reject it so ProbeSinkCaps keeps scanning other indices and
+    // An all-zero blob is a transient/disconnected ELD, not a PCM-only sink (a valid ELD has a
+    // non-zero version/length header). Rejected so ProbeSinkCaps() keeps scanning other indices and
     // Multichannel mode isn't pinned to stereo by a bogus pcmMaxChannels=2.
     if (std::ranges::all_of(eld, [](uint8_t byte) noexcept -> bool { return byte == 0; })) {
         return std::nullopt;
     }
 
     AudioSinkCaps caps{};
-    caps.elded = true;
+    caps.hasEld = true;
 
-    // Every eld[] index below is bounds-checked: the size >= ELD_HEADER_BYTES gate above covers bytes
-    // 4/5/7; the sadOffset + sadCount*CEA_SAD_BYTES gate covers each SAD's 3 bytes.
+    // Every eld[] index below is in bounds: the ELD_HEADER_BYTES gate covers bytes 4/5/7, the
+    // sadOffset + sadCount*CEA_SAD_BYTES gate each SAD's 3 bytes.
 
     // ELD layout (kernel sound/hda/hda_eld.c):
     //   Byte 4 [4:0] = MNL (Monitor Name Length)
@@ -619,8 +622,7 @@ auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<Au
 
         switch (formatCode) {
             case CEA_LPCM: {
-                // Stays in the documented [2, 8] range by construction: the field starts at 2 and
-                // channels = (byte0 & 0x07) + 1 is at most 8, so no explicit clamp is needed.
+                // Stays within 2..8 without a clamp: the field starts at 2, and channels is at most 8.
                 caps.pcmMaxChannels = static_cast<uint8_t>(std::max<unsigned>(caps.pcmMaxChannels, channels));
                 for (const auto &[bit, hz] : CEA_LPCM_RATE_BITS) {
                     if ((sadByte1 & bit) != 0) {
@@ -633,7 +635,7 @@ auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<Au
                 caps.ac3 = true;
                 break;
             case CEA_AAC:
-                // Diagnostic only: recorded but never enables passthrough (AAC stays on the PCM path).
+                // Diagnostics only: never enables passthrough (AAC stays on the PCM path).
                 caps.aac = true;
                 break;
             case CEA_DTS:
@@ -676,27 +678,11 @@ auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<Au
         }
     }
 
-    // A sink may advertise several LPCM SADs (e.g. one per bit depth), repeating rates. Keep
-    // pcmRates a sorted, duplicate-free set so it logs cleanly and tests deterministically.
+    // A sink may list several LPCM SADs (typically one per channel count) with repeated rates: keep
+    // pcmRates sorted and duplicate-free so it logs cleanly and tests deterministically.
     std::ranges::sort(caps.pcmRates);
     const auto dup = std::ranges::unique(caps.pcmRates);
     caps.pcmRates.erase(dup.begin(), dup.end());
 
     return caps;
-}
-
-auto DescribeSpeakerAlloc(uint8_t alloc) noexcept -> std::string {
-    // CEA-861 / ELD speaker-allocation bitmask (ELD byte 7, bits 6:0): one bit per speaker group present.
-    static constexpr std::array<std::string_view, 7> kSpeakerNames{"FL/FR", "LFE",     "FC",     "RL/RR",
-                                                                   "RC",    "FLC/FRC", "RLC/RRC"};
-    std::string out;
-    for (unsigned bit = 0; bit < kSpeakerNames.size(); ++bit) {
-        if ((alloc & (1U << bit)) != 0U) {
-            if (!out.empty()) {
-                out += ' ';
-            }
-            out.append(kSpeakerNames.at(bit));
-        }
-    }
-    return out.empty() ? std::string{"none"} : out;
 }

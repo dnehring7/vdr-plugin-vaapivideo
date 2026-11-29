@@ -1,0 +1,22 @@
+# Editor (clangd) setup. The build gets these flags from pkg-config and the Makefile; without them
+# clangd stops at the first FFmpeg or libdrm header and every later diagnostic is a cascade.
+CompileFlags:
+  Add:
+    - -xc++
+    - -std=c++20
+    # Fedora's FFmpeg headers; Debian and Ubuntu install them on the default path.
+    - -I/usr/include/ffmpeg
+    - -I/usr/include/libdrm
+    - -D_GNU_SOURCE
+    - -D_FILE_OFFSET_BITS=64
+    # VDR's tr() pastes the plugin name into the gettext domain.
+    - '-DPLUGIN_NAME_I18N="vaapivideo"'
+    # The make DEV_WARNINGS=1 set, without -Werror.
+    - -Wall
+    - -Wextra
+    - -pedantic
+    - -Wformat=2
+    - -Wconversion
+    - -Wsign-conversion
+    - -Wshadow
+    - -Wnull-dereference

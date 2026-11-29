@@ -17,12 +17,12 @@ the plugin refuses to start without it.
 
 | Component   | Capabilities                                                                                       |
 |-------------|----------------------------------------------------------------------------------------------------|
-| Decode      | MPEG-2, H.264 (incl. High 10), HEVC (incl. Main 10), AV1 Main / Main 10 — hardware (VAAPI) with per-profile software fallback |
+| Decode      | MPEG-2, H.264 (incl. High 10), HEVC (incl. Main 10), AV1 Main / Main 10, VP9 (incl. Profile 2), VVC — hardware (VAAPI) with per-profile software fallback |
 | Filters     | Deinterlace and DAR-preserving scale — hardware (VAAPI VPP) or software (bwdif, swscale); opt-in denoise and sharpen, hardware or software (hqdn3d, unsharp) |
 | Audio       | PCM decode/downmix with sink-driven multichannel output; IEC61937 passthrough (AC-3, E-AC-3, DTS, DTS-HD, TrueHD) |
 | Display     | DRM atomic mode-setting, double-buffered page-flip, BT.709 SDR + BT.2020 HDR10/HLG passthrough, optional runtime resolution / refresh-rate matching |
 | OSD         | True-color hardware overlay on a dedicated DRM plane, alpha-blended over the video plane           |
-| Mediaplayer | Local files (MP4, MKV, TS, WebM, …), http(s)/ftp URLs, m3u/m3u8 playlists, trick play (fast/slow, forward/backward), audio-track switching, text subtitles — see [Mediaplayer](#mediaplayer) |
+| Mediaplayer | Local files (MP4, MKV, TS, WebM, …), http(s)/ftp URLs, m3u/m3u8 playlists, trick play (fast/slow, forward/backward), audio-track switching, text and DVB subtitles, resume bookmarks — see [Mediaplayer](#mediaplayer) |
 | DVD         | Output for the dvd plugin: menus, still frames, DVD subtitles, AC-3/DTS/LPCM/MPEG audio — see [DVD plugin](#dvd-plugin) |
 | A/V sync    | Audio-mastered, EMA-smoothed, proportional with hard-transient bypass — see [AVSYNC.md](AVSYNC.md) |
 
@@ -34,8 +34,8 @@ the plugin refuses to start without it.
 | Linux kernel | 5.15+   | DRM atomic modeset, universal planes, COLOR_ENCODING / COLOR_RANGE, HDR_OUTPUT_METADATA |
 | VDR          | 2.6.6+  | `APIVERSNUM >= 20606`                                                                   |
 | FFmpeg       | 7.0+    | `libavcodec >= 61.3.100`, built with `--enable-vaapi`                                   |
-| libva        | 1.22+   | `VAProfileVVCMain10` is unconditionally referenced                                      |
-| C++ compiler | C++20   | GCC 12+ or Clang 16+                                                                    |
+| libva        | 2.22+   | VA-API 1.22 (the version `pkg-config` reports); `VAProfileVVCMain10` is unconditionally referenced |
+| C++ compiler | C++20   | GCC 13+ or Clang 16+ (`std::format`)                                                    |
 
 ### Supported VAAPI drivers
 
@@ -55,8 +55,9 @@ not implement the Video Processing Pipeline (VPP) that this plugin requires.
 Signed Fedora 45, Debian 13, and Ubuntu 26.04 LTS package repositories are
 published on every
 [GitHub release](https://github.com/dnehring7/vdr-plugin-vaapivideo/releases)
-and served via GitHub Pages. All configs reference the signing key at
-<https://github.com/dnehring7.gpg>.
+and served via GitHub Pages. They are signed with the key at
+<https://github.com/dnehring7.gpg>, which the Fedora `.repo` file fetches and
+the Debian/Ubuntu `.sources` files carry inline.
 
 <details>
 <summary>Fedora 45 (x86_64)</summary>
@@ -91,8 +92,9 @@ sudo apt update
 sudo apt install vdr-plugin-vaapivideo
 ```
 
-The Ubuntu build links against FFmpeg 8 and Ubuntu's `vdr-dev` 2.6.9, and is a
-separate ABI from the Debian Trixie build — install one or the other, not both.
+The Ubuntu build links against FFmpeg 8, the Debian Trixie build against
+FFmpeg 7.1, so the two packages are not interchangeable — use the repository of
+your distribution.
 
 </details>
 
@@ -104,7 +106,7 @@ After installing a package, continue with [Permissions](#3-permissions) and
 <details>
 <summary>Fedora / RHEL / openSUSE</summary>
 
-    dnf install gcc-c++ make git pkgconf \
+    dnf install gcc-c++ make git pkgconf gettext \
         vdr-devel \
         libdrm-devel \
         alsa-lib-devel \
@@ -116,7 +118,7 @@ After installing a package, continue with [Permissions](#3-permissions) and
 <details>
 <summary>Debian / Ubuntu</summary>
 
-    apt install g++ make git pkgconf \
+    apt install g++ make git pkgconf gettext \
         vdr-dev \
         libdrm-dev \
         libasound2-dev \
@@ -135,9 +137,10 @@ After installing a package, continue with [Permissions](#3-permissions) and
     echo "media-fonts/corefonts MSttfEULA" >> /etc/portage/package.license
     emerge -av \
         sys-devel/gcc \
-        sys-devel/make \
+        dev-build/make \
         dev-vcs/git \
         dev-util/pkgconf \
+        sys-devel/gettext \
         media-video/vdr \
         x11-libs/libdrm \
         media-libs/alsa-lib \
@@ -256,8 +259,8 @@ Find the device with:
 | `-c NAME`, `--connector=NAME`    | first connected | DRM connector name (e.g. `HDMI-A-1`, `DP-2`)          |
 | `-D`, `--detached`               | off             | Start without opening the DRM/VAAPI/ALSA hardware     |
 | `-d DEV`, `--drm=DEV`            | auto-detect     | DRM device path (`/dev/dri/cardN`)                    |
-| `-m DIR`, `--media-dir=DIR`      | `/`             | Mediaplayer file-browser root directory               |
-| `-r WxH@R`, `--resolution=WxH@R` | `1920x1080@50`  | Default output resolution and refresh rate (whole Hz, max 3840×2160) |
+| `-m DIR`, `--media-dir=DIR`      | `/`             | Mediaplayer file-browser start folder; deletes stay inside it |
+| `-r WxH@R`, `--resolution=WxH@R` | `1920x1080@50`  | Default output resolution and refresh rate (whole Hz, 23–120; max 3840×2160) |
 | `-t`, `--trace`                  | off             | Emit the A/V-sync and stream-start diagnostics (needs `vdr -l 3`) |
 
 Use `-d` explicitly when multiple GPUs are present, and `-c` to select a
@@ -268,44 +271,47 @@ specific output when multiple displays are connected (names as under
 fallback for [display mode switching](#display-mode-switching), and is restored
 when playback ends. Its rate is whole Hz: where a panel offers both 59.94 and
 60.000, `@60` takes 60.000 and falls back to 59.94 only when 60.000 is absent.
+A size the connector does not offer falls back to the display's preferred mode.
 
 `--detached` brings VDR up without grabbing the GPU, DRM master, or ALSA
-device. Hardware initialization runs on the first primary-device promotion or
-on SVDRP `PLUG vaapivideo ATTA` — useful for hosts that yield the display to
+device. Hardware initialization runs on the first primary-device switch after
+startup or on SVDRP `PLUG vaapivideo ATTA` — useful for hosts that yield the display to
 another application at boot.
 
 ### Setup menu
 
     Setup → Plugins → vaapivideo
 
+Defaults are in **bold**.
+
 | Setting                          | Range            | Description                                                                                          |
 |----------------------------------|------------------|------------------------------------------------------------------------------------------------------|
 | **Audio** | | |
-| `Audio passthrough`              | auto / on / off  | IEC61937 passthrough policy (see [Audio settings](#audio-settings))                                  |
-| `PCM channels`                   | auto / stereo / multichannel | Decoded-PCM channel layout (see [Audio settings](#audio-settings))                        |
-| `PCM audio latency (ms)`         | −200 … 200       | A/V offset applied when audio is decoded to PCM                                                      |
-| `Passthrough audio latency (ms)` | −200 … 200       | A/V offset applied when audio is forwarded as IEC61937                                               |
+| `Audio passthrough`              | **auto** / on / off | IEC61937 passthrough policy (see [Audio settings](#audio-settings))                               |
+| `PCM channels`                   | **auto** / stereo / multichannel | Decoded-PCM channel layout (see [Audio settings](#audio-settings))                    |
+| `PCM audio latency (ms)`         | −200 … 200 (**0**) | A/V offset applied when audio is decoded to PCM                                                    |
+| `Passthrough audio latency (ms)` | −200 … 200 (**0**) | A/V offset applied when audio is forwarded as IEC61937                                             |
 | **Video** | | |
-| `Deinterlacing`                  | auto / hardware: motion adaptive / weave / bob / software: bwdif / w3fdif | Deinterlacer policy (see [Post-processing](#post-processing)) |
-| `Denoising`                      | auto / off / software: light / medium / hardware | Denoise policy                                                                       |
-| `Denoising strength`             | 1 … 64           | Strength of `hardware` denoising (default 4); listed only while it is selected                       |
-| `Scaling`                        | auto (hardware, HQ) / hardware: fast / software: lanczos (HQ) / bilinear (fast) | Scaler selection                                      |
-| `Sharpening`                     | auto / off / software: light / medium / hardware | Sharpen policy                                                                       |
-| `Sharpening strength`            | 1 … 64           | Strength of `hardware` sharpening (default 20); listed only while it is selected                     |
-| `HDR passthrough`                | auto / on / off  | HDR10 / HLG output policy (see [HDR](#hdr))                                                          |
-| **Display mode** — all off by default | | |
-| `Match refresh rate`             | off / on         | Track the source frame rate with the display refresh rate                                            |
-| `Match resolution`               | off / on         | Track the source coded size with the display resolution                                              |
-| `Minimum resolution`             | 576p / 720p / 1080p / 2160p | Floor for the resolution search; set to the panel's native height to pin the resolution |
-| `Maximum refresh rate`           | 50 / 60 / 100 / 120 Hz / unlimited | Ceiling for the refresh-multiple search                                             |
-| `Switch for live TV`             | off / on         | Allow mode switching while watching live TV                                                          |
-| `Switch for recordings`          | off / on         | Allow mode switching while replaying recordings                                                      |
-| `Switch for mediaplayer`         | off / on         | Allow mode switching in the integrated mediaplayer                                                   |
+| `Deinterlacing`                  | **auto** / hardware: motion adaptive / weave / bob / software: bwdif / w3fdif | Deinterlacer policy (see [Post-processing](#post-processing)) |
+| `Denoising`                      | **auto** / off / software: light / medium / hardware | Denoise policy                                                                   |
+| `Denoising strength`             | 1 … 64 (**4**)   | Strength of `hardware` denoising; listed only while it is selected                                   |
+| `Scaling`                        | **auto (hardware, HQ)** / hardware: fast / software: lanczos (HQ) / bilinear (fast) | Scaler selection                                  |
+| `Sharpening`                     | **auto** / off / software: light / medium / hardware | Sharpen policy                                                                   |
+| `Sharpening strength`            | 1 … 64 (**20**)  | Strength of `hardware` sharpening; listed only while it is selected                                  |
+| `HDR passthrough`                | **auto** / on / off | HDR10 / HLG output policy (see [HDR](#hdr))                                                       |
+| **Display mode** | | |
+| `Match refresh rate`             | **off** / on     | Track the source frame rate with the display refresh rate                                            |
+| `Match resolution`               | **off** / on     | Track the source coded size with the display resolution                                              |
+| `Minimum resolution`             | 576p / **720p** / 1080p / 2160p | Floor for the resolution search; set to the panel's native height to pin the resolution |
+| `Maximum refresh rate`           | 50 / **60** / 100 / 120 Hz / unlimited | Ceiling for the refresh-multiple search                                         |
+| `Switch for live TV`             | **off** / on     | Allow mode switching while watching live TV                                                          |
+| `Switch for recordings`          | **off** / on     | Allow mode switching while replaying recordings                                                      |
+| `Switch for mediaplayer`         | **off** / on     | Allow mode switching in the integrated mediaplayer                                                   |
 | **Zoom** | | |
-| `Zoom level N`                   | 0 … 499          | Zoom-in factor of level N (1–5) in tenths-of-% (`344` = +34.4%); 0 disables the level                |
+| `Zoom level N`                   | 0 … 499 (**344 / 125 / 0 / 0 / 0**) | Zoom-in factor of level N (1–5) in tenths-of-% (`344` = +34.4%); 0 disables the level |
 | **General** | | |
-| `Clear display on channel switch`| off / on         | Paint a black frame on channel switch instead of keeping the previous channel's last frame           |
-| `Quick action`                   | off / zoom / mediaplayer / audio passthrough | Hide the main-menu entry and let `@vaapivideo` run this one action directly (see [Manual zoom](#manual-zoom)) |
+| `Clear display on channel switch`| **off** / on     | Paint a black frame on channel switch instead of keeping the previous channel's last frame           |
+| `Quick action`                   | **off** / zoom / mediaplayer / audio passthrough | Hide the main-menu entry and let `@vaapivideo` run this one action directly (see [Manual zoom](#manual-zoom)) |
 
 ### Audio settings
 
@@ -325,9 +331,10 @@ what is playing at once, with a short audio gap while the output reopens.
 
 The third line of the plugin menu toggles passthrough without the setup page:
 `off` ⇄ the mode it was switched off from (`auto` if VDR started with `off`),
-bindable to one key (see [Manual zoom](#manual-zoom)). The toggle lasts until
-VDR restarts; the setup value stays the startup default. Typical use: `off` for
-TV on the TV speakers, one key press for bitstream when the AVR is switched on.
+bindable to one key (see [Manual zoom](#manual-zoom)). The toggle is not saved:
+VDR restarts with the setup value, unless the setup page is confirmed while
+toggled. Typical use: `off` for TV on the TV speakers, one key press for
+bitstream when the AVR is switched on.
 
 Passthrough also flips the IEC 60958-3 "non-audio" bit (AES0 bit 1) that tells
 the sink a bitstream, not PCM, is coming, and clears it again on every close
@@ -338,12 +345,10 @@ HDMI pin) uses index 0. The log names the element it picked:
 `IEC958 Playback Default on hw:0 -- iface=MIXER device=0 index=0`, and every
 *change* as `IEC958 AES0 0x04 -> 0x06 (non-audio)`. The bit is re-asserted on
 every device open (the kernel's cached value can drift from the link across an
-AVR power-cycle or a hotplug); only a write that changes it is logged. So a
-passthrough-to-passthrough reopen logs the bit dropping and returning, and a
-switch that keeps the device open logs nothing. If the log instead reports
-`not resolved`, the card exposes no such control (an ALSA `default`/dmix device
-does not) and the bit is left alone — passthrough still works on sinks that key
-off the IEC61937 preamble alone. TrueHD and DTS-HD Master Audio are the
+AVR power-cycle or a hotplug); only a write that changes it is logged. If the
+log instead reports `not resolved`, the card exposes no such control (an ALSA
+`default`/dmix device does not) and the bit is left alone — passthrough still
+works on sinks that key off the IEC61937 preamble alone. TrueHD and DTS-HD Master Audio are the
 exception: the kernel enables their 8-channel high-bitrate carrier (192 kHz,
 176.4 kHz for the 44.1 kHz family) only for a non-audio stream, else it plays
 as full-scale noise. Without a control resolved for this very output, on a
@@ -374,10 +379,9 @@ direct `hw:`/`plughw:` device (see
 [step 6](#6-configure-the-alsa-audio-device)).
 
 **Latency** — the two knobs are split because a receiver doing its own
-bitstream decode adds a different delay than the PCM path. Both default to
-0 ms; adjust only if a residual offset remains after the sync controller has
-settled. See [AVSYNC.md](AVSYNC.md#steady-state-offset) for the sign
-convention.
+bitstream decode adds a different delay than the PCM path. Adjust them only if
+a residual offset remains after the sync controller has settled. See
+[AVSYNC.md](AVSYNC.md#steady-state-offset) for the sign convention.
 
 ### Post-processing
 
@@ -412,7 +416,8 @@ a rebuild would lose the pictures the deinterlacer still holds.
   `software: light / medium` are `unsharp` presets.
 - **Scaling** — `auto (hardware, HQ)` is high-quality GPU scaling and the right
   choice almost always; the alternatives are niche fallbacks for GPUs whose
-  scaler is suspect.
+  scaler is suspect. A 4K source always gets the fast GPU scaler: 4K decoding
+  already loads the GPU.
 
 The `hardware` denoiser and sharpener need a driver that offers them (the
 startup log line `VPP -- denoise=… sharpen=…` says so) and leave UHD alone,
@@ -420,7 +425,7 @@ where 4K decoding and scaling already load the GPU. Hardware denoising also
 pauses while scaling runs in software: it belongs in front of the scaler, and
 that slot is then inside the software block.
 
-The software block runs at field rate (1080i50 becomes 50 fps through every
+The software block runs at field rate (1080i25 becomes 50 fps through every
 software filter), so a low-power CPU can saturate and drop frames. If playback
 can't keep up: use `w3fdif`, drop software denoising and sharpening, or return
 to the hardware path.
@@ -431,12 +436,13 @@ filter graph is rebuilt in place, no channel switch needed.
 ### Display mode switching
 
 By default the plugin programs the `--resolution` mode once at startup and
-never changes it. **Everything in this group is off by default**: two policies
-decide *what* is tracked, three source switches decide *when* a change is
-allowed, and nothing happens until at least one of each is enabled.
+never changes it. **All five switches in this group are off by default**: two
+policies decide *what* is tracked, three source switches decide *when* a change
+is allowed, and nothing happens until at least one of each is enabled.
 
 - **Match refresh rate** — picks the highest exact integer multiple of the
-  source frame rate at or below `Maximum refresh rate`: 25p → 50 Hz, 24p → 24
+  source frame rate at or below `Maximum refresh rate` (default 60 Hz; the
+  source's own rate is always allowed): 25p → 50 Hz, 24p → 24
   or 48 Hz, 29.97p → 59.94 Hz. Exact rates are recomputed from the mode
   timings, so 59.94 and 60.000 are distinguished; when no exact multiple
   exists, a 0.5% tolerance retry lets 59.94 content settle on a 60 Hz-only
@@ -444,29 +450,30 @@ allowed, and nothing happens until at least one of each is enabled.
   50 Hz). Landing on the right rate removes frame-rate resampling entirely —
   the judder of 24p on a 50 Hz mode disappears.
 - **Match resolution** — picks the smallest mode that still covers the
-  stream's coded size, never below `Minimum resolution`. Mapping 1:1 lets the
-  TV do the upscale (usually better) and cuts memory bandwidth on UHD panels.
-  Setting `Minimum resolution` to the panel's native height pins the
-  resolution while leaving refresh matching free. Off-aspect modes and CEA
-  pixel-repetition rasters (1440×576, 2880×576) are filtered out. Anamorphic
-  SD modes (720×576 flagged 16∶9) are fully compensated: the picture is fitted
-  for the non-square pixels, the OSD stays aligned, and `GRAB` screenshots are
-  widened back to square pixels. The mode inventory tags such modes
-  `[anamorphic 64:45]`.
+  stream's coded size, never below `Minimum resolution` (default 720p).
+  Mapping 1:1 lets the TV do the upscale (usually better) and cuts memory
+  bandwidth on UHD panels. Setting `Minimum resolution` to the panel's native
+  height pins the resolution while leaving refresh matching free. Interlaced
+  and off-aspect modes and CEA pixel-repetition rasters (1440×576, 2880×576)
+  are filtered out. Anamorphic SD modes (720×576 flagged 16:9) are fully
+  compensated: the picture is fitted for the non-square pixels, the OSD stays
+  aligned, and `GRAB` screenshots are widened back to square pixels. The mode
+  inventory tags such modes `[anamorphic 64:45]`.
 
 Switches happen **proactively** when the mediaplayer opens a file, and
 **reactively** for live TV and recordings once the stream's timing is stable
 (1.5 s stability, at most one switch per 3 s — rapid zapping produces at most
 one switch, on the channel you stayed on). Trick play never triggers a switch.
 The default mode is restored whenever mode switching is no longer in charge of
-what is playing.
+what is playing, and 5 s after playback ends in something that shows no video
+(radio, a scrambled channel).
 
-A mode change re-trains the HDMI link, so the panel goes black for roughly half
-a second — the same blank a source switch on the TV produces. HDMI audio pauses
-with it, and the audio output is not reconfigured until the link is back: on
-Intel graphics, a TrueHD or DTS-HD Master Audio stream set up in that pause
-leaves HDMI audio silent until the sound driver re-initializes. The OSD re-lays
-itself out within about a second.
+A mode change re-trains the HDMI link, so the panel goes black for half a
+second to a second — the same blank a source switch on the TV produces. HDMI
+audio pauses with it, and the audio output is not reconfigured until the link
+is back: on Intel graphics, a TrueHD or DTS-HD Master Audio stream set up in
+that pause leaves HDMI audio silent until the sound driver re-initializes. The
+OSD re-lays itself out within about a second.
 
 > **Caution:** a **resolution** change resizes the OSD mid-session, a path some
 > skins have never had to handle. Enabling only `Match refresh rate` avoids the
@@ -518,15 +525,16 @@ deinterlacing, and IEC61937 audio passthrough work identically.
 
 ### Starting playback
 
-- **Main menu → Mediaplayer** — file browser rooted at `--media-dir`
-  (default `/`). Directories enter on `OK`; m3u files launch as playlists;
+- **Main menu → VAAPI Video → Mediaplayer** — file browser that starts in
+  `--media-dir` (default `/`); `..` and `Back` climb above it, `Stop` leaves
+  the browser. Directories enter on `OK`; m3u files launch as playlists;
   media files play directly. `Yellow` deletes the file, playlist or folder
   under the cursor after a confirmation; a folder goes with everything in it,
   hidden files included, in the background. Nothing outside `--media-dir` is
-  deleted, and folders only with an explicit `--media-dir`, since the default
-  `/` would put the whole system in reach. Symlinks are removed, never
-  followed, and a delete stops at a mount point. The browser lists
-  `.mp4 .mkv .avi .mov .ts .m4v .webm` plus `.m3u/.m3u8`.
+  deleted, and folders only when it is not `/`, which would put the whole
+  system in reach. Symlinks are removed, never followed, and a delete stops at
+  a mount point. The browser lists `.mp4 .mkv .avi .mov .ts .m4v .webm` plus
+  `.m3u/.m3u8`, and no hidden (dot) entries.
 - **SVDRP** — `PLUG vaapivideo PLAY <uri>` accepts any URI libavformat can
   open (a video stream is required — audio-only formats are not supported).
 - **Remote key** — bind `@vaapivideo Down Ok` to a key in `keymacros.conf`,
@@ -540,6 +548,7 @@ deinterlacing, and IEC61937 audio passthrough work identically.
 | `OK`                       | Toggle replay-bar OSD                              |
 | `Play` / `Up`              | Resume normal playback (from pause or trick play)  |
 | `Pause` / `Down`           | Toggle pause; exits trick play into pause          |
+| `PlayPause`                | Toggle pause; exits fast trick play into play, slow motion into pause |
 | `FastFwd` / `FastRew`      | Trick play (see below)                             |
 | `Left` / `Right`           | Seek −/+ 10 s (exits trick play first)             |
 | `Green` / `Yellow`         | Seek −/+ 60 s (exits trick play first)             |
@@ -573,15 +582,16 @@ rewinding resumes normal playback.
 ### Tracks and subtitles
 
 The **Audio** key opens VDR's standard track menu for files with multiple
-audio tracks, listed by codec, layout, and language (e.g. `AC-3 5.1 (eng)`).
+audio tracks, listed by codec, layout, and language (e.g. `ac3 5.1 (eng)`).
 The initial track follows the VDR audio-language preference; compressed
 formats still pass through as IEC61937 when selected. If an audio codec cannot
 be opened, playback degrades to video-only instead of refusing the file.
 
-Embedded **text** subtitles (SubRip, ASS/SSA, mov_text) are selected with the
-**Subtitles** key via VDR's standard track chooser and rendered on the OSD,
-following VDR's subtitle transparency and offset settings. Bitmap formats
-(DVB subtitles, PGS) are not rendered on the mediaplayer path.
+Embedded text subtitles (SubRip, ASS/SSA, mov_text) and DVB bitmap subtitles
+are selected with the **Subtitles** key via VDR's standard track chooser and
+rendered on the OSD, following VDR's subtitle transparency and offset
+settings. PGS and other bitmap formats are not rendered on the mediaplayer
+path.
 
 ### Playlists and resume
 
@@ -590,14 +600,16 @@ relative paths resolve against the playlist's directory, and http(s) HLS
 manifests are forwarded to libavformat rather than parsed locally.
 
 The player keeps resume bookmarks for the five most recently stopped files in
-`setup.conf`. Restarting one of them resumes at its saved position; playing to
-the end resets it, and a file played to the end gives up its place, so the
-slots go to files with something left to watch. In the browser the status line
-shows the saved position of the file under the cursor. Each time the
-mediaplayer opens it drops the bookmarks of deleted files; bookmarks for files
-on media that is offline (an unmounted disk) are kept. After playback the
-browser reopens with the cursor on the last-played file, so `Stop`, `Yellow`,
-`OK` deletes a watched file.
+`setup.conf`. Restarting one of them, from the browser or SVDRP `PLAY`,
+resumes at its saved position; playing to the end resets it, and a file played
+to the end gives up its place, so the slots go to files with something left to
+watch. Playlists, URLs and unseekable streams always start from the beginning.
+In the browser the status line shows the saved position of the file under the
+cursor. Each time the browser opens it drops the bookmarks of deleted or
+renamed files; bookmarks for files on media that is offline (an unmounted
+disk) are kept. The browser opens with the cursor on the last-played file, and
+after playback it reopens by itself, so `Stop`, `Yellow`, `OK` deletes a
+watched file.
 
 ### Frame-rate handling
 
@@ -629,9 +641,9 @@ any Dolby track.
   second later.
 - dvd plugin 0.3.8 on VDR 2.8.3 (API 14) selects the Dolby track for every
   audio stream, and VDR drops the packets of any other track. Without the
-  bitstreamout plugin it decodes AC-3 to LPCM itself, so AC-3 is lost, and it
-  does not forward DTS at all. LPCM and MPEG audio play once the plugin
-  corrects the track, a moment into the title.
+  bitstreamout plugin it decodes AC-3 to LPCM itself, which VDR then drops
+  too, so AC-3 is silent; DTS it does not forward at all. LPCM and MPEG audio
+  play once the plugin corrects the track, a moment into the title.
 
 
 ## HDR
@@ -667,9 +679,11 @@ layer's cross-compatibility, which the plugin logs when the file opens:
 | DV profile | Base layer compatibility | Result                              |
 |------------|--------------------------|-------------------------------------|
 | 8.1        | HDR10                    | Plays as HDR10 (no dynamic metadata)|
+| 8.2        | SDR                      | Plays as SDR                        |
 | 8.4        | HLG                      | Plays as HLG                        |
 | 7          | HDR10                    | Base layer plays as HDR10           |
-| 4 / 5      | none                     | SDR fallback                        |
+| 4          | SDR                      | Base layer plays as SDR             |
+| 5          | none                     | Wrong colors (IPT-PQ base layer)    |
 
 ### Dynamic HDR
 
@@ -714,14 +728,14 @@ detection does that.
 | `PLUG vaapivideo CONF`         | Current configuration summary                              |
 | `PLUG vaapivideo MODE`         | Display-mode inventory, active/default mode, current match decision |
 | `PLUG vaapivideo DETA`         | Detach from DRM/VAAPI hardware (release for other apps)    |
-| `PLUG vaapivideo ATTA`         | Re-attach to DRM/VAAPI hardware; if primary, resume output |
+| `PLUG vaapivideo ATTA`         | Re-attach to DRM/VAAPI hardware as the primary device and resume output |
 | `PLUG vaapivideo PLAY <uri>`   | Start mediaplayer on a file, URL, or `.m3u/.m3u8` playlist |
 | `PLUG vaapivideo ZOOM [next\|0-5]` | Cycle manual zoom (`next`) or select a stop (0 = off)  |
 | `PLUG vaapivideo TRACE [on\|off]` | Turn A/V-sync and stream-start tracing on or off (no argument queries) |
 
 `DETA` hands the display to another application and `ATTA` reclaims it without
-restarting VDR; when the plugin is the primary device, `ATTA` also re-tunes the
-channel so data flows through the fresh pipeline.
+restarting VDR; `ATTA` also makes the plugin the primary device and re-tunes
+the current channel so data flows through the fresh pipeline.
 
 There is one DRM master per card, and the plugin can only take it while nobody
 holds it. For logind-managed sessions (X, a Wayland compositor) the master
@@ -765,7 +779,7 @@ compositor uses — `tty8` here, since `tty7` is the customary display-server VT
 Verify with `journalctl -u vdr -b | grep -E 'kbd|console VT'` — expect
 `KBD remote control thread started` and `console VT8 activated`. Switch to VDR
 with `Ctrl+Alt+F8`, back to a login shell with `Ctrl+Alt+F1`. The plugin logs
-`stdin is not a VT` (drop-in missing, KBD disabled) or `VT_ACTIVATE denied`
+`stdin is not a VT` (drop-in missing, KBD disabled) or `VT_ACTIVATE(8) denied`
 (capability missing, VT switches manual) when the configuration is incomplete.
 
 ### IR receivers and doubled keys
@@ -956,8 +970,8 @@ threading, buffering, correction regimes, diagnostics — is documented in
 | `src/audio.cpp`       | ALSA output (multichannel PCM / downmix, chmap), IEC61937 passthrough, HDMI ELD read  |
 | `src/osd.cpp`         | DRM dumb-buffer OSD overlay (ARGB8888 plane)                                          |
 | `src/mediaplayer.cpp` | libavformat demux, file browser, cControl with OSD replay bar                         |
-| `src/subtitle.cpp`    | Mediaplayer text-subtitle decode (SubRip/ASS/mov_text) + OSD rendering                |
-| `src/stream.cpp`      | Shared codec/profile data model, H.264/HEVC SPS probe                                 |
+| `src/subtitle.cpp`    | Mediaplayer subtitle decode (SubRip/ASS/mov_text, DVB) + OSD rendering; DVD subpicture timing |
+| `src/stream.cpp`      | Codec detection, shared codec/profile data model, H.264/HEVC SPS probe                |
 | `src/pes.cpp`         | PES header parsing                                                                    |
 | `src/caps.cpp`        | GPU / display / audio-sink capability probing (VAAPI, EDID, ELD)                      |
 | `src/config.cpp`      | Resolution parsing, `setup.conf` storage                                              |
@@ -970,7 +984,7 @@ Each `src/*.cpp` has a header of the same name holding its interface.
 
 | Target                | Description                                                            |
 |-----------------------|------------------------------------------------------------------------|
-| `make`                | Plugin + translations with VDR's compiler flags (fallback: `-O3`, LTO) |
+| `make`                | Plugin + translations with VDR's compiler flags (from `vdr.pc`)        |
 | `make DEV_WARNINGS=1` | The same with strict warnings as errors — the development build        |
 | `make install`        | Install plugin and translations                                        |
 | `make i18n`           | Refresh `po/*.po` from the sources, build `.mo`                        |
@@ -985,10 +999,11 @@ OSD texts are translated through VDR's gettext catalogs (`po/`: Dutch,
 Finnish, French, German, Italian, Spanish); log messages and SVDRP replies stay
 English.
 
-For debug builds, uncomment the matching sanitizer block in the Makefile
-(ASan + UBSan **or** TSan — mutually exclusive); the Makefile comments document
-the runtime environment variables. Run with verbose logging via
-`vdr -l 3 -P vaapivideo`.
+For debug builds, `make SANITIZE=address` (ASan + UBSan) or
+`make SANITIZE=thread` (TSan) replaces VDR's compiler flags; the two are
+mutually exclusive. A changed compiler or flag set (`SANITIZE=`,
+`DEV_WARNINGS=`) rebuilds every object by itself. The Makefile comments
+document the runtime environment variables. Run with verbose logging via `vdr -l 3 -P vaapivideo`.
 
 The project enforces a strict modern-C++ style — trailing return types,
 `[[nodiscard]]`, RAII for every C-API resource, VDR threading primitives. The

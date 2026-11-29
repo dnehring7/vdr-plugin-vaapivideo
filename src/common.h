@@ -8,8 +8,7 @@
 #ifndef VDR_VAAPIVIDEO_COMMON_H
 #define VDR_VAAPIVIDEO_COMMON_H
 
-// config.h is a leaf (it includes nothing of ours), so this stays acyclic. Needed for the display
-// defaults the DRM helpers below fall back to, which must keep a single definition.
+// config.h includes nothing of ours, so this stays acyclic; the DRM helpers below fall back to its display defaults.
 #include "config.h"
 
 // ============================================================================
@@ -79,8 +78,12 @@ extern "C" {
 
 /// Shown by "vdr -h" and in VDR's plugin list.
 inline constexpr const char *PLUGIN_DESCRIPTION = trNOOP("Hardware-accelerated video playback with VAAPI");
-inline constexpr const char *PLUGIN_NAME = "vaapivideo"; ///< VDR plugin name; cRemote::CallPlugin arg.
-inline constexpr const char *PLUGIN_VERSION = "1.10.1";  ///< Reported to VDR; "make dist" greps this line.
+inline constexpr const char *PLUGIN_NAME = "vaapivideo"; ///< VDR plugin name; GetPlugin() / CallPlugin() key
+inline constexpr const char *PLUGIN_VERSION = "1.10.1";  ///< Reported to VDR; Makefile and release CI parse this line
+
+// ============================================================================
+// === TRANSLATION ===
+// ============================================================================
 
 /// Translate a label: the plugin catalog first, then VDR's. So "auto" (unmarked) comes from VDR, and a word the
 /// plugin translates itself still falls back to VDR in languages the plugin does not ship.
@@ -93,22 +96,21 @@ inline constexpr const char *PLUGIN_VERSION = "1.10.1";  ///< Reported to VDR; "
 // === TRACE LOGGING ===
 // ============================================================================
 
-/// Debug log line emitted only while tracing is on (-t / --trace, SVDRP TRACE on|off).
-/// Shaped like VDR's own dsyslog: the arguments are not evaluated when the gate is closed,
-/// so it is cheap enough for the A/V-sync hot paths whose per-frame narration it carries
-/// (see AVSYNC.md "Tracing"). Everything a user needs without -t stays on dsyslog/isyslog.
-#define tsyslog(...) void(TraceEnabled() && (dsyslog(__VA_ARGS__), true)) // NOLINT(cppcoreguidelines-macro-usage)
+/// Debug log line emitted only while tracing is on (-t / --trace, SVDRP TRACE on|off). Like VDR's dsyslog it
+/// leaves its arguments unevaluated while the gate is closed, so the A/V-sync hot paths can carry their per-frame
+/// narration on it (see AVSYNC.md "Tracing"); what a user needs without -t stays on dsyslog/isyslog.
+#define tsyslog(...) void(IsTraceEnabled() && (dsyslog(__VA_ARGS__), true)) // NOLINT(cppcoreguidelines-macro-usage)
 
 // ============================================================================
 // === CONSTANTS ===
 // ============================================================================
 
-inline constexpr int SHUTDOWN_TIMEOUT_MS = 5000; ///< Thread shutdown timeout (ms)
+inline constexpr int SHUTDOWN_TIMEOUT_MS = 5000; ///< Bound on waiting for a worker thread to exit
 
-// --- VDR trick-speed model (vdr/dvbplayer.c, under its own names) ---
-// The mediaplayer reproduces it and the decoder decodes the TrickSpeed() values it yields, so both must
-// agree with VDR: fast 12/speed = 6/3/1, slow forward the bare slowdown 2/4/8, slow reverse slowdown * 12
-// = 24/48/96, clamped to 63.
+// --- VDR trick-speed model (vdr/dvbplayer.c, VDR's names) ---
+// The mediaplayer reproduces it and the decoder decodes the TrickSpeed() values it yields, so both must agree
+// with VDR: fast 12/speed = 6/3/1, slow forward the bare slowdown 2/4/8, slow reverse slowdown * 12 = 24/48/96,
+// clamped to 63.
 inline constexpr int VDR_MAX_SPEEDS = 3;   ///< Notches from normal to the extreme in either direction
 inline constexpr int VDR_NORMAL_SPEED = 4; ///< Index of the normal-speed '1' entry in VDR_SPEEDS
 /// Notch table: >0 fast divisors, <0 slowdowns, the 0 sentinels saturate.
@@ -121,19 +123,18 @@ inline constexpr int VDR_MAX_VIDEO_SLOWMOTION = 63; ///< Clamp on the TrickSpeed
 // === HDR STREAM CLASSIFICATION ===
 // ============================================================================
 
-/// Coarse HDR classification of an incoming video stream. Produced by the decoder on the
-/// first decoded frame (from codec profile + AVFrame color_* fields) and consumed by the
-/// display to decide the DRM/KMS output path (SDR BT.709 NV12 vs HDR10/HLG P010 BT.2020).
+/// Coarse HDR classification of a video stream. The decoder derives it from the frame a filter graph is built
+/// on (BT.2020 primaries, PQ or HLG transfer, 10+ bits); the display picks the DRM/KMS output path from it
+/// (SDR BT.709 NV12 versus HDR10/HLG P010 BT.2020).
 enum class StreamHdrKind : uint8_t {
-    Sdr = 0,   ///< Not HDR -- use the existing SDR BT.709 pipeline
+    Sdr = 0,   ///< Not HDR: the SDR BT.709 pipeline
     Hdr10 = 1, ///< BT.2020 primaries + SMPTE ST 2084 (PQ) transfer, 10-bit
     Hlg = 2,   ///< BT.2020 primaries + ARIB STD-B67 (HLG) transfer, 10-bit
 };
 
-/// HDR metadata extracted from the first frame of an HDR stream. `kind == Sdr` means the
-/// `mastering*` / `contentLight*` fields are meaningless and must be ignored. For HLG,
-/// mastering-display metadata is uncommon; absence is non-fatal (emit all-zero bits per
-/// HDMI 2.1 section 7.6.1 -- the sink treats that as "unknown").
+/// HDR metadata of a stream: the frame's side data, backfilled from the container. With `kind == Sdr` the
+/// `mastering*` / `contentLight*` fields are meaningless. Missing metadata (common for HLG) is fine: the
+/// infoframe then carries zeros, which HDMI 2.1 section 7.6.1 defines as "unknown".
 struct HdrStreamInfo {
     StreamHdrKind kind{StreamHdrKind::Sdr}; ///< Classification result
     bool hasMasteringDisplay{};             ///< True iff AV_FRAME_DATA_MASTERING_DISPLAY_METADATA was present
@@ -142,7 +143,7 @@ struct HdrStreamInfo {
     AVContentLightMetadata contentLight{};  ///< MaxCLL / MaxFALL; valid iff hasContentLight
 };
 
-/// Human-readable name for a StreamHdrKind; shared by decoder logs and display logs.
+/// Log name for a StreamHdrKind.
 [[nodiscard]] constexpr auto StreamHdrKindName(StreamHdrKind kind) noexcept -> const char * {
     switch (kind) {
         case StreamHdrKind::Sdr:
@@ -176,10 +177,6 @@ struct StreamStartTrace {
     }
     /// Disarm: every remaining milestone is dropped silently.
     auto Disarm() noexcept -> void { pending.store(0, std::memory_order_relaxed); }
-    /// True while @p bit has not fired yet -- for callers that must probe state before deciding to fire.
-    [[nodiscard]] auto Pending(uint32_t bit) const noexcept -> bool {
-        return (pending.load(std::memory_order_acquire) & bit) != 0;
-    }
     /// Report milestone @p bit: ms since the epoch on its first firing, -1 when it already fired,
     /// the trace is disarmed, or another thread won the race for the bit.
     [[nodiscard]] auto Fire(uint32_t bit) noexcept -> int64_t {
@@ -190,6 +187,10 @@ struct StreamStartTrace {
             return -1;
         }
         return static_cast<int64_t>(cTimeMs::Now() - epochMs.load(std::memory_order_relaxed));
+    }
+    /// True while @p bit has not fired yet -- for callers that must probe state before deciding to fire.
+    [[nodiscard]] auto IsPending(uint32_t bit) const noexcept -> bool {
+        return (pending.load(std::memory_order_acquire) & bit) != 0;
     }
 };
 
@@ -207,15 +208,14 @@ struct StreamStartTrace {
 }
 
 // ============================================================================
-// === DRM/KMS UTILITIES ===
+// === DRM/KMS MODE IDENTITY ===
 // ============================================================================
 
 /// Exact refresh rate of a KMS mode, in millihertz; 0 for a degenerate mode.
 ///
-/// drmModeModeInfo::vrefresh is rounded to whole Hz, so 59.94 and 60 (and 23.976 and 24) are
-/// indistinguishable there -- fatal for cadence matching, where the wrong one costs a duplicated
-/// frame every ~1000. Mirrors the kernel's drm_mode_vrefresh() so the rounded value always agrees
-/// with what the driver reports.
+/// drmModeModeInfo::vrefresh is rounded to whole Hz, so 59.94 and 60 (and 23.976 and 24) look alike there --
+/// fatal for cadence matching, where the wrong one costs a duplicated frame every ~1000. Mirrors the kernel's
+/// drm_mode_vrefresh(), so the value rounds to what the driver reports.
 [[nodiscard]] inline auto ModeRefreshMilliHz(const drmModeModeInfo &mode) noexcept -> uint32_t {
     if (mode.htotal == 0 || mode.vtotal == 0 || mode.clock == 0) [[unlikely]] {
         return 0;
@@ -237,13 +237,13 @@ struct StreamStartTrace {
 
 /// Two modes are "the same output" iff size, exact rate and 3D layout agree; drmModeModeInfo also carries
 /// timing detail that is irrelevant to whether a modeset is worth its HDMI relink.
-[[nodiscard]] inline auto SameOutputMode(const drmModeModeInfo &a, const drmModeModeInfo &b) noexcept -> bool {
+[[nodiscard]] inline auto IsSameOutputMode(const drmModeModeInfo &a, const drmModeModeInfo &b) noexcept -> bool {
     return a.hdisplay == b.hdisplay && a.vdisplay == b.vdisplay && ModeRefreshMilliHz(a) == ModeRefreshMilliHz(b) &&
            (a.flags & DRM_MODE_FLAG_3D_MASK) == (b.flags & DRM_MODE_FLAG_3D_MASK);
 }
 
 /// Log suffix naming a DRM_MODE_FLAG_3D_* layout; empty for 2D.
-[[nodiscard]] inline auto Stereo3dTag(uint32_t flags) noexcept -> const char * {
+[[nodiscard]] inline auto Stereo3dLabel(uint32_t flags) noexcept -> const char * {
     switch (flags & DRM_MODE_FLAG_3D_MASK) {
         case 0:
             return "";
@@ -255,6 +255,10 @@ struct StreamStartTrace {
             return " (3D)";
     }
 }
+
+// ============================================================================
+// === DRM/KMS MODE ASPECT ===
+// ============================================================================
 
 /// An exact width:height ratio. Rational rather than a double so the VPP fit can cross-multiply in
 /// integers (see cVideoFilterChain::Build).
@@ -292,7 +296,7 @@ struct AspectRatio {
     return {.den = mode.vdisplay, .num = mode.hdisplay};
 }
 
-/// Double form of ModePictureAspectRatio(), for logging and the aspect gate's tolerance compare.
+/// Double form of ModePictureAspectRatio(), for the mode matcher's aspect tolerance test.
 [[nodiscard]] inline auto ModePictureAspect(const drmModeModeInfo &mode) noexcept -> double {
     const AspectRatio aspect = ModePictureAspectRatio(mode);
     if (aspect.den == 0) [[unlikely]] {
@@ -301,12 +305,12 @@ struct AspectRatio {
     return static_cast<double>(aspect.num) / static_cast<double>(aspect.den);
 }
 
-/// Pixel aspect of a mode's scanout raster: how much wider than tall one framebuffer pixel lands on
-/// the panel. 1:1 on every square-pixel timing, 64:45 on a 720x576 flagged 16:9, 32:27 on a 720x480.
+/// Pixel aspect of a mode's scanout raster: how much wider than tall one framebuffer pixel lands on the panel.
+/// 1:1 on every square-pixel timing, 64:45 / 32:27 on a 720x576 / 720x480 flagged 16:9.
 ///
-/// KMS scanout is 1:1 -- there is no plane scaler in the path -- so the VPP-fitted framebuffer is
-/// the only place the anamorphic stretch can be compensated. Get it wrong and a 16:9 source is
-/// letterboxed into a 1.25:1 raster the TV then stretches back out: ~30% short vertically.
+/// KMS scanout is 1:1 (no plane scaler in the path), so the VPP-fitted framebuffer is the only place to
+/// compensate the anamorphic stretch. Get it wrong and a 16:9 source is letterboxed into a 1.25:1 raster the
+/// TV then stretches back out: ~30% short vertically.
 [[nodiscard]] inline auto ModePixelAspectRatio(const drmModeModeInfo &mode) noexcept -> AspectRatio {
     const AspectRatio picture = ModePictureAspectRatio(mode);
     if (mode.hdisplay == 0 || mode.vdisplay == 0 || picture.num == 0 || picture.den == 0) [[unlikely]] {
@@ -349,46 +353,41 @@ struct AspectRatio {
 // ============================================================================
 // === FFMPEG UTILITIES ===
 // ============================================================================
-
-/// Convert an FFmpeg AVERROR code to a human-readable error string.
-/// The returned array is a temporary whose .data() is valid for the full expression.
-/// Usage: esyslog("failed: %s", AvErr(ret).data());
+/// Convert an FFmpeg AVERROR code to a human-readable error string. The returned temporary's .data() lives
+/// to the end of the full expression: esyslog("failed: %s", AvErr(ret).data());
 [[nodiscard]] inline auto AvErr(int errnum) noexcept -> std::array<char, AV_ERROR_MAX_STRING_SIZE> {
     std::array<char, AV_ERROR_MAX_STRING_SIZE> buf{};
     av_make_error_string(buf.data(), buf.size(), errnum);
     return buf;
 }
-
-/// Deinterlace verdict for a decoded frame; single source of truth.
-///
-/// @p streamInterlaced is a positive sequence/container hint (MPEG-2 progressive_sequence, or the
-/// container field_order) that forces deinterlace when the per-frame flag is unreliable: FFmpeg
-/// clears AV_FRAME_FLAG_INTERLACED on a progressive-coded I-picture even inside an interlaced
-/// MPEG-2 sequence -- exactly the picture the lazy first-frame filter build samples. It only ever
-/// forces deinterlace ON; it is left false for H.264/HEVC, whose per-frame flag is reliable.
-[[nodiscard]] inline auto FrameNeedsDeinterlace(const AVFrame *frame, bool streamInterlaced) noexcept -> bool {
-    if (frame == nullptr) [[unlikely]] {
-        return false;
-    }
-    return streamInterlaced || (frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
-}
-
 /// The AVHWFramesContext a hw_frames_ctx carries. The one home of FFmpeg's documented cast of AVBufferRef::data.
 [[nodiscard]] inline auto HwFramesContextOf(const AVBufferRef *ref) noexcept -> AVHWFramesContext * {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) -- FFmpeg ABI
     return reinterpret_cast<AVHWFramesContext *>(ref->data);
 }
-
-/// @p data copied into @p staging and followed by AV_INPUT_BUFFER_PADDING_SIZE zero bytes, as av_parser_parse2()
-/// requires: a parser reads past the end of its input (ff_combine_frame() copies a frame's end plus the padding),
-/// but a PES payload ends where the player's buffer may end -- the dvd plugin allocates every PES on its own, and the
-/// read ran off that heap block. @p staging keeps its capacity across calls.
-[[nodiscard]] inline auto PaddedParserInput(std::vector<uint8_t> &staging, std::span<const uint8_t> data)
+/// Copy @p data into @p staging followed by AV_INPUT_BUFFER_PADDING_SIZE zero bytes, as av_parser_parse2()
+/// requires. A parser reads past the end of its input (ff_combine_frame() copies a frame's end plus the padding),
+/// and a PES payload may end where the player's heap block ends: the dvd plugin allocates each PES separately.
+/// @p staging keeps its capacity across calls; the returned span excludes the padding.
+[[nodiscard]] inline auto PadParserInput(std::vector<uint8_t> &staging, std::span<const uint8_t> data)
     -> std::span<const uint8_t> {
     staging.resize(data.size() + AV_INPUT_BUFFER_PADDING_SIZE);
     std::ranges::copy(data, staging.begin());
     std::ranges::fill(std::span{staging}.subspan(data.size()), uint8_t{0});
     return std::span{staging}.first(data.size());
+}
+/// Deinterlace verdict for a decoded frame; single source of truth.
+///
+/// @p streamInterlaced is a positive sequence/container hint (MPEG-2 progressive_sequence, or the container
+/// field_order) that forces deinterlace where the per-frame flag is unreliable: FFmpeg clears
+/// AV_FRAME_FLAG_INTERLACED on a progressive-coded I-picture even inside an interlaced MPEG-2 sequence -- exactly
+/// the picture the lazy first-frame filter build samples. It only ever forces deinterlace on; the PES path sets it
+/// for MPEG-2 only, as the H.264/HEVC per-frame flag is reliable.
+[[nodiscard]] inline auto ShouldDeinterlaceFrame(const AVFrame *frame, bool streamInterlaced) noexcept -> bool {
+    if (frame == nullptr) [[unlikely]] {
+        return false;
+    }
+    return streamInterlaced || (frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
 }
 
 // ============================================================================
@@ -422,9 +421,7 @@ struct FreeAVFilterGraph {
     auto operator()(AVFilterGraph *graph) const noexcept -> void { avfilter_graph_free(&graph); }
 };
 
-/// Deleter for AVFormatContext (avformat_close_input). Use with std::unique_ptr<AVFormatContext, FreeAVFormatContext>
-/// for the libavformat-based mediaplayer path. avformat_close_input is the canonical pairing for
-/// avformat_open_input; it nulls the local pointer too, hence the address-of.
+/// Deleter for AVFormatContext (avformat_close_input, the pairing for avformat_open_input)
 struct FreeAVFormatContext {
     /// Closes the input before freeing the context.
     auto operator()(AVFormatContext *ctx) const noexcept -> void { avformat_close_input(&ctx); }
@@ -432,13 +429,13 @@ struct FreeAVFormatContext {
 
 /// Deleter for AVFrame (av_frame_free)
 struct FreeAVFrame {
-    /// Unreferences the frame's buffers, then frees it.
+    /// Releases the frame's buffer references, then frees it.
     auto operator()(AVFrame *frame) const noexcept -> void { av_frame_free(&frame); }
 };
 
 /// Deleter for AVPacket (av_packet_free)
 struct FreeAVPacket {
-    /// Unreferences the payload, then frees the packet.
+    /// Releases the payload reference, then frees the packet.
     auto operator()(AVPacket *pkt) const noexcept -> void { av_packet_free(&pkt); }
 };
 

@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.9.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-11-28 16:50+0100\n"
+"POT-Creation-Date: 2026-11-29 14:35+0100\n"
 "PO-Revision-Date: 2026-10-04 09:40+0200\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: French <vdr@linuxtv.org>\n"
@@ -133,6 +133,12 @@ msgstr "Infos fichier"
 msgid "Delete failed: %s"
 msgstr "Échec de la suppression : %s"
 
+msgid "Empty or unreadable playlist"
+msgstr "Liste de lecture vide ou illisible"
+
+msgid "Cannot start playback"
+msgstr "Impossible de démarrer la lecture"
+
 #, c-format
 msgid "Resume at %s"
 msgstr "Reprendre à %s"
@@ -140,12 +146,6 @@ msgstr "Reprendre à %s"
 #, c-format
 msgid "Delete %s?"
 msgstr "Supprimer %s ?"
-
-msgid "Empty or unreadable playlist"
-msgstr "Liste de lecture vide ou illisible"
-
-msgid "Cannot start playback"
-msgstr "Impossible de démarrer la lecture"
 
 msgid "Hardware-accelerated video playback with VAAPI"
 msgstr "Lecture vidéo accélérée par le matériel avec VAAPI"
