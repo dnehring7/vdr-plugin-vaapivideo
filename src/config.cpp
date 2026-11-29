@@ -20,6 +20,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 // VDR
 #pragma GCC diagnostic push
@@ -136,7 +138,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
 }
 
 [[nodiscard]] auto VaapiConfig::GetSummary() const -> std::string {
-    const MediaBookmark bookmarkSnapshot = LoadBookmark(); // locked: a teardown thread may be writing it
+    const std::vector<MediaBookmark> marks = LoadBookmarks(); // locked: a teardown thread may be writing them
     // Zoom levels are stored in tenths-of-% zoom-in factor; render as a human-readable list.
     std::string zoom;
     for (size_t i = 0; i < zoomLevel.size(); ++i) {
@@ -158,9 +160,9 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
         withLevel(DenoiseModeName(denoise), denoise == DenoiseMode::Hw, denoiseLevel),
         withLevel(SharpenModeName(sharpen), sharpen == SharpenMode::Hw, sharpenLevel),
         ScaleModeName(scaleMode.load(std::memory_order_relaxed)));
-    const std::string mark = bookmarkSnapshot.uri.empty()
-                                 ? std::string{"none"}
-                                 : std::format("{} @ {}ms", bookmarkSnapshot.uri, bookmarkSnapshot.positionMs);
+    const std::string mark = marks.empty() ? std::string{"none"}
+                                           : std::format("{} (latest: {} @ {}ms)", marks.size(), marks.front().uri,
+                                                         marks.front().positionMs);
     // Display mode switching: render the scope switches as a compact source list so an all-off
     // (i.e. legacy) configuration is obvious at a glance.
     std::string modeScope;
@@ -183,7 +185,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
         MaxRefreshModeName(maxRefreshRate.load(std::memory_order_relaxed)), modeScope.empty() ? "none" : modeScope);
     return std::format("PCM Latency: {}ms, Passthrough Latency: {}ms, Passthrough: {}, PCM channels: {}, HDR: {}, "
                        "Clear on channel switch: {}, Quick action: {}, Trace: {}, Post-proc: {}, Mode switch: {}, "
-                       "Zoom levels (0=off): {}, Bookmark: {}",
+                       "Zoom levels (0=off): {}, Bookmarks: {}",
                        pcmLatency.load(std::memory_order_relaxed), passthroughLatency.load(std::memory_order_relaxed),
                        PassthroughModeName(passthroughMode.load(std::memory_order_relaxed)),
                        PcmChannelModeName(pcmChannelMode.load(std::memory_order_relaxed)),
@@ -239,15 +241,58 @@ auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &targe
     target.store(v == "1", std::memory_order_relaxed);
 }
 
-/// Plain int, not atomic: the bookmark position is touched only here at startup and through the
-/// serialized accessors in mediaplayer.cpp.
-auto ParseNonNegativeIntValue(const char *key, const char *value, int &target) -> void {
-    const auto parsed = ParseWholeInt(value);
-    if (!parsed || *parsed < 0) [[unlikely]] {
-        RejectValue(key, value, "is not a non-negative number");
-        return;
+/// VDR's compactspace() (cSetupLine::Parse) trims a value and folds whitespace runs, and a line break ends it: so
+/// '%', control bytes and every space but a lone inner one go out as %XX.
+[[nodiscard]] auto EscapeBookmarkUri(std::string_view uri) -> std::string {
+    std::string out;
+    out.reserve(uri.size());
+    for (size_t i = 0; i < uri.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(uri.at(i));
+        const bool innerSpace =
+            byte == ' ' && i > 0 && i + 1 < uri.size() && uri.at(i - 1) != ' ' && uri.at(i + 1) != ' ';
+        if (byte == '%' || byte < ' ' || (byte == ' ' && !innerSpace)) {
+            out += std::format("%{:02X}", byte);
+        } else {
+            out += static_cast<char>(byte);
+        }
     }
-    target = *parsed;
+    return out;
+}
+
+/// Inverse of EscapeBookmarkUri(); nullopt on a '%' without two hex digits.
+[[nodiscard]] auto UnescapeBookmarkUri(std::string_view text) -> std::optional<std::string> {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text.at(i) != '%') {
+            out += text.at(i);
+            continue;
+        }
+        unsigned byte{};
+        const std::string hex{text.substr(i + 1, 2)};
+        const auto *end = hex.c_str() + hex.size();
+        const auto [ptr, ec] = std::from_chars(hex.c_str(), end, byte, 16);
+        if (hex.size() != 2 || ec != std::errc{} || ptr != end) [[unlikely]] {
+            return std::nullopt;
+        }
+        out += static_cast<char>(byte);
+        i += 2;
+    }
+    return out;
+}
+
+/// "<positionMs> <escaped uri>", as FormatBookmarkValue() writes it.
+[[nodiscard]] auto ParseBookmarkValue(std::string_view value) -> std::optional<MediaBookmark> {
+    const auto space = value.find(' ');
+    if (space == std::string_view::npos) [[unlikely]] {
+        return std::nullopt;
+    }
+    const auto position = ParseWholeInt(std::string{value.substr(0, space)}.c_str());
+    auto uri = UnescapeBookmarkUri(value.substr(space + 1));
+    if (!position || *position < 0 || !uri || uri->empty()) [[unlikely]] {
+        return std::nullopt;
+    }
+    return MediaBookmark{.uri = std::move(*uri), .positionMs = *position};
 }
 
 /// Enum indices are contiguous from zero -- that is what cMenuEditStraItem writes -- so @p count
@@ -267,6 +312,10 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
 }
 
 } // namespace
+
+[[nodiscard]] auto FormatBookmarkValue(const MediaBookmark &bm) -> std::string {
+    return std::format("{} {}", bm.positionMs, EscapeBookmarkUri(bm.uri));
+}
 
 [[nodiscard]] auto VaapiConfig::SetupParse(const char *name, const char *value) -> bool {
     if (!name || !value) [[unlikely]] {
@@ -304,14 +353,6 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
     }
     if (strcasecmp(name, "QuickAction") == 0) {
         ParseEnumValue("QuickAction", value, quickAction, CONFIG_QUICK_ACTION_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "BookmarkUri") == 0) {
-        bookmark.uri = value; // free-form path/URL; validated at use (browser open / StartPlayback)
-        return true;
-    }
-    if (strcasecmp(name, "BookmarkPositionMs") == 0) {
-        ParseNonNegativeIntValue("BookmarkPositionMs", value, bookmark.positionMs);
         return true;
     }
     if (strcasecmp(name, "DeinterlaceMode") == 0) {
@@ -376,6 +417,19 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         if (preset >= 0 && preset < CONFIG_ZOOM_PRESET_COUNT) {
             ParseBoundedIntValue(name, value, zoomLevel.at(static_cast<size_t>(preset)), CONFIG_ZOOM_LEVEL_MIN,
                                  CONFIG_ZOOM_LEVEL_MAX);
+            return true;
+        }
+    }
+    // Keys Bookmark1..Bookmark<N>, written by FlushPendingBookmarkSave(); the uri is checked at use.
+    static_assert(CONFIG_BOOKMARK_CAPACITY <= 9, "key decode below reads a single slot digit");
+    if (strncasecmp(name, "Bookmark", 8) == 0 && name[8] != '\0' && name[9] == '\0') {
+        const int slot = name[8] - '1';
+        if (slot >= 0 && slot < CONFIG_BOOKMARK_CAPACITY) {
+            if (auto bm = ParseBookmarkValue(value)) {
+                bookmarks.at(static_cast<size_t>(slot)) = std::move(*bm);
+            } else {
+                RejectValue(name, value, "is not '<positionMs> <uri>'");
+            }
             return true;
         }
     }

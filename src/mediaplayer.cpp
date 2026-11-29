@@ -54,6 +54,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -621,17 +622,35 @@ auto IsPlaylistUri(std::string_view path) noexcept -> bool {
 // === BOOKMARK PERSISTENCE ===
 // ============================================================================
 namespace {
-/// Guards vaapiConfig.bookmark + BookmarkDirty(): SVDRP PLAY tears a control down on the SVDRP thread,
+/// Guards vaapiConfig.bookmarks + BookmarkDirty(): SVDRP PLAY tears a control down on the SVDRP thread,
 /// racing the main thread. Function-local static: lazy init stays off the throwing-static-init path.
 [[nodiscard]] auto BookmarkMutex() -> cMutex & {
     static cMutex mutex;
     return mutex;
 }
 
-/// Set while vaapiConfig.bookmark differs from setup.conf on disk.
+/// Set while vaapiConfig.bookmarks differs from setup.conf on disk.
 [[nodiscard]] auto BookmarkDirty() -> bool & {
     static bool dirty = false;
     return dirty;
+}
+
+/// The filled slots in order, first entry per URI. BookmarkMutex() held.
+[[nodiscard]] auto ReadBookmarksLocked() -> std::vector<MediaBookmark> {
+    std::vector<MediaBookmark> list;
+    for (const MediaBookmark &bm : vaapiConfig.bookmarks) {
+        if (!bm.uri.empty() && std::ranges::find(list, bm.uri, &MediaBookmark::uri) == list.end()) {
+            list.push_back(bm);
+        }
+    }
+    return list;
+}
+
+/// Store @p list, cut to the capacity, and mark it for saving. BookmarkMutex() held.
+auto WriteBookmarksLocked(std::vector<MediaBookmark> list) -> void {
+    list.resize(vaapiConfig.bookmarks.size()); // cuts, or pads with empty slots
+    std::ranges::move(list, vaapiConfig.bookmarks.begin());
+    BookmarkDirty() = true;
 }
 
 /// Stage, then flush inline on the main thread (survives the emergency-exit path that skips VDR's own
@@ -643,54 +662,107 @@ auto PersistBookmark(const MediaBookmark &bm) -> void {
     bool onMainThread = false;
     {
         const cMutexLock lock(&BookmarkMutex());
-        if (vaapiConfig.bookmark.uri == bm.uri && vaapiConfig.bookmark.positionMs == bm.positionMs &&
-            !BookmarkDirty()) {
+        if (std::vector<MediaBookmark> list = ReadBookmarksLocked(); list.empty() || list.front() != bm) {
+            std::erase_if(list, [&bm](const MediaBookmark &e) -> bool { return e.uri == bm.uri; });
+            // A position-0 head is only a start point; it must not hold a slot a resume position needs.
+            if (!list.empty() && list.front().positionMs == 0) {
+                list.erase(list.begin());
+            }
+            list.insert(list.begin(), bm);
+            WriteBookmarksLocked(std::move(list));
+        } else if (!BookmarkDirty()) {
             return;
         }
-        vaapiConfig.bookmark = bm;
-        BookmarkDirty() = true;
         onMainThread = cThread::IsMainThread() != 0; // VDR returns the comparison as a tThreadId
     }
     if (onMainThread) {
         FlushPendingBookmarkSave();
     }
 }
+
+/// Drop every bookmark @p drop selects and save at once. Main thread only.
+auto DropBookmarks(const std::function<bool(const MediaBookmark &)> &drop) -> void {
+    {
+        const cMutexLock lock(&BookmarkMutex());
+        std::vector<MediaBookmark> list = ReadBookmarksLocked();
+        if (std::erase_if(list, drop) == 0) {
+            return;
+        }
+        WriteBookmarksLocked(std::move(list));
+    }
+    FlushPendingBookmarkSave();
+}
+
+/// Drop the bookmarks of deleted or renamed local files. A missing or empty folder may be offline media (an
+/// unmounted disk leaves its empty mount point), so those bookmarks stay and age out instead. Main thread only.
+auto PruneBookmarks() -> void {
+    // Checks run unlocked; dropping by URI keeps a bookmark an SVDRP teardown stages meanwhile.
+    std::vector<std::string> gone;
+    for (const MediaBookmark &bm : LoadBookmarks()) {
+        std::error_code ec;
+        const std::string folder = Dirname(bm.uri);
+        if (!HasUrlScheme(bm.uri) && !std::filesystem::is_regular_file(bm.uri, ec) &&
+            std::filesystem::is_directory(folder, ec) && !std::filesystem::is_empty(folder, ec) && !ec) {
+            gone.push_back(bm.uri);
+        }
+    }
+    if (gone.empty()) {
+        return;
+    }
+    isyslog("vaapivideo/mediaplayer: dropping %zu bookmark(s) of deleted files", gone.size());
+    DropBookmarks([&gone](const MediaBookmark &bm) -> bool { return std::ranges::find(gone, bm.uri) != gone.end(); });
+}
+
+/// Drop the bookmarks of @p path and everything under it (a file or folder deleted in the browser). Main thread only.
+auto ForgetBookmarks(const std::string &path) -> void {
+    DropBookmarks([&path](const MediaBookmark &bm) -> bool {
+        return bm.uri.starts_with(path) && (bm.uri.size() == path.size() || bm.uri.at(path.size()) == '/');
+    });
+}
 } // namespace
 
-auto LoadBookmark() -> MediaBookmark {
+auto LoadBookmarks() -> std::vector<MediaBookmark> {
     const cMutexLock lock(&BookmarkMutex());
-    return vaapiConfig.bookmark;
+    return ReadBookmarksLocked();
 }
 
 auto FlushPendingBookmarkSave() -> void {
     // Main thread only: SetupStore/Setup.Save mutate VDR's global setup store.
-    MediaBookmark bm;
+    decltype(vaapiConfig.bookmarks) slots;
     {
         const cMutexLock lock(&BookmarkMutex());
         if (!BookmarkDirty()) {
             return;
         }
-        bm = vaapiConfig.bookmark;
+        slots = vaapiConfig.bookmarks;
     }
     // SetupStore writes the keys; only Setup.Save() hits disk. On failure the dirty flag stays set to retry.
     auto *plugin = cPluginManager::GetPlugin(PLUGIN_NAME);
     if (plugin == nullptr) [[unlikely]] {
-        esyslog("vaapivideo/mediaplayer: plugin instance missing -- cannot save bookmark");
+        esyslog("vaapivideo/mediaplayer: plugin instance missing -- cannot save bookmarks");
         return;
     }
-    plugin->SetupStore("BookmarkUri", bm.uri.c_str());
-    plugin->SetupStore("BookmarkPositionMs", bm.positionMs);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const std::string key = std::format("Bookmark{}", i + 1);
+        if (slots.at(i).uri.empty()) {
+            plugin->SetupStore(key.c_str()); // deletes the key: an emptied slot must not return on restart
+        } else {
+            plugin->SetupStore(key.c_str(), FormatBookmarkValue(slots.at(i)).c_str());
+        }
+    }
     if (!Setup.Save()) [[unlikely]] {
-        esyslog("vaapivideo/mediaplayer: cannot save bookmark to setup.conf");
+        esyslog("vaapivideo/mediaplayer: cannot save bookmarks to setup.conf");
         return;
     }
     {
         const cMutexLock lock(&BookmarkMutex());
-        if (vaapiConfig.bookmark.uri == bm.uri && vaapiConfig.bookmark.positionMs == bm.positionMs) {
-            BookmarkDirty() = false; // keep dirty if a newer bookmark was staged mid-save
+        if (vaapiConfig.bookmarks == slots) {
+            BookmarkDirty() = false; // keep dirty if newer bookmarks were staged mid-save
         }
     }
-    dsyslog("vaapivideo/mediaplayer: bookmark saved -- %s @ %dms", bm.uri.c_str(), bm.positionMs);
+    const MediaBookmark &latest = slots.front();
+    dsyslog("vaapivideo/mediaplayer: bookmarks saved -- latest %s @ %dms",
+            latest.uri.empty() ? "(none)" : latest.uri.c_str(), latest.positionMs);
 }
 
 auto StartPlayback(PlaylistEntry origin) -> StartPlaybackResult {
@@ -718,11 +790,14 @@ auto StartPlayback(PlaylistEntry origin) -> StartPlaybackResult {
         entries.push_back(origin);
     }
 
-    // Resume exactly where we stopped when the origin matches the bookmark; playlists/streams save
-    // position 0, so they stay at resumeMs 0 by construction.
+    // Resume exactly where we stopped when the origin has a bookmark; playlists/streams save position 0,
+    // so they stay at resumeMs 0 by construction.
     int resumeMs = 0;
-    if (const MediaBookmark bm = LoadBookmark(); origin.uri == NormalizeBookmarkUri(bm.uri)) {
-        resumeMs = bm.positionMs;
+    for (const MediaBookmark &bm : LoadBookmarks()) {
+        if (origin.uri == NormalizeBookmarkUri(bm.uri)) {
+            resumeMs = bm.positionMs;
+            break;
+        }
     }
 
     // cControl::Launch takes ownership and destroys via cControl::Shutdown / next Launch.
@@ -732,7 +807,7 @@ auto StartPlayback(PlaylistEntry origin) -> StartPlaybackResult {
 
 namespace {
 /// One-shot "reopen the browser, not live TV" flag. Set on Stop/EOF, consumed by MainMenuAction() --
-/// both main-thread, no lock. The browser reads the bookmark itself to place its cursor.
+/// both main-thread, no lock. The browser reads the latest bookmark itself to place its cursor.
 [[nodiscard]] auto PendingBrowserReopen() -> bool & {
     static bool pending = false;
     return pending;
@@ -2811,7 +2886,7 @@ auto cVaapiControl::RefreshReplayBar() -> void {
 
         case kBack:
         case kStop:
-            // Reopen the browser (cursor on the bookmark, set by the dtor) instead of live TV.
+            // Reopen the browser (cursor on the latest bookmark, set by the dtor) instead of live TV.
             dsyslog("vaapivideo/mediaplayer: key Back/Stop -- return to file browser");
             RequestBrowserReopen();
             return osEnd;
@@ -3030,15 +3105,18 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
     if (const auto root = std::filesystem::canonical(startDir, rootEc); !rootEc) {
         mediaRoot = root.string();
     }
-    // Open on the bookmark (parent dir, cursor on the file); a URL / deleted file / gone m3u entry
-    // falls back to the start folder. Read here so every browser open lands on the bookmark.
-    if (const std::string mark = NormalizeBookmarkUri(LoadBookmark().uri); !mark.empty() && !HasUrlScheme(mark)) {
+    // A browser open is a mediaplayer start: prune, then open on the latest bookmark (parent dir, cursor on it); a
+    // URL or an offline file falls back to the start folder.
+    PruneBookmarks();
+    bookmarks = LoadBookmarks();
+    if (const std::string mark = bookmarks.empty() ? std::string{} : NormalizeBookmarkUri(bookmarks.front().uri);
+        !mark.empty() && !HasUrlScheme(mark)) {
         std::error_code ec;
         const std::string parent = Dirname(mark);
         if (std::filesystem::is_regular_file(mark, ec) && !ec && std::filesystem::is_directory(parent, ec) && !ec) {
             LoadDirectory(parent);
             if (SelectEntryByName(Basename(mark))) {
-                SetHelpKeys();
+                UpdateRowHints();
                 return;
             }
         }
@@ -3168,7 +3246,7 @@ auto cVaapiFileBrowser::LoadDirectory(const std::string &dir) -> void {
         Add(new cOsdItem(label, osUnknown));
     }
     Display();
-    SetHelpKeys(); // after Display(): Clear() left no current row, Display() selects the first one
+    UpdateRowHints(); // after Display(): Clear() left no current row, Display() selects the first one
 }
 
 [[nodiscard]] auto cVaapiFileBrowser::SelectedEntry() const -> const BrowserEntry * {
@@ -3211,11 +3289,33 @@ auto cVaapiFileBrowser::LoadDirectory(const std::string &dir) -> void {
     return entry;
 }
 
-auto cVaapiFileBrowser::SetHelpKeys() -> void {
+[[nodiscard]] auto cVaapiFileBrowser::SelectedResumeMs() const -> int {
+    const auto *entry = SelectedEntry();
+    if (entry == nullptr || entry->kind != EntryKind::File || bookmarks.empty()) {
+        return 0;
+    }
+    // Bookmarks carry the canonical path: a symlinked file is found under its target.
+    const auto it = std::ranges::find(bookmarks, NormalizeBookmarkUri(BuildFullPath(*entry)), &MediaBookmark::uri);
+    return it != bookmarks.end() ? it->positionMs : 0;
+}
+
+auto cVaapiFileBrowser::UpdateRowHints() -> void {
+    // SetHelp() and SetStatus() repaint, so each is skipped while its content is unchanged.
     const int keys = SelectedDeletable() != nullptr ? 1 : 0;
-    if (keys != helpKeys) { // SetHelp() repaints the buttons, so skip it while nothing changed
+    if (keys != helpKeys) {
         helpKeys = keys;
         SetHelp(nullptr, nullptr, keys != 0 ? trVDR("Button$Delete") : nullptr, nullptr);
+    }
+    if (const int resumeMs = SelectedResumeMs(); resumeMs != statusResumeMs) {
+        // Clear before redrawing: LCARS saves the area under a message and restores it on clear, so text over
+        // text would bring the old one back.
+        if (statusResumeMs > 0) {
+            SetStatus(nullptr);
+        }
+        statusResumeMs = resumeMs;
+        if (resumeMs > 0) {
+            SetStatus(*cString::sprintf(tr("Resume at %s"), *FormatHms(resumeMs)));
+        }
     }
 }
 
@@ -3224,7 +3324,7 @@ auto cVaapiFileBrowser::ReloadKeepingRow() -> void {
     LoadDirectory(currentDir);
     if (!entries.empty()) {
         SetCurrent(Get(std::min(row, static_cast<int>(entries.size()) - 1)));
-        SetHelpKeys();
+        UpdateRowHints();
         Display();
     }
 }
@@ -3261,6 +3361,7 @@ auto cVaapiFileBrowser::DeleteSelected() -> void {
         }
     }
     if (!Interface->Confirm(prompt)) {
+        Display(); // the prompt drew over the status line
         return;
     }
 
@@ -3277,8 +3378,10 @@ auto cVaapiFileBrowser::DeleteSelected() -> void {
             return;
         }
         FolderDelete() = std::move(job);
+        ForgetBookmarks(fullPath);
+        bookmarks = LoadBookmarks();
         SetNeedsFastResponse(true);
-        SetHelpKeys(); // no Delete button while it runs
+        UpdateRowHints(); // no Delete button while it runs
         return;
     }
 
@@ -3289,6 +3392,8 @@ auto cVaapiFileBrowser::DeleteSelected() -> void {
         return;
     }
     isyslog("vaapivideo/mediaplayer: deleted %s", fullPath.c_str());
+    ForgetBookmarks(fullPath);
+    bookmarks = LoadBookmarks();
     ReloadKeepingRow();
 }
 
@@ -3322,7 +3427,7 @@ auto cVaapiFileBrowser::DeleteSelected() -> void {
     // see the key here when it returned osUnknown, i.e. nothing the menu knew how to do.
     const eOSState state = cOsdMenu::ProcessKey(Key);
     if (state != osUnknown) {
-        SetHelpKeys(); // the cursor may have moved onto or off a deletable row
+        UpdateRowHints(); // the cursor may have moved onto or off a deletable or bookmarked row
         return state;
     }
 

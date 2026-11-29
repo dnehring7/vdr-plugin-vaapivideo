@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // VDR
 #pragma GCC diagnostic push
@@ -472,20 +473,27 @@ inline constexpr int CONFIG_ZOOM_LEVEL_MIN = 0;   ///< Min zoom-in factor (tenth
 inline constexpr int CONFIG_ZOOM_LEVEL_MAX = 499; ///< Max zoom-in factor (tenths-of-%, = +49.9% / 1.499x)
 
 // ============================================================================
-// === MEDIA BOOKMARK ===
+// === MEDIA BOOKMARKS ===
 // ============================================================================
 
-/// Single-slot resume bookmark, persisted in setup.conf as vaapivideo.BookmarkUri /
-/// vaapivideo.BookmarkPositionMs. Direct field access is safe only during startup SetupParse()
-/// (single-threaded); once playback is live, go through the mutex-serialized accessors below and in
-/// mediaplayer.cpp.
+inline constexpr int CONFIG_BOOKMARK_CAPACITY = 5; ///< Resume bookmarks kept (setup.conf Bookmark1..N)
+
+/// One resume bookmark: setup.conf `vaapivideo.Bookmark<N> = <positionMs> <uri>`. Touch VaapiConfig::bookmarks
+/// directly only in the single-threaded startup SetupParse(); a teardown on the SVDRP thread races everything
+/// later, so go through the locked accessors in mediaplayer.cpp.
 struct MediaBookmark {
-    std::string uri;   ///< Origin URI the user selected (file, .m3u path, or URL); empty = none
-    int positionMs{0}; ///< Resume position; 0 = from the start (playlist / stream / EOF / no bookmark)
+    std::string uri;   ///< Origin URI the user selected (file, .m3u path, or URL); empty = unused slot
+    int positionMs{0}; ///< Resume position; 0 = start point only (playlist / stream / played to the end)
+
+    /// Lets a flush tell whether the list changed while it was saving.
+    [[nodiscard]] auto operator==(const MediaBookmark &) const -> bool = default;
 };
 
-/// Thread-safe snapshot of the current bookmark; defined in mediaplayer.cpp with the persistence machinery.
-[[nodiscard]] auto LoadBookmark() -> MediaBookmark;
+/// Locked snapshot, most recent first, empty slots skipped (defined in mediaplayer.cpp).
+[[nodiscard]] auto LoadBookmarks() -> std::vector<MediaBookmark>;
+
+/// setup.conf value of @p bm, as SetupParse() reads it back.
+[[nodiscard]] auto FormatBookmarkValue(const MediaBookmark &bm) -> std::string;
 
 // ============================================================================
 // === PLUGIN CONFIGURATION ===
@@ -496,7 +504,8 @@ struct MediaBookmark {
 /// re-written from the VDR main thread at any time via the setup menu; consumers on other
 /// threads use relaxed loads (scalar tunables on slow paths, no ordering dependency).
 struct VaapiConfig {
-    MediaBookmark bookmark; ///< Resume bookmark; access serialized in mediaplayer.cpp -- see MediaBookmark
+    /// Most recent first; an empty uri is an unused slot. Locked access only, see MediaBookmark.
+    std::array<MediaBookmark, CONFIG_BOOKMARK_CAPACITY> bookmarks;
     std::atomic<bool> clearOnChannelSwitch{false}; ///< Black frame on channel switch instead of leaving the last frame
     DisplayConfig display;                         ///< Display geometry; init-time only, not thread-safe after that
     std::atomic<HdrMode> hdrMode{HdrMode::Auto};   ///< Re-read on every codec change / filter-graph rebuild

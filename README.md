@@ -589,11 +589,15 @@ Playlists are plain or extended m3u/m3u8: `#EXTINF` titles are honored,
 relative paths resolve against the playlist's directory, and http(s) HLS
 manifests are forwarded to libavformat rather than parsed locally.
 
-The player keeps a single resume bookmark in `setup.conf`, updated whenever
-playback stops. Restarting the bookmarked local file resumes at the saved
-position; playing to the end resets it. After playback the browser reopens
-with the cursor on the last-played file, so `Stop`, `Yellow`, `OK` deletes a
-watched file.
+The player keeps resume bookmarks for the five most recently stopped files in
+`setup.conf`. Restarting one of them resumes at its saved position; playing to
+the end resets it, and a file played to the end gives up its place, so the
+slots go to files with something left to watch. In the browser the status line
+shows the saved position of the file under the cursor. Each time the
+mediaplayer opens it drops the bookmarks of deleted files; bookmarks for files
+on media that is offline (an unmounted disk) are kept. After playback the
+browser reopens with the cursor on the last-played file, so `Stop`, `Yellow`,
+`OK` deletes a watched file.
 
 ### Frame-rate handling
 

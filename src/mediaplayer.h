@@ -16,14 +16,15 @@
  * Entry points:
  *   - main menu     -> cVaapiQuickMenu -> cVaapiFileBrowser
  *   - quick action  -> MainMenuAction opens cVaapiFileBrowser directly (setup "Quick action" = mediaplayer)
- *   - replay stop   -> MainMenuAction reopens cVaapiFileBrowser (cursor on the persistent bookmark)
+ *   - replay stop   -> MainMenuAction reopens cVaapiFileBrowser (cursor on the latest bookmark)
  *   - SVDRP PLAY    -> StartPlayback(...) launches cVaapiControl
  *
- * Resume: a single bookmark (origin URI + position) persists in setup.conf, staged at control
- * teardown and flushed inline on the main thread or via Housekeeping() for SVDRP-thread teardown.
- * Starting the bookmarked local file resumes at the saved position; the browser opens with
- * the cursor on it. Playlists and non-local URLs bookmark the origin URI only; bookmarks are replaced,
- * not auto-cleared.
+ * Resume: up to CONFIG_BOOKMARK_CAPACITY bookmarks (origin URI + position), most recent first, persist
+ * in setup.conf, staged at control teardown and flushed inline on the main thread or via Housekeeping()
+ * for SVDRP-thread teardown. A bookmarked local file resumes at its saved position. The browser drops
+ * the bookmarks of deleted files when it opens, starts with the cursor on the latest one, and shows the
+ * saved position of the file under the cursor. Playlists, non-local URLs and files played to the end
+ * bookmark the origin URI only: a start point that gives way to the next bookmark.
  *
  * Threading: the demux thread is the only writer for the source FIFO; the player
  * thread reads from the source and pushes packets to the device. The control
@@ -92,18 +93,18 @@ struct PlaylistEntry {
 enum class StartPlaybackResult : uint8_t { Started, EmptyPlaylist, DeviceNotReady };
 
 /// Launch playback of @p origin -- a media file, URL, or .m3u playlist (expanded here so the origin
-/// URI survives into the bookmark). Resumes at the bookmarked position when @p origin matches the
-/// bookmark. Wraps cControl::Launch(); does not block.
+/// URI survives into the bookmark). Resumes at the bookmarked position when @p origin has a bookmark.
+/// Wraps cControl::Launch(); does not block.
 [[nodiscard]] auto StartPlayback(PlaylistEntry origin) -> StartPlaybackResult;
 
 /// Ask the file browser to reopen (instead of live TV) on VDR's next main-menu hook; the browser
-/// places its cursor on the bookmark itself. Wraps cRemote::CallPlugin(). VDR main thread only.
+/// places its cursor on the latest bookmark itself. Wraps cRemote::CallPlugin(). VDR main thread only.
 auto RequestBrowserReopen() -> void;
 
 /// Consume a pending RequestBrowserReopen(): true (and clear it) if one was set, else false.
 [[nodiscard]] auto TakeBrowserReopen() noexcept -> bool;
 
-/// Flush a bookmark staged off-thread (SVDRP teardown) to setup.conf; no-op when nothing is pending.
+/// Flush bookmarks staged off-thread (SVDRP teardown) to setup.conf; no-op when nothing is pending.
 /// Called from the plugin's Housekeeping(). VDR main thread only.
 auto FlushPendingBookmarkSave() -> void;
 
@@ -581,8 +582,9 @@ class cVaapiControl final : public cControl {
 /// playlists. kOk enters a directory or launches playback. kBack pops to parent.
 class cVaapiFileBrowser final : public cOsdMenu {
   public:
-    /// @p startDir is the root / fallback (the -m media-dir). Opens on the bookmark when it is a
-    /// reachable local file (parent dir, cursor on it), else falls back to @p startDir.
+    /// @p startDir is the root / fallback (the -m media-dir). Drops the bookmarks of deleted files, then
+    /// opens on the latest bookmark when it is a reachable local file (parent dir, cursor on it), else
+    /// falls back to @p startDir.
     explicit cVaapiFileBrowser(std::string startDir);
     ~cVaapiFileBrowser() noexcept override = default;
     cVaapiFileBrowser(const cVaapiFileBrowser &) = delete;
@@ -622,13 +624,18 @@ class cVaapiFileBrowser final : public cOsdMenu {
     auto DeleteFailed(const std::string &fullPath, const std::error_code &ec) -> void;
     /// Relist currentDir, cursor kept on its row: after a delete the next entry, as in VDR's recordings menu.
     auto ReloadKeepingRow() -> void;
-    /// Show the Yellow "Delete" button only on a deletable row.
-    auto SetHelpKeys() -> void;
+    /// Saved position of the file under the cursor in ms; 0 when it has none.
+    [[nodiscard]] auto SelectedResumeMs() const -> int;
+    /// Show the Yellow "Delete" button only on a deletable row, and the saved position of the file under
+    /// the cursor in the status line.
+    auto UpdateRowHints() -> void;
 
-    std::string mediaRoot;             ///< Canonical --media-dir (empty if unresolvable); Delete stays inside it
-    std::string currentDir;            ///< Directory being listed; the base for BuildFullPath()
-    std::vector<BrowserEntry> entries; ///< Rows in display order; index matches the cOsdMenu item index
-    int helpKeys{-1};                  ///< Help-button set on screen (-1 = none yet); SetHelp() repaints
+    std::string mediaRoot;                ///< Canonical --media-dir (empty if unresolvable); Delete stays inside it
+    std::string currentDir;               ///< Directory being listed; the base for BuildFullPath()
+    std::vector<BrowserEntry> entries;    ///< Rows in display order; index matches the cOsdMenu item index
+    std::vector<MediaBookmark> bookmarks; ///< Snapshot taken at open and after each delete; feeds the status line
+    int helpKeys{-1};                     ///< Help-button set on screen (-1 = none yet); SetHelp() repaints
+    int statusResumeMs{0};                ///< Position in the status line (0 = none); SetStatus() repaints
 };
 
 #endif // VDR_VAAPIVIDEO_MEDIAPLAYER_H

@@ -689,7 +689,7 @@ auto cVaapiVideoPlugin::CommandLineHelp() -> const char * {
 }
 
 auto cVaapiVideoPlugin::Housekeeping() -> void {
-    FlushPendingBookmarkSave(); // flush a bookmark staged off-thread (SVDRP teardown); else a no-op
+    FlushPendingBookmarkSave(); // flush bookmarks staged off-thread (SVDRP teardown); else a no-op
 }
 
 auto cVaapiVideoPlugin::MainMenuEntry() -> const char * {
@@ -701,7 +701,7 @@ auto cVaapiVideoPlugin::MainMenuAction() -> cOsdObject * {
     // The dir falls back to "/" if empty.
     std::string dir = isempty(*mediaDir) ? std::string{"/"} : std::string{*mediaDir};
     // A pending browser reopen (Stop in the replay control, or a file ended) opens the browser
-    // instead of the quick menu; the browser positions its cursor on the persistent bookmark itself.
+    // instead of the quick menu; the browser positions its cursor on the latest bookmark itself.
     if (TakeBrowserReopen()) {
         return new cVaapiFileBrowser(std::move(dir));
     }
