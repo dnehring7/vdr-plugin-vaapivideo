@@ -1106,6 +1106,29 @@ auto cAudioProcessor::FillIec958CtlId(snd_ctl_elem_id_t *id) const noexcept -> v
     snd_ctl_elem_id_set_index(id, alsaIec958CtlIndex);
 }
 
+[[nodiscard]] auto ResolveHdmiAlsaCard(std::string_view alsaDevice) -> int {
+    const std::string name{alsaDevice};
+    snd_pcm_t *pcmRaw = nullptr;
+    if (const int err = snd_pcm_open(&pcmRaw, name.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK); err < 0) {
+        dsyslog("vaapivideo/audio: cannot open '%s' to resolve its card: %s", name.c_str(), snd_strerror(err));
+        return -1;
+    }
+    const std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm{pcmRaw, snd_pcm_close};
+
+    snd_pcm_info_t *info = nullptr;
+    snd_pcm_info_alloca(&info);
+    if (const int err = snd_pcm_info(pcm.get(), info); err < 0) {
+        dsyslog("vaapivideo/audio: snd_pcm_info for '%s' failed: %s", name.c_str(), snd_strerror(err));
+        return -1;
+    }
+    // HDA names its display-audio PCMs "HDMI <n>", DisplayPort ones included.
+    const char *pcmId = snd_pcm_info_get_id(info);
+    if (pcmId == nullptr || std::strstr(pcmId, "HDMI") == nullptr) {
+        return -1;
+    }
+    return snd_pcm_info_get_card(info);
+}
+
 auto cAudioProcessor::ProbeSinkCaps() -> void {
     if (sinkCapsCached && sinkCapsDevice == alsaDeviceName) {
         return;

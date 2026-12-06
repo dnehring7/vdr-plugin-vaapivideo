@@ -479,6 +479,14 @@ is back: on Intel graphics, a TrueHD or DTS-HD Master Audio stream set up in
 that pause leaves HDMI audio silent until the sound driver re-initializes. The
 OSD re-lays itself out within about a second.
 
+Intel HDMI audio can also get stuck after a TrueHD or DTS-HD stop in a way no
+setting reads back: the receiver then gets every bitstream as silent PCM, while
+plain PCM still plays. Only powering the sound card down clears it, and with the
+display on it never powers down. So the plugin switches the display off before
+it opens the audio output, and waits until the card is idle, about a second.
+This happens at VDR start and on `ATTA`, so a VDR restart, or `DETA` then
+`ATTA`, recovers.
+
 > **Caution:** a **resolution** change resizes the OSD mid-session, a path some
 > skins have never had to handle. Enabling only `Match refresh rate` avoids the
 > OSD resize entirely. Also note that an AVR locked onto an IEC61937 bitstream may

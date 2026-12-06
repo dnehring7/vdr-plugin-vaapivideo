@@ -37,6 +37,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -1565,6 +1566,56 @@ std::atomic<bool> noVtHinted{false}; ///< "stdin is not a VT" logged once
     return -1;
 }
 
+/// ResetHdmiAudio() wait for the card to power down: snd_hda_intel's usual power_save of 1 s plus the autosuspend
+/// delay, with headroom. A card held by another client never gets there and is left as it is.
+constexpr uint64_t DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS = 4000;
+constexpr int DEVICE_HDMI_AUDIO_IDLE_POLL_MS = 50; ///< Runtime-PM poll cadence during that wait.
+
+/// Closes a stdio stream; the file is read-only, so a close error loses nothing.
+struct CloseFile {
+    auto operator()(std::FILE *file) const noexcept -> void { (void)std::fclose(file); }
+};
+
+/// First line of a sysfs attribute, without the newline; empty when it cannot be read.
+[[nodiscard]] auto ReadSysfsLine(const std::string &path) -> std::string {
+    const std::unique_ptr<std::FILE, CloseFile> file{std::fopen(path.c_str(), "re")};
+    if (!file) {
+        return {};
+    }
+    std::array<char, 32> buffer{};
+    if (std::fgets(buffer.data(), static_cast<int>(buffer.size()), file.get()) == nullptr) {
+        return {};
+    }
+    std::string state{buffer.data()};
+    while (!state.empty() && (state.back() == '\n' || state.back() == ' ')) {
+        state.pop_back();
+    }
+    return state;
+}
+
+/// Runtime-PM state of the controller behind ALSA card @p card ("active", "suspended", ...); empty when sysfs has
+/// none (no runtime PM, or not a device-backed card).
+[[nodiscard]] auto ReadCardPowerState(int card) -> std::string {
+    return ReadSysfsLine(std::format("/sys/class/sound/card{}/device/power/runtime_status", card));
+}
+
+/// Property id of @p name on DRM object @p objectId, or 0 when the object has no such property.
+[[nodiscard]] auto FindDrmPropertyId(int fd, uint32_t objectId, uint32_t objectType, std::string_view name)
+    -> uint32_t {
+    const std::unique_ptr<drmModeObjectProperties, FreeDrmObjectProperties> props{
+        drmModeObjectGetProperties(fd, objectId, objectType)};
+    if (!props) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        const std::unique_ptr<drmModePropertyRes, FreeDrmProperty> prop{drmModeGetProperty(fd, props->props[i])};
+        if (prop && name == prop->name) {
+            return prop->prop_id;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 auto cVaapiDevice::Detach() -> bool {
@@ -2955,6 +3006,8 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
         return false;
     }
 
+    ResetHdmiAudio();
+
     // audioProcessor -> display -> decoder: the decoder thread uses raw pointers to both on every frame.
     // DestroySubsystems() reverses the order.
     audioProcessor = std::make_unique<cAudioProcessor>();
@@ -3034,6 +3087,50 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
     dsyslog("vaapivideo/device: startup splash %s", splashShown ? "submitted" : "FAILED");
 
     return true;
+}
+
+auto cVaapiDevice::ResetHdmiAudio() -> void {
+    // Only an HDMI card whose controller runtime-suspends can be reset; with power_save=0 the HDA codecs never
+    // power down, and the wait would only add a black screen.
+    const int card = ResolveHdmiAlsaCard(audioDevice);
+    if (card < 0 || ReadCardPowerState(card).empty()) {
+        return;
+    }
+    if (ReadSysfsLine("/sys/module/snd_hda_intel/parameters/power_save") == "0") {
+        dsyslog("vaapivideo/device: HDMI audio reset skipped -- snd_hda_intel power_save is 0");
+        return;
+    }
+
+    // Off, not just blanked: while the sink is connected, the HDMI codec's silent stream keeps the card awake.
+    const uint32_t activePropId = FindDrmPropertyId(drmFd, crtcId, DRM_MODE_OBJECT_CRTC, "ACTIVE");
+    AtomicRequest request;
+    request.AddProperty(crtcId, activePropId, 0);
+    if (activePropId == 0 || request.HasFailed()) [[unlikely]] {
+        dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC %u has no ACTIVE property", crtcId);
+        return;
+    }
+    {
+        const cMutexLock modesetLock(&HdmiModesetMutex());
+        if (drmModeAtomicCommit(drmFd, request.GetHandle(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) != 0) [[unlikely]] {
+            dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC off failed: %s", std::strerror(errno));
+            return;
+        }
+    }
+
+    const cTimeMs elapsed;
+    std::string state = ReadCardPowerState(card);
+    while (state != "suspended" && elapsed.Elapsed() < DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS) {
+        cCondWait::SleepMs(DEVICE_HDMI_AUDIO_IDLE_POLL_MS);
+        state = ReadCardPowerState(card);
+    }
+    if (state == "suspended") {
+        isyslog("vaapivideo/device: HDMI audio reset -- card %d powered down after %llu ms", card,
+                static_cast<unsigned long long>(elapsed.Elapsed()));
+    } else {
+        isyslog("vaapivideo/device: HDMI audio reset incomplete -- card %d still %s after %llu ms (another client "
+                "holds it, or power_save is 0)",
+                card, state.c_str(), static_cast<unsigned long long>(DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS));
+    }
 }
 
 auto cVaapiDevice::CloseHardware() -> void {

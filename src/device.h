@@ -399,6 +399,10 @@ class cVaapiDevice : public cDevice {
     [[nodiscard]] auto OpenHardware() -> bool; ///< Open DRM fd, create VAAPI hw device context, find render node
     [[nodiscard]] auto ProbeGpuCapabilities(std::string_view renderNode)
         -> bool; ///< Query VAAPI decode profiles and VPP filter capabilities
+    /// Before the audio opens: switch the CRTC off and wait, bounded, until the sound card powers down. Intel HDMI
+    /// audio can get stuck sending every bitstream as silent PCM after a TrueHD/DTS-HD stop, and only that power
+    /// cycle clears it. The display's first modeset lights the CRTC again.
+    auto ResetHdmiAudio() -> void;
     [[nodiscard]] auto SelectDrmConnector()
         -> bool; ///< Scan connectors, pick a display mode, and store crtcId/connectorId
     /// SelectDrmConnector() helper: validate one connector, pick its mode (exact; else, with @p allowModeFallback,

@@ -479,4 +479,8 @@ class cAudioProcessor : public cThread {
     cTimeMs lastXrunLog;          ///< Rate-limits the xrun report to once per 5 s
 };
 
+/// The ALSA card number behind @p alsaDevice when that is an HDMI/DisplayPort output, else -1 (another output, a
+/// sound server, or not openable). Opens the PCM briefly, so call it only while nothing else holds the device.
+[[nodiscard]] auto ResolveHdmiAlsaCard(std::string_view alsaDevice) -> int;
+
 #endif // VDR_VAAPIVIDEO_AUDIO_H
