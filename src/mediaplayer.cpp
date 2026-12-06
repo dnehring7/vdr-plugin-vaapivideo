@@ -1431,6 +1431,16 @@ auto cVaapiPlayer::Play() -> void {
     }
 }
 
+auto cVaapiPlayer::RequestJump(SeekOrigin origin) -> void {
+    // Delta before origin, the reverse of Action()'s consume order: a racing consume never pairs the new
+    // origin with a stale delta.
+    ArmDemuxInterrupt();
+    seekDeltaMs.store(0, std::memory_order_relaxed);
+    seekOrigin.store(origin, std::memory_order_release);
+    seekPending.store(true, std::memory_order_release);
+    WakeDemux();
+}
+
 auto cVaapiPlayer::RequestNextEntry() -> void {
     LeaveTrickWithoutReanchor(); // AdvancePlaylist reopens the pipeline; the next entry starts at normal speed
     ArmDemuxInterrupt();
@@ -1674,22 +1684,25 @@ auto cVaapiPlayer::Action() -> void {
 
     while (!stopping.load(std::memory_order_acquire)) {
         // -- seek ----------------------------------------------------------------
-        // Seeks arriving between iterations coalesce via RequestSeek()'s fetch_add.
+        // Seeks arriving between iterations coalesce via RequestSeek()'s fetch_add, on top of a staged jump.
         if (seekPending.exchange(false, std::memory_order_acq_rel)) {
             // The command is latched, so the interrupt has done its job. Clear it before PerformSeek():
             // av_seek_frame() polls the same callback, and a still-set flag would abort the seek. A newer
             // seek during PerformSeek re-arms it and is serviced next iteration.
             ioInterrupt.store(false, std::memory_order_release);
+            // Origin before delta, the reverse of RequestJump()'s staging order.
+            const SeekOrigin origin = seekOrigin.exchange(SeekOrigin::Current, std::memory_order_acq_rel);
             // seekPending + seekDeltaMs is not atomic: a key between the two swaps can leave seekPending set
-            // with the delta already taken, and PerformSeek(0) would flush for no movement.
-            if (const int64_t deltaMs = seekDeltaMs.exchange(0, std::memory_order_relaxed); deltaMs != 0) {
+            // with the delta already taken, and a relative seek by 0 would flush for no movement.
+            if (const int64_t deltaMs = seekDeltaMs.exchange(0, std::memory_order_relaxed);
+                origin != SeekOrigin::Current || deltaMs != 0) {
                 // A held pre-seek AU submitted after the flush would push an old-PTS frame through the new
                 // GOP and contaminate the catch-up window (repeating stale-jitter / catch-up cycles).
                 if (packetPending) {
                     av_packet_unref(packet.get());
                     packetPending = false;
                 }
-                PerformSeek(deltaMs);
+                PerformSeek(origin, deltaMs);
             }
         }
 
@@ -2130,12 +2143,27 @@ auto cVaapiPlayer::DrainTailAtEof() -> void {
     return lastAudio - audioClock;
 }
 
-auto cVaapiPlayer::PerformSeek(int64_t deltaMs) -> void {
+auto cVaapiPlayer::PerformSeek(SeekOrigin origin, int64_t deltaMs) -> void {
     const cMutexLock lock(&sourceMutex);
     if (!source) {
         return;
     }
-    (void)SeekToMs(static_cast<int64_t>(GetCurrentPositionMs()) + deltaMs);
+    int64_t baseMs = 0;
+    switch (origin) {
+        case SeekOrigin::Start:
+            break;
+        case SeekOrigin::Current:
+            baseMs = GetCurrentPositionMs();
+            break;
+        case SeekOrigin::End:
+            // SeekToMs()'s tail margin lets the entry play out into the next one.
+            baseMs = source->GetDurationMs();
+            if (baseMs <= 0) {
+                return; // a live entry took over since the key: no end
+            }
+            break;
+    }
+    (void)SeekToMs(baseMs + deltaMs);
 }
 
 [[nodiscard]] auto cVaapiPlayer::SeekToMs(int64_t targetMs) -> bool {
@@ -2606,7 +2634,8 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
     //   Left  / Right   short seek (-/+ 10 s); exits a trick mode first
     //   Green / Yellow  long  seek (-/+ 60 s); exits a trick mode first
     //   Blue            cycle manual zoom (Off -> 1 -> .. -> N -> Off)
-    //   Next            advance playlist
+    //   Prev  / Next    jump to start / end, play state kept (no still picture to pause on, unlike
+    //                   menu.c); Next on a live stream skips to the next entry
     //   Back / Stop     exit to the file browser
     if (!player) {
         return osEnd;
@@ -2680,11 +2709,10 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
         case kYellow:
             return HandleSeekKey("Yellow", +MEDIAPLAYER_SEEK_LONG_MS);
 
+        case kPrev:
+            return HandleJumpKey(Key, false);
         case kNext:
-            dsyslog("vaapivideo/mediaplayer: key Next -- advance playlist");
-            player->RequestNextEntry();
-            ShowReplayBar();
-            return osContinue;
+            return HandleJumpKey(Key, true);
 
         case kBlue: {
             auto *vaapiDev = FindPrimaryVaapiDevice();
@@ -2765,6 +2793,28 @@ auto cVaapiControl::ShowReplayBar() -> void {
 }
 
 // === KEY HANDLERS ===
+
+[[nodiscard]] auto cVaapiControl::HandleJumpKey(eKeys key, bool toEnd) -> eOSState {
+    // Discrete presses only: a held key would re-flush the same spot or run through a playlist.
+    if ((key & k_Repeat) != 0) {
+        return osContinue;
+    }
+    int current = 0;
+    int total = 0;
+    (void)player->GetIndex(current, total);
+    if (toEnd && total <= 0) {
+        // No known end (live stream): skip the entry instead.
+        dsyslog("vaapivideo/mediaplayer: key Next -- no known end, advance playlist");
+        player->RequestNextEntry();
+    } else {
+        dsyslog("vaapivideo/mediaplayer: key %s -- jump to the %s", toEnd ? "Next" : "Prev", toEnd ? "end" : "start");
+        // The jump's own seek re-anchors: no trick-exit seek needed.
+        player->LeaveTrickWithoutReanchor();
+        player->RequestJump(toEnd ? cVaapiPlayer::SeekOrigin::End : cVaapiPlayer::SeekOrigin::Start);
+    }
+    ShowReplayBar();
+    return osContinue;
+}
 
 [[nodiscard]] auto cVaapiControl::HandleSeekKey(const char *label, int deltaMs) -> eOSState {
     dsyslog("vaapivideo/mediaplayer: key %s -- seek %+dms", label, deltaMs);

@@ -562,12 +562,13 @@ deinterlacing, and IEC61937 audio passthrough work identically.
 | `Blue`                     | Cycle manual zoom                                  |
 | `Audio`                    | Audio-track menu                                   |
 | `Subtitles`                | Subtitle-track menu                                |
-| `Next`                     | Skip to next playlist entry                        |
+| `Prev` / `Next`            | Jump to start / end; `Next` on a live stream skips to the next entry |
 | `Back` / `Stop`            | Return to the file browser                         |
 
-Rapid seek presses sum (`Right` three times = +30 s). Seeking lands on the
-keyframe at or before the requested position, so the resume point may be a
-second or two early.
+Rapid seek presses sum (`Right` three times = +30 s), also after a jump
+(`Prev`, `Right` = 0:10). Seeking lands on the keyframe at or before the
+requested position, so the resume point may be a second or two early. `Next`
+lands a second before the end, so the file plays out into the next entry.
 
 ### Trick play
 

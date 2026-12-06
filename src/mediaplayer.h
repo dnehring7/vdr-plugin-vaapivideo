@@ -279,6 +279,9 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// time. Direction is @c trickForward, the speed notch @c trickSpeedIdx.
     enum class PlayMode : uint8_t { Play, Pause, Slow, Fast };
 
+    /// Base of a staged seek, as fseek()'s whence; relative seeks add on top of a staged jump.
+    enum class SeekOrigin : uint8_t { Current, Start, End };
+
     /// @p uri is what the user selected (media file, .m3u path or URL), the bookmark identity; @p startMs
     /// is the absolute resume position of the FIRST entry (0 = start).
     explicit cVaapiPlayer(std::string uri, std::vector<PlaylistEntry> entries, int startMs);
@@ -305,6 +308,8 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     auto Pause() -> void;
     /// Resume normal playback from pause or any trick mode (cf. cDvbPlayer::Play()); no-op while playing.
     auto Play() -> void;
+    /// Jump to the start or end of the entry; drops earlier staged deltas, later ones count from the target.
+    auto RequestJump(SeekOrigin origin) -> void;
     auto RequestNextEntry() -> void;           ///< Skip to next playlist entry, if any
     auto RequestSeek(int64_t deltaMs) -> void; ///< Relative seek; deltaMs may be negative
 
@@ -395,8 +400,8 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// AV_NOPTS_VALUE outside normal play or while either side is unanchored (startup, post-seek, no
     /// device); callers then skip the comparison.
     [[nodiscard]] auto GetLookahead90k(const cVaapiDevice *vaapiDev) const noexcept -> int64_t;
-    /// Demux-thread half of RequestSeek(): resolves the delta against the current position, then SeekToMs().
-    auto PerformSeek(int64_t deltaMs) -> void;
+    /// Demux-thread half of RequestSeek()/RequestJump(): origin + delta -> SeekToMs().
+    auto PerformSeek(SeekOrigin origin, int64_t deltaMs) -> void;
     /// Absolute seek + re-anchor; sourceMutex held. Shared by PerformSeek(), the audio-track switch (whose
     /// delta-0 re-anchor RequestSeek() would skip) and the trick transitions. False when nothing was
     /// flushed (no source or device, or the container seek failed and playback goes on at the old
@@ -489,8 +494,9 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     std::atomic<int> trickAnchorMs{-1};
     int64_t reverseTargetPts90k{-1}; ///< Demux-thread only: next reverse-step container seek target (90 kHz)
     int64_t reverseShownPts90k{-1};  ///< Demux-thread only: PTS of the last submitted reverse keyframe (progress guard)
-    std::atomic<bool> seekPending{false}; ///< Set by RequestSeek(), consumed by Action() before the next read
+    std::atomic<bool> seekPending{false}; ///< Set by RequestSeek()/RequestJump(), consumed by Action()
     std::atomic<int64_t> seekDeltaMs{0};  ///< Relative seek staged with seekPending (ms, may be negative)
+    std::atomic<SeekOrigin> seekOrigin{SeekOrigin::Current}; ///< Base of seekDeltaMs; RequestJump() stages Start/End
     /// Per-track-type switch request: Set*Track() (VDR main thread) stages it, Action() services it before
     /// the pause branch so a frozen player still switches.
     struct TrackSwitchState {
@@ -556,7 +562,7 @@ class cVaapiControl final : public cControl {
     [[nodiscard]] auto GetInfo() -> cOsdObject * override; ///< File metadata dialog shown via kInfo.
     /// cControl hook: drop the replay bar so a menu can take the shared OSD plane.
     auto Hide() -> void override;
-    /// cControl hook: play/pause, trick, seek, next, zoom and stop keys; osEnd once playback is finished.
+    /// cControl hook: play/pause, trick, seek, jump, zoom and stop keys; osEnd once playback is finished.
     [[nodiscard]] auto ProcessKey(eKeys Key) -> eOSState override;
 
   private:
@@ -574,6 +580,8 @@ class cVaapiControl final : public cControl {
     // ========================================================================
     // === KEY HANDLERS ===
     // ========================================================================
+    /// Prev/Next: jump to the start/end; Next on a live stream (no known end) skips to the next entry.
+    [[nodiscard]] auto HandleJumpKey(eKeys key, bool toEnd) -> eOSState;
     /// Seek key: leave trick mode, request the relative seek and show the replay bar as feedback.
     /// @p label names the key in the log.
     [[nodiscard]] auto HandleSeekKey(const char *label, int deltaMs) -> eOSState;
