@@ -18,6 +18,7 @@
 #include "src/common.h"
 #include "src/config.h"
 #include "src/device.h"
+#include "src/hyperion.h"
 #include "src/mediaplayer.h"
 #include "src/osd.h"
 
@@ -30,15 +31,21 @@
 #include <xf86drm.h>
 
 // C++ Standard Library
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <format>
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 // FFmpeg
 #pragma GCC diagnostic push
@@ -54,11 +61,14 @@ extern "C" {
 #pragma GCC diagnostic ignored "-Wvariadic-macros"
 #include <vdr/channels.h>
 #include <vdr/device.h>
+#include <vdr/font.h>
 #include <vdr/i18n.h>
 #include <vdr/keys.h>
 #include <vdr/menuitems.h>
+#include <vdr/osd.h>
 #include <vdr/osdbase.h>
 #include <vdr/plugin.h>
+#include <vdr/remote.h>
 #include <vdr/skins.h>
 #include <vdr/tools.h>
 #pragma GCC diagnostic pop
@@ -78,6 +88,16 @@ template <size_t N> [[nodiscard]] auto TranslateLabels(const MenuLabels<N> &labe
     return out;
 }
 
+/// "Status<tab><what the Hyperion client does>", with the reason when it fails, for the setup page.
+[[nodiscard]] auto HyperionStatusLabel() -> std::string {
+    const HyperionStatus status = vaapiConfig.GetHyperionStatus();
+    std::string label = std::format("{}\t{}", tr("Status"), tr(HyperionActivityName(status.activity)));
+    if (!status.problem.empty()) {
+        label += std::format(" ({})", status.problem);
+    }
+    return label;
+}
+
 // ============================================================================
 // === cMenuSetupVaapi ===
 // ============================================================================
@@ -93,6 +113,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
           editDenoiseLevel(vaapiConfig.denoiseLevel.load(std::memory_order_relaxed)),
           editDenoiseMode(static_cast<int>(vaapiConfig.denoiseMode.load(std::memory_order_relaxed))),
           editHdrMode(static_cast<int>(vaapiConfig.hdrMode.load(std::memory_order_relaxed))),
+          editHyperion(vaapiConfig.hyperion.load(std::memory_order_relaxed) ? 1 : 0),
           editMatchRefreshRate(vaapiConfig.matchRefreshRate.load(std::memory_order_relaxed) ? 1 : 0),
           editMatchResolution(vaapiConfig.matchResolution.load(std::memory_order_relaxed) ? 1 : 0),
           editMaxRefreshRate(static_cast<int>(vaapiConfig.maxRefreshRate.load(std::memory_order_relaxed))),
@@ -112,37 +133,57 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         for (size_t i = 0; i < editZoomLevel.size(); ++i) {
             editZoomLevel.at(i) = vaapiConfig.zoomLevel.at(i).load(std::memory_order_relaxed);
         }
+        // The array is zeroed, so a copy one byte short of its size stays terminated.
+        const std::string server = vaapiConfig.GetHyperionServer();
+        server.copy(editHyperionServer.data(), editHyperionServer.size() - 1);
         BuildMenu();
         // Index 0 is the Audio header (non-selectable); start the cursor on the first real entry.
         SetCurrent(Get(1));
     }
 
-    /// Show or hide a strength item when Denoising/Sharpening moves onto or off "hardware". The strength
-    /// item sits below the edited row, so the cursor index stays valid across the rebuild.
+    /// Show or hide a strength item when Denoising/Sharpening moves onto or off "hardware", and the server and
+    /// status items when Hyperion is switched. Each sits below the edited row, so the cursor index stays valid across
+    /// the rebuild. Idle, refresh the Hyperion status.
     [[nodiscard]] auto ProcessKey(eKeys key) -> eOSState override {
         const bool denoiseHw = editDenoiseMode == static_cast<int>(DenoiseMode::Hw);
         const bool sharpenHw = editSharpenMode == static_cast<int>(SharpenMode::Hw);
+        const int hyperion = editHyperion;
         const eOSState state = cMenuSetupPage::ProcessKey(key);
+        // Store() refused a malformed server: the page stays open, on that item, for its correction.
+        if (std::exchange(hyperionServerRefused, false)) {
+            if (hyperionServerItem != nullptr) {
+                SetCurrent(hyperionServerItem);
+            }
+            Display();
+            return osContinue;
+        }
         if (denoiseHw != (editDenoiseMode == static_cast<int>(DenoiseMode::Hw)) ||
-            sharpenHw != (editSharpenMode == static_cast<int>(SharpenMode::Hw))) {
+            sharpenHw != (editSharpenMode == static_cast<int>(SharpenMode::Hw)) || hyperion != editHyperion) {
             const int row = Current();
             BuildMenu();
             SetCurrent(Get(row));
             Display();
+        } else if (key == kNone && hyperionStatusItem != nullptr &&
+                   hyperionStatusShown != vaapiConfig.hyperionStatusGeneration.load(std::memory_order_acquire)) {
+            // VDR sends kNone about once a second while no key is pressed.
+            hyperionStatusShown = vaapiConfig.hyperionStatusGeneration.load(std::memory_order_acquire);
+            hyperionStatusItem->SetText(HyperionStatusLabel().c_str());
+            DisplayItem(hyperionStatusItem);
         }
         return state;
     }
 
   protected:
     /// Build the item list from the scratch values: at construction, and again whenever a choice that
-    /// shows a strength item changes (ProcessKey). cMenuEditItem strdup()s its label, so the temporary
+    /// shows a dependent item changes (ProcessKey). cMenuEditItem strdup()s its label, so the temporary
     /// cString labels are safe.
     auto BuildMenu() -> void {
         Clear();
         // cMenuEditBoolItem defaults to "no"/"yes"; "off"/"on" match the string-select items.
         const char *const off = TrLabel("off");
         const char *const on = TrLabel("on");
-        // Non-selectable section header (VDR core idiom, cf. menu.c): Audio / Video / Display mode / Zoom / General.
+        // Non-selectable section header (VDR core idiom, cf. menu.c): Audio / Video / Display mode / Zoom /
+        // Ambient light / General.
         const auto addHeader = [this](const char *label) -> void {
             Add(new cOsdItem(*cString::sprintf("--- %s ---", label), osUnknown, false));
         };
@@ -204,6 +245,23 @@ class cMenuSetupVaapi : public cMenuSetupPage {
                                      &editZoomLevel.at(i), CONFIG_ZOOM_LEVEL_MIN, CONFIG_ZOOM_LEVEL_MAX));
         }
 
+        // --- Ambient light ---
+        // Server and status lines only while Hyperion is on.
+        addHeader(tr("Ambient light"));
+        Add(new cMenuEditBoolItem(tr("Hyperion"), &editHyperion, off, on));
+        hyperionServerItem = nullptr;
+        hyperionStatusItem = nullptr;
+        if (editHyperion != 0) {
+            hyperionServerItem =
+                new cMenuEditStrItem(tr("Hyperion server"), editHyperionServer.data(),
+                                     static_cast<int>(editHyperionServer.size()), kHyperionServerChars);
+            Add(hyperionServerItem);
+            // Kept current by ProcessKey(). Generation first: a change in between shows at the next refresh.
+            hyperionStatusShown = vaapiConfig.hyperionStatusGeneration.load(std::memory_order_acquire);
+            hyperionStatusItem = new cOsdItem(HyperionStatusLabel().c_str(), osUnknown, false);
+            Add(hyperionStatusItem);
+        }
+
         // --- General ---
         addHeader(tr("General"));
         Add(new cMenuEditBoolItem(tr("Clear display on channel switch"), &editClearOnChannelSwitch, off, on));
@@ -213,6 +271,13 @@ class cMenuSetupVaapi : public cMenuSetupPage {
 
     /// Commit the scratch values and apply what changed to the running stream at once.
     auto Store() -> void override {
+        // First: with Hyperion on, a malformed server stores nothing, instead of leaving Hyperion on the old server
+        // unnoticed. With it off the item is hidden, and a malformed entry is dropped.
+        if (!vaapiConfig.SetHyperionServer(editHyperionServer.data()) && editHyperion != 0) {
+            Skins.Message(mtError, tr("Invalid Hyperion server"));
+            hyperionServerRefused = true;
+            return;
+        }
         // Compare BEFORE the stores, so a bare setup OK does not trigger a (glitchy) live filter rebuild. A
         // strength counts only when its mode is Hw: the other modes ignore it, and an edit left behind after
         // switching away is just stored.
@@ -250,6 +315,10 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         vaapiConfig.scaleMode.store(static_cast<ScaleMode>(editScaleMode), std::memory_order_relaxed);
         vaapiConfig.sharpenLevel.store(editSharpenLevel, std::memory_order_relaxed);
         vaapiConfig.sharpenMode.store(static_cast<SharpenMode>(editSharpenMode), std::memory_order_relaxed);
+        // The client picks both up within a second, reconnecting for a new server; an emptied field means the default.
+        vaapiConfig.hyperion.store(editHyperion != 0, std::memory_order_relaxed);
+        SetupStore("Hyperion", editHyperion);
+        SetupStore("HyperionServer", vaapiConfig.GetHyperionServer().c_str());
         SetupStore("PcmLatency", editPcmLatency);
         SetupStore("PassthroughLatency", editPassthroughLatency);
         SetupStore("PassthroughMode", editPassthroughMode);
@@ -416,14 +485,17 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     ///@{
     /// Same pattern as kPassthroughModeLabels; rooted in QuickActionName().
     static constexpr std::array kQuickActionLabels{
-        QuickActionName(QuickAction::Off),
-        QuickActionName(QuickAction::Zoom),
-        QuickActionName(QuickAction::Mediaplayer),
-        QuickActionName(QuickAction::Passthrough),
+        QuickActionName(QuickAction::Off),         QuickActionName(QuickAction::Zoom),
+        QuickActionName(QuickAction::Mediaplayer), QuickActionName(QuickAction::Passthrough),
+        QuickActionName(QuickAction::Ambient),
     };
     static constexpr int kQuickActionCount = static_cast<int>(kQuickActionLabels.size());
     static_assert(kQuickActionCount == CONFIG_QUICK_ACTION_COUNT, "menu labels out of sync with enum");
     ///@}
+
+    /// What the Hyperion server item accepts: host names, IPv4, and IPv6 in brackets (with an optional "%interface"
+    /// scope), each with an optional port.
+    static constexpr const char *kHyperionServerChars = "abcdefghijklmnopqrstuvwxyz0123456789-._:%[]";
 
     ///@{
     /// What the menu items point at: the arrays above, translated. Plain members, so they are built before
@@ -449,6 +521,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     int editDenoiseLevel;
     int editDenoiseMode;
     int editHdrMode;
+    int editHyperion;
     int editMatchRefreshRate;
     int editMatchResolution;
     int editMaxRefreshRate;
@@ -465,6 +538,12 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     int editSharpenLevel;
     int editSharpenMode;
     ///@}
+    /// Scratch copy of the Hyperion server, edited in place by its cMenuEditStrItem.
+    std::array<char, CONFIG_HYPERION_SERVER_CAPACITY> editHyperionServer{};
+    cOsdItem *hyperionServerItem{}; ///< The server item while it is listed, else null; owned by the menu
+    bool hyperionServerRefused{};   ///< Store() refused editHyperionServer: ProcessKey() keeps the page open
+    cOsdItem *hyperionStatusItem{}; ///< The status line while it is listed, else null; owned by the menu
+    uint32_t hyperionStatusShown{}; ///< vaapiConfig.hyperionStatusGeneration the status line shows
     std::array<int, CONFIG_ZOOM_PRESET_COUNT> editZoomLevel{}; ///< Per-preset zoom level (tenths-of-%).
 };
 
@@ -496,14 +575,246 @@ auto TogglePassthroughAction(cVaapiDevice *device) -> void {
     Skins.QueueMessage(mtInfo, cVaapiDevice::PassthroughStatusLabel().c_str());
 }
 
+/// "Ambient light: <pick>" for the OSD.
+[[nodiscard]] auto AmbientStatusLabel() -> std::string {
+    const AmbientSetting pick = vaapiConfig.GetAmbient();
+    std::string_view shown = pick.effect;
+    if (pick.mode == AmbientMode::Video) {
+        shown = tr("Video");
+    } else if (pick.mode == AmbientMode::Off) {
+        shown = tr("Off");
+    }
+    return std::format("{}: {}", tr("Ambient light"), shown);
+}
+
+// ============================================================================
+// === cVaapiHyperionTest ===
+// ============================================================================
+
+/// One-shot "open the test pattern" flag: set by the ambient light menu, consumed by MainMenuAction(); both on the
+/// main thread, no lock.
+[[nodiscard]] auto PendingHyperionTest() -> bool & {
+    static bool pending = false;
+    return pending;
+}
+
+/// Close the menus and open the test pattern through MainMenuAction(): it needs the screen to itself, as an OSD over
+/// an open menu loses the screen whenever the skin redraws the menu.
+auto RequestHyperionTest() -> void {
+    PendingHyperionTest() = true;
+    // CallPlugin fails only while another plugin call is pending; then drop the flag, or the next menu open would
+    // show the test.
+    if (!cRemote::CallPlugin(PLUGIN_NAME)) [[unlikely]] {
+        esyslog("vaapivideo: CallPlugin busy -- cannot open the test pattern");
+        PendingHyperionTest() = false;
+    }
+}
+
+/// Full-screen test pattern on the screen and the LEDs at once; Up/Down switch the pattern, Left/Right step it by
+/// hand, OK or Back end it. Each phase reaches the client through vaapiConfig.hyperionTest right after the OSD flush,
+/// so the Delay pattern shows the LEDs' own delay.
+class cVaapiHyperionTest : public cOsdObject {
+  public:
+    cVaapiHyperionTest() : cOsdObject(true) {} // fast response: each phase starts on time
+    ~cVaapiHyperionTest() noexcept override { vaapiConfig.hyperionTest.store(0, std::memory_order_release); }
+    cVaapiHyperionTest(const cVaapiHyperionTest &) = delete;
+    cVaapiHyperionTest(cVaapiHyperionTest &&) noexcept = delete;
+    auto operator=(const cVaapiHyperionTest &) -> cVaapiHyperionTest & = delete;
+    auto operator=(cVaapiHyperionTest &&) noexcept -> cVaapiHyperionTest & = delete;
+
+    /// Open the OSD over the whole screen, so the edge bands reach the screen's edges, and show the first pattern.
+    auto Show() -> void override {
+        int width = 0;
+        int height = 0;
+        double pixelAspect = 1.0;
+        cDevice::PrimaryDevice()->GetOsdSize(width, height, pixelAspect);
+        osd.reset(cOsdProvider::NewOsd(0, 0));
+        const tArea area{.x1 = 0, .y1 = 0, .x2 = width - 1, .y2 = height - 1, .bpp = 32};
+        if (width <= 0 || height <= 0 || osd->SetAreas(&area, 1) != oeOk) [[unlikely]] {
+            esyslog("vaapivideo: cannot open a %dx%d OSD for the test pattern -- LEDs only", width, height);
+            osd.reset();
+        }
+        Draw();
+    }
+
+    /// Up/Down switch the pattern, Left/Right step it and hold it there, OK or Back end the test; idle ticks advance
+    /// the phase.
+    [[nodiscard]] auto ProcessKey(eKeys key) -> eOSState override {
+        switch (key & ~k_Repeat) {
+            case kOk:
+            case kBack:
+                return osEnd;
+            case kUp:
+            case kDown: {
+                const int step = (key & ~k_Repeat) == kUp ? HYPERION_TEST_PATTERN_COUNT - 1 : 1;
+                pattern =
+                    static_cast<HyperionTestPattern>((static_cast<int>(pattern) + step) % HYPERION_TEST_PATTERN_COUNT);
+                phase = 0;
+                held = false;
+                Draw();
+                return osContinue;
+            }
+            case kLeft:
+            case kRight: {
+                // Held, as a running pattern would move on before the LEDs can be compared with the screen.
+                const unsigned phases = HyperionTestPhases(pattern);
+                phase = (phase + ((key & ~k_Repeat) == kLeft ? phases - 1 : 1)) % phases;
+                held = true;
+                Draw();
+                return osContinue;
+            }
+            default:
+                break;
+        }
+        if (!held && phaseTimer.TimedOut()) {
+            phase = (phase + 1) % HyperionTestPhases(pattern);
+            Draw();
+        }
+        return osContinue; // the remote belongs to the test until it ends
+    }
+
+  private:
+    /// Draw the current phase, with the pattern's name and the keys in a box at the center, then hand it to the
+    /// client and start the phase's time.
+    auto Draw() -> void {
+        const HyperionTestPicture picture = HyperionTestPictureOf(pattern, phase);
+        if (osd) {
+            const auto argb = [](uint32_t rgb) -> tColor { return 0xFF000000U | rgb; };
+            const int width = osd->Width();
+            const int height = osd->Height();
+            const int bandX = width / HYPERION_TEST_BAND_DIVISOR;
+            const int bandY = height / HYPERION_TEST_BAND_DIVISOR;
+            osd->DrawRectangle(0, 0, width - 1, height - 1, argb(picture.center));
+            osd->DrawRectangle(0, 0, bandX - 1, height - 1, argb(picture.left));
+            osd->DrawRectangle(width - bandX, 0, width - 1, height - 1, argb(picture.right));
+            osd->DrawRectangle(0, 0, width - 1, bandY - 1, argb(picture.top));
+            osd->DrawRectangle(0, height - bandY, width - 1, height - 1, argb(picture.bottom));
+            if (picture.markerStep >= 0) {
+                const HyperionTestRect marker = HyperionTestMarkerRect(picture.markerStep, width, height);
+                osd->DrawRectangle(marker.left, marker.top, marker.right - 1, marker.bottom - 1, argb(picture.marker));
+            }
+
+            std::vector<const char *> lines;
+            switch (pattern) {
+                case HyperionTestPattern::Colors:
+                    lines.push_back(tr("Colors: red, green, blue, white"));
+                    break;
+                case HyperionTestPattern::Edges:
+                    lines.push_back(tr("Edges: top red, right green, bottom blue, left yellow"));
+                    break;
+                case HyperionTestPattern::Position:
+                    lines.push_back(tr("Position: a white block runs clockwise along the edge"));
+                    lines.push_back(tr("Only the LEDs beside it should light up"));
+                    break;
+                case HyperionTestPattern::Delay:
+                    lines.push_back(tr("Delay: black and white"));
+                    lines.push_back(tr("LEDs ahead of the screen: raise Hyperion's smoothing delay"));
+                    break;
+            }
+            lines.push_back(tr("Up/Down: next pattern, Left/Right: step, Back: end"));
+            const cFont *font = cFont::GetFont(fontOsd);
+            const int lineHeight = font->Height();
+            int textWidth = 0;
+            for (const char *line : lines) {
+                textWidth = std::max(textWidth, font->Width(line));
+            }
+            const int boxWidth = std::min(textWidth + (2 * lineHeight), width);
+            const int boxHeight = (static_cast<int>(lines.size()) + 1) * lineHeight;
+            const int boxX = (width - boxWidth) / 2;
+            int y = (height - boxHeight) / 2;
+            osd->DrawRectangle(boxX, y, boxX + boxWidth - 1, y + boxHeight - 1, clrBlack);
+            y += lineHeight / 2;
+            for (const char *line : lines) {
+                osd->DrawText(boxX, y, line, clrWhite, clrBlack, font, boxWidth, lineHeight, taCenter);
+                y += lineHeight;
+            }
+            osd->Flush();
+        }
+        vaapiConfig.hyperionTest.store(HyperionTestCode(pattern, phase), std::memory_order_release);
+        phaseTimer.Set(HyperionTestPhaseMs(pattern));
+    }
+
+    bool held{};               ///< Left/Right stopped the phases from advancing on their own
+    std::unique_ptr<cOsd> osd; ///< Full-screen OSD; null when it cannot be opened
+    HyperionTestPattern pattern{HyperionTestPattern::Colors}; ///< Pattern on screen
+    unsigned phase{};                                         ///< Phase of `pattern` on screen
+    cTimeMs phaseTimer;                                       ///< Runs out when the next phase is due
+};
+
+// ============================================================================
+// === cVaapiAmbientMenu ===
+// ============================================================================
+
+/// What the ambient light shows: the video, nothing, or an effect Hyperion lists; "Test pattern" opens
+/// cVaapiHyperionTest. Opening asks the client for fresh effect names, and the lines are rebuilt when they arrive.
+class cVaapiAmbientMenu : public cOsdMenu {
+  public:
+    cVaapiAmbientMenu() : cOsdMenu(tr("Ambient light")) {
+        vaapiConfig.hyperionEffectsWanted.store(true, std::memory_order_release);
+        BuildMenu();
+    }
+
+    /// OK picks the line; an idle tick redraws when the effect names change.
+    [[nodiscard]] auto ProcessKey(eKeys key) -> eOSState override {
+        const eOSState state = cOsdMenu::ProcessKey(key);
+        if (state == osUnknown && (key & ~k_Repeat) == kOk) {
+            const int line = Current();
+            if (line == 0) {
+                vaapiConfig.SetAmbient(AmbientMode::Video);
+            } else if (line == 1) {
+                vaapiConfig.SetAmbient(AmbientMode::Off);
+            } else if (line == 2) {
+                RequestHyperionTest();
+                return osEnd;
+            } else if (line >= kFixedLines && std::cmp_less(line - kFixedLines, effects.size())) {
+                vaapiConfig.SetAmbient(AmbientMode::Effect,
+                                       std::span{effects}[static_cast<size_t>(line - kFixedLines)]);
+            } else {
+                return osContinue;
+            }
+            Skins.QueueMessage(mtInfo, AmbientStatusLabel().c_str());
+            return osEnd;
+        }
+        if (key == kNone && listed != vaapiConfig.hyperionEffectsGeneration.load(std::memory_order_acquire)) {
+            BuildMenu();
+            Display();
+        }
+        return state;
+    }
+
+  private:
+    static constexpr int kFixedLines = 3; ///< Video, Off and the test pattern come before the effects
+
+    /// (Re)build the lines from the effect names the client read; the cursor goes to the current pick.
+    auto BuildMenu() -> void {
+        listed = vaapiConfig.hyperionEffectsGeneration.load(std::memory_order_acquire);
+        effects = vaapiConfig.GetHyperionEffects();
+        const AmbientSetting pick = vaapiConfig.GetAmbient();
+        Clear();
+        Add(new cOsdItem(tr("Video")), pick.mode == AmbientMode::Video);
+        Add(new cOsdItem(tr("Off")), pick.mode == AmbientMode::Off);
+        Add(new cOsdItem(tr("Test pattern")));
+        for (const std::string &name : effects) {
+            Add(new cOsdItem(name.c_str()), pick.mode == AmbientMode::Effect && pick.effect == name);
+        }
+        if (effects.empty()) {
+            Add(new cOsdItem(tr("Hyperion lists no effects"), osUnknown, false));
+        }
+    }
+
+    std::vector<std::string> effects; ///< Names of the effect lines, in menu order
+    uint32_t listed{};                ///< hyperionEffectsGeneration the lines were built from
+};
+
 // ============================================================================
 // === cVaapiQuickMenu ===
 // ============================================================================
 
-/// The plugin's main menu, three fixed lines. OK on line 1 cycles the zoom one stop and OK on line 3 toggles
-/// audio passthrough; both close the OSD at once and flash the new state. OK on line 2 opens the mediaplayer. VDR
-/// gives a plugin a single main-menu hook, so key macros reach each action by position (`@vaapivideo Ok` /
-/// `Down Ok` / `Down Down Ok`); new lines go at the end. A setup "Quick action" other than off bypasses this menu.
+/// The plugin's main menu, three fixed lines and, while Hyperion is on, a fourth. OK on line 1 cycles the zoom one
+/// stop and OK on line 3 toggles audio passthrough; both close the OSD at once and flash the new state. OK on line 2
+/// opens the mediaplayer, on line 4 the ambient light menu. VDR gives a plugin a single main-menu hook, so key macros
+/// reach each action by position (`@vaapivideo Ok` / `Down Ok` / `Down Down Ok`); new lines go at the end. A setup
+/// "Quick action" other than off bypasses this menu.
 class cVaapiQuickMenu : public cOsdMenu {
   public:
     /// @p device may be null (no device); @p mediaDir is the mediaplayer's browser root.
@@ -522,22 +833,27 @@ class cVaapiQuickMenu : public cOsdMenu {
                     return osEnd;
                 case 1: // Mediaplayer
                     return AddSubMenu(new cVaapiFileBrowser(mediaDir_));
-                default: // Audio passthrough: toggle and leave the menu
+                case 2: // Audio passthrough: toggle and leave the menu
                     TogglePassthroughAction(device_);
                     return osEnd;
+                default: // Ambient light
+                    return AddSubMenu(new cVaapiAmbientMenu());
             }
         }
         return state;
     }
 
   private:
-    /// (Re)build the three lines; the zoom and passthrough lines show the current state.
+    /// (Re)build the lines; the zoom, passthrough and ambient light lines show the current state.
     auto BuildMenu() -> void {
         const int currentItem = Current();
         Clear();
         Add(new cOsdItem(cVaapiDevice::ZoomStatusLabel().c_str()));
         Add(new cOsdItem(tr("Mediaplayer")));
         Add(new cOsdItem(cVaapiDevice::PassthroughStatusLabel().c_str()));
+        if (vaapiConfig.hyperion.load(std::memory_order_relaxed)) {
+            Add(new cOsdItem(AmbientStatusLabel().c_str()));
+        }
         SetCurrent(Get(currentItem < 0 ? 0 : currentItem));
     }
 
@@ -676,6 +992,10 @@ auto cVaapiVideoPlugin::Initialize() -> bool {
 }
 
 auto cVaapiVideoPlugin::MainMenuAction() -> cOsdObject * {
+    // A test pattern asked for in the ambient light menu, which closed for it.
+    if (std::exchange(PendingHyperionTest(), false) && vaapiConfig.hyperion.load(std::memory_order_relaxed)) {
+        return new cVaapiHyperionTest();
+    }
     std::string dir = isempty(*mediaDir) ? std::string{"/"} : std::string{*mediaDir};
     // A pending browser reopen (Stop in the replay control, or a file ended) opens the browser
     // instead of the quick menu; the browser positions its cursor on the latest bookmark itself.
@@ -692,10 +1012,16 @@ auto cVaapiVideoPlugin::MainMenuAction() -> cOsdObject * {
         case QuickAction::Passthrough:
             TogglePassthroughAction(vaapiDevice);
             return nullptr;
+        case QuickAction::Ambient:
+            if (!vaapiConfig.hyperion.load(std::memory_order_relaxed)) {
+                Skins.QueueMessage(mtWarning, tr("Hyperion is switched off"));
+                return nullptr;
+            }
+            return new cVaapiAmbientMenu();
         case QuickAction::Off:
             break;
     }
-    // Otherwise the quick menu (zoom / mediaplayer / passthrough); one @vaapivideo hook exposes all three.
+    // Otherwise the quick menu (zoom / mediaplayer / passthrough / ambient light); one @vaapivideo hook exposes all.
     return new cVaapiQuickMenu(vaapiDevice, std::move(dir));
 }
 
@@ -955,6 +1281,54 @@ auto cVaapiVideoPlugin::SVDRPCommand(const char *command, const char *option, in
                                 height, refreshHz);
     }
 
+    if (strcasecmp(command, "AMBI") == 0) {
+        if (!vaapiConfig.hyperion.load(std::memory_order_relaxed)) {
+            replyCode = 550;
+            return "Hyperion is switched off in the setup";
+        }
+        std::string_view pick = option != nullptr ? std::string_view{option} : std::string_view{};
+        while (!pick.empty() && pick.front() == ' ') {
+            pick.remove_prefix(1);
+        }
+        while (!pick.empty() && pick.back() == ' ') {
+            pick.remove_suffix(1);
+        }
+        const std::vector<std::string> effects = vaapiConfig.GetHyperionEffects();
+        if (pick.empty()) {
+            vaapiConfig.hyperionEffectsWanted.store(true, std::memory_order_release); // fresh for the next query
+            const HyperionStatus status = vaapiConfig.GetHyperionStatus();
+            std::string reply = std::format("Ambient light: {}\nStatus: {}{}{}{}\nEffects: {}",
+                                            AmbientDescription(vaapiConfig.GetAmbient()),
+                                            HyperionActivityName(status.activity), status.problem.empty() ? "" : " (",
+                                            status.problem, status.problem.empty() ? "" : ")", effects.size());
+            for (const std::string &effect : effects) {
+                reply += '\n';
+                reply += effect;
+            }
+            replyCode = 900;
+            return {reply.c_str()};
+        }
+        const auto same = [pick](std::string_view word) -> bool {
+            return std::ranges::equal(word, pick, [](char a, char b) -> bool {
+                return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+            });
+        };
+        if (same("video")) {
+            vaapiConfig.SetAmbient(AmbientMode::Video);
+        } else if (same("off")) {
+            vaapiConfig.SetAmbient(AmbientMode::Off);
+        } else if (const auto listed = std::ranges::find_if(effects, same); listed != effects.end()) {
+            vaapiConfig.SetAmbient(AmbientMode::Effect, *listed); // Hyperion's spelling
+        } else if (effects.empty()) {
+            vaapiConfig.SetAmbient(AmbientMode::Effect, pick); // names not read yet: Hyperion judges it
+        } else {
+            replyCode = 550;
+            return "Hyperion lists no such effect (AMBI without an argument lists them)";
+        }
+        replyCode = 900;
+        return cString::sprintf("Ambient light: %s", AmbientDescription(vaapiConfig.GetAmbient()).c_str());
+    }
+
     if (strcasecmp(command, "MODE") == 0) {
         if (!vaapiDevice) [[unlikely]] {
             replyCode = 550;
@@ -1075,6 +1449,8 @@ auto cVaapiVideoPlugin::SVDRPHelpPages() -> const char ** {
         *kModeHelp,
         "PLAY <uri>\n    Play a local file, URL, or .m3u/.m3u8 playlist via the integrated mediaplayer.",
         *kZoomHelp,
+        "AMBI [video|off|<effect>]\n    Show the ambient light and Hyperion's effects, or pick the video, nothing, "
+        "or an effect.",
         nullptr,
     });
     return helpPages.data();

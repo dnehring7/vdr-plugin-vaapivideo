@@ -515,6 +515,29 @@ auto cVaapiDisplay::Shutdown() -> void {
     return dest;
 }
 
+[[nodiscard]] auto cVaapiDisplay::RefShownSurface(uint64_t lastSerial) -> ShownSurface {
+    ShownSurface shown;
+    if (!ready.load(std::memory_order_acquire)) [[unlikely]] {
+        return shown;
+    }
+    // pendingBuffer, not the landed flip: it is on screen by the next VSync, and the LEDs lag the TV anyway. After a
+    // stream switch the old last picture stays up until a commit that may never come (stop, radio); lastFrameCommitMs
+    // is 0 then, unlike during a pause.
+    const cMutexLock lock(&bufferMutex);
+    if (isClearing.load(std::memory_order_acquire) || lastFrameCommitMs.load(std::memory_order_acquire) == 0 ||
+        modesetActive.load(std::memory_order_acquire) || videoPlaneDetached.load(std::memory_order_acquire) ||
+        !pendingBuffer.frame || pendingSynthetic) {
+        return shown;
+    }
+    shown.serial = commitSerial;
+    if (commitSerial != lastSerial) {
+        shown.frame.reset(av_frame_clone(pendingBuffer.frame));
+        shown.graphToken = pendingBuffer.graphToken;
+        shown.hdrKind = GetActiveHdrKind();
+    }
+    return shown;
+}
+
 [[nodiscard]] auto cVaapiDisplay::SubmitFrame(std::unique_ptr<VaapiFrame> frame, int timeoutMs) -> bool {
     // Relaxed pre-checks; bufferMutex below provides the ordering. Two independent gates that can overlap:
     // isClearing (BeginStreamSwitch()) and modesetActive (PerformDisplayModeChange()); each owner clears its own.
@@ -958,6 +981,8 @@ auto cVaapiDisplay::Action() -> void {
                             // is a kernel use-after-free.
                             displayedBuffer = std::move(pendingBuffer);
                             pendingBuffer = std::move(newFb);
+                            pendingSynthetic = syntheticFrame;
+                            ++commitSerial;
                             // A synchronous commit (OSD over HDR) is on screen already and sends no event.
                             pendingBufferShown.store(!isFlipPending.load(std::memory_order_acquire),
                                                      std::memory_order_release);

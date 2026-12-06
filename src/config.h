@@ -10,8 +10,11 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // VDR
@@ -426,18 +429,19 @@ inline constexpr int CONFIG_MIN_RESOLUTION_MODE_COUNT = static_cast<int>(MinReso
 // === QUICK ACTION ===
 // ============================================================================
 
-/// What the plugin's single main-menu hook (`@vaapivideo`) does. Off keeps the main-menu entry and its
-/// three-line quick menu; any other value hides the entry and runs that one action directly, so a key macro needs
-/// no trailing navigation keys. Numeric values are part of the setup.conf wire format -- do not renumber.
+/// What the plugin's single main-menu hook (`@vaapivideo`) does. Off keeps the main-menu entry and its quick menu;
+/// any other value hides the entry and runs that one action directly, so a key macro needs no trailing navigation
+/// keys. Numeric values are part of the setup.conf wire format -- do not renumber.
 enum class QuickAction : uint8_t {
     Off = 0,         ///< Main-menu entry shown; the hook opens the quick menu
     Zoom = 1,        ///< Entry hidden; the hook cycles the zoom one stop
     Mediaplayer = 2, ///< Entry hidden; the hook opens the file browser
     Passthrough = 3, ///< Entry hidden; the hook toggles audio passthrough
+    Ambient = 4,     ///< Entry hidden; the hook opens the ambient light menu
 };
 
 /// Derived from the last enumerator so it cannot drift
-inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::Passthrough) + 1;
+inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::Ambient) + 1;
 
 /// Lowercase label for a QuickAction; same contract as PassthroughModeName().
 [[nodiscard]] constexpr auto QuickActionName(QuickAction action) noexcept -> const char * {
@@ -450,6 +454,8 @@ inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::P
             return trNOOP("mediaplayer");
         case QuickAction::Passthrough:
             return trNOOP("audio passthrough");
+        case QuickAction::Ambient:
+            return trNOOP("ambient light");
     }
     return "?"; // unreachable; keeps -Wreturn-type quiet
 }
@@ -461,6 +467,84 @@ inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::P
 inline constexpr int CONFIG_ZOOM_PRESET_COUNT = 5; ///< Editable zoom levels; cycling skips 0 and adds an Off stop
 inline constexpr int CONFIG_ZOOM_LEVEL_MIN = 0;   ///< Min zoom-in factor (tenths-of-%, 0 = disabled / skipped in cycle)
 inline constexpr int CONFIG_ZOOM_LEVEL_MAX = 499; ///< Max zoom-in factor (tenths-of-%, = +49.9% / 1.499x)
+
+// ============================================================================
+// === HYPERION ===
+// ============================================================================
+
+/// Hyperion.ng's FlatBuffers server on this host, at its default port.
+inline constexpr std::string_view CONFIG_HYPERION_SERVER_DEFAULT = "localhost:19400";
+inline constexpr std::string_view CONFIG_HYPERION_PORT_DEFAULT = "19400"; ///< Port of a server given without one
+/// Longest "host[:port]" in bytes, terminator included: a 253-character DNS name, a colon and five digits.
+inline constexpr size_t CONFIG_HYPERION_SERVER_CAPACITY = 260;
+
+/// A Hyperion server setting split for getaddrinfo(); both views point into the parsed text or the default port.
+struct HyperionServerAddress {
+    std::string_view host; ///< Host name, IPv4, or IPv6 without brackets (with a "%interface" scope if given)
+    std::string_view port; ///< Decimal port, 1-65535
+};
+
+/// Split and check "host[:port]", "[IPv6]:port" or a bare IPv6 address; nullopt when malformed. Setup page,
+/// setup.conf and connect share it, so they agree on what is valid.
+[[nodiscard]] auto ParseHyperionServer(std::string_view server) -> std::optional<HyperionServerAddress>;
+
+/// What the ambient light shows, picked on the remote (quick menu, SVDRP AMBI). Runtime only: VDR starts with the
+/// video.
+enum class AmbientMode : uint8_t {
+    Video,  ///< The picture on screen
+    Off,    ///< Nothing: Hyperion's other sources take the LEDs
+    Effect, ///< One of Hyperion's effects
+};
+
+/// The ambient light as picked.
+struct AmbientSetting {
+    AmbientMode mode{AmbientMode::Video}; ///< What the LEDs show
+    std::string effect;                   ///< Hyperion's name of the effect for AmbientMode::Effect, else empty
+};
+
+/// "video", "off" or "effect <name>", untranslated, for the log and SVDRP.
+[[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string;
+
+/// What the Hyperion client is doing, for the setup page and SVDRP AMBI.
+enum class HyperionActivity : uint8_t {
+    Inactive, ///< Hyperion switched off, or no client (detached)
+    Video,    ///< Sending the picture on screen
+    NoVideo,  ///< The video picked, but no picture on screen: Hyperion's other sources have the LEDs
+    Effect,   ///< Running the picked effect
+    Off,      ///< Nothing picked: Hyperion's other sources have the LEDs
+    Test,     ///< Sending a test pattern
+    Failing,  ///< What is picked does not reach Hyperion; HyperionStatus::problem says why
+};
+
+/// The Hyperion client's report.
+struct HyperionStatus {
+    HyperionActivity activity{HyperionActivity::Inactive}; ///< What it does
+    std::string problem; ///< Why it fails, untranslated as in the log; empty unless HyperionActivity::Failing
+
+    /// Lets the client and the setup page publish and redraw only on a change.
+    [[nodiscard]] auto operator==(const HyperionStatus &) const -> bool = default;
+};
+
+/// English name of @p activity, marked for translation: SVDRP shows it as it is, the OSD tr()s it.
+[[nodiscard]] constexpr auto HyperionActivityName(HyperionActivity activity) noexcept -> const char * {
+    switch (activity) {
+        case HyperionActivity::Inactive:
+            return trNOOP("inactive");
+        case HyperionActivity::Video:
+            return trNOOP("sending the video");
+        case HyperionActivity::NoVideo:
+            return trNOOP("no video on screen");
+        case HyperionActivity::Effect:
+            return trNOOP("running the effect");
+        case HyperionActivity::Off:
+            return trNOOP("off");
+        case HyperionActivity::Test:
+            return trNOOP("showing a test pattern");
+        case HyperionActivity::Failing:
+            return trNOOP("error");
+    }
+    return "?"; // unreachable; keeps -Wreturn-type quiet
+}
 
 // ============================================================================
 // === MEDIA BOOKMARKS ===
@@ -498,6 +582,27 @@ struct VaapiConfig {
     std::atomic<bool> clearOnChannelSwitch{false}; ///< Black frame on channel switch instead of leaving the last frame
     DisplayConfig display;                         ///< Default output mode; written only before threads start
     std::atomic<HdrMode> hdrMode{HdrMode::Auto};   ///< Re-read on every codec change / filter-graph rebuild
+    std::atomic<bool> hyperion{false};             ///< Send the video on screen to Hyperion (hyperion.h)
+    /// Hyperion server "host[:port]", empty for CONFIG_HYPERION_SERVER_DEFAULT (a static initializer must not
+    /// allocate). Locked access only, through GetHyperionServer() / SetHyperionServer().
+    std::string hyperionServer;
+    /// Bumped by every SetHyperionServer() that changes the server, so the client reconnects at once.
+    std::atomic<uint32_t> hyperionServerGeneration{0};
+    /// Ambient light picked on the remote; never persisted. Locked access only, through GetAmbient() / SetAmbient().
+    AmbientSetting ambient;
+    /// Bumped by every SetAmbient() that changes the pick, so the client acts on it at once.
+    std::atomic<uint32_t> ambientGeneration{0};
+    /// Hyperion's effect names as the client last read them, sorted. Locked access only, through
+    /// GetHyperionEffects() / SetHyperionEffects().
+    std::vector<std::string> hyperionEffects;
+    std::atomic<uint32_t> hyperionEffectsGeneration{0}; ///< Bumped by SetHyperionEffects(), so an open menu redraws
+    std::atomic<bool> hyperionEffectsWanted{false};     ///< Set by an opening effect menu: read the list again
+    /// What the Hyperion client last reported. Locked access only, through GetHyperionStatus() / SetHyperionStatus().
+    HyperionStatus hyperionStatus;
+    std::atomic<uint32_t> hyperionStatusGeneration{0}; ///< Bumped by a SetHyperionStatus() that changes it
+    /// Test pattern on screen, which the client sends instead of anything else: HyperionTestCode() (hyperion.h) of
+    /// the pattern and its phase; 0 = none.
+    std::atomic<uint32_t> hyperionTest{0};
     // Post-processing policies: re-read on every filter-graph rebuild.
     std::atomic<DeinterlaceMode> deinterlaceMode{DeinterlaceMode::Auto}; ///< Deinterlacer selection
     std::atomic<int> denoiseLevel{CONFIG_DENOISE_LEVEL_DEFAULT};         ///< Strength for DenoiseMode::Hw
@@ -531,9 +636,23 @@ struct VaapiConfig {
     /// (+34.4%), 2 = 2.00:1 (+12.5%); 3-5 off.
     std::array<std::atomic<int>, CONFIG_ZOOM_PRESET_COUNT> zoomLevel{344, 125, 0, 0, 0};
 
-    [[nodiscard]] auto BuildSummary() const -> std::string; ///< One-line snapshot for the log and SVDRP CONF
+    [[nodiscard]] auto BuildSummary() const -> std::string;  ///< One-line snapshot for the log and SVDRP CONF
+    [[nodiscard]] auto GetAmbient() const -> AmbientSetting; ///< Locked copy of ambient
+    [[nodiscard]] auto GetHyperionEffects() const -> std::vector<std::string>; ///< Locked copy of hyperionEffects
+    [[nodiscard]] auto GetHyperionServer() const -> std::string;               ///< Locked copy of hyperionServer
+    [[nodiscard]] auto GetHyperionStatus() const -> HyperionStatus;            ///< Locked copy of hyperionStatus
     /// zoomLevel of cycle stop @p stop (1-based); 0 for Off or a stop outside the presets.
     [[nodiscard]] auto GetZoomLevelOfStop(int stop) const -> int;
+    /// Pick what the ambient light shows; @p effect names the effect of AmbientMode::Effect and is ignored otherwise.
+    /// A change bumps ambientGeneration.
+    auto SetAmbient(AmbientMode mode, std::string_view effect = {}) -> void;
+    /// Store the effect names the client read; bumps hyperionEffectsGeneration.
+    auto SetHyperionEffects(std::vector<std::string> effects) -> void;
+    /// Store @p server under the lock, empty for the default; a change bumps hyperionServerGeneration. False, and the
+    /// setting kept, when ParseHyperionServer() refuses it.
+    [[nodiscard]] auto SetHyperionServer(std::string_view server) -> bool;
+    /// Store the client's report; a change bumps hyperionStatusGeneration.
+    auto SetHyperionStatus(HyperionStatus status) -> void;
     /// Called by VDR per setup.conf key. A key we own returns true even for a bad value, as false makes VDR log an
     /// unknown parameter; a bad value is logged here and leaves the target as it was.
     [[nodiscard]] auto SetupParse(const char *name, const char *value) -> bool;

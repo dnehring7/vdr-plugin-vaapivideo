@@ -24,6 +24,7 @@ the plugin refuses to start without it.
 | OSD         | True-color hardware overlay on a dedicated DRM plane, alpha-blended over the video plane           |
 | Mediaplayer | Local files (MP4, MKV, TS, WebM, …), http(s)/ftp URLs, m3u/m3u8 playlists, trick play (fast/slow, forward/backward), audio-track switching, text and DVB subtitles, resume bookmarks — see [Mediaplayer](#mediaplayer) |
 | DVD         | Output for the dvd plugin: menus, still frames, DVD subtitles, AC-3/DTS/LPCM/MPEG audio — see [DVD plugin](#dvd-plugin) |
+| Ambient light | The video on screen, scaled down on the GPU, sent to a Hyperion.ng server, or one of Hyperion's effects picked by remote — see [Ambient light](#ambient-light) |
 | A/V sync    | Audio-mastered, EMA-smoothed, proportional with hard-transient bypass — see [AVSYNC.md](AVSYNC.md) |
 
 
@@ -309,9 +310,12 @@ Defaults are in **bold**.
 | `Switch for mediaplayer`         | **off** / on     | Allow mode switching in the integrated mediaplayer                                                   |
 | **Zoom** | | |
 | `Zoom level N`                   | 0 … 499 (**344 / 125 / 0 / 0 / 0**) | Zoom-in factor of level N (1–5) in tenths-of-% (`344` = +34.4%); 0 disables the level |
+| **Ambient light** | | |
+| `Hyperion`                       | **off** / on     | Send the video on screen to a Hyperion.ng server (see [Ambient light](#ambient-light))               |
+| `Hyperion server`                | `host[:port]` (**localhost:19400**) | Hyperion's FlatBuffers server, IPv6 in brackets; listed only while `Hyperion` is on |
 | **General** | | |
 | `Clear display on channel switch`| **off** / on     | Paint a black frame on channel switch instead of keeping the previous channel's last frame           |
-| `Quick action`                   | **off** / zoom / mediaplayer / audio passthrough | Hide the main-menu entry and let `@vaapivideo` run this one action directly (see [Manual zoom](#manual-zoom)) |
+| `Quick action`                   | **off** / zoom / mediaplayer / audio passthrough / ambient light | Hide the main-menu entry and let `@vaapivideo` run this one action directly (see [Manual zoom](#manual-zoom)) |
 
 ### Audio settings
 
@@ -499,19 +503,22 @@ never written to `setup.conf` — only the five level definitions persist.
 
 - **Mediaplayer replay** — the **Blue** key cycles zoom.
 - **Live TV** — VDR routes no live-TV keypresses to output plugins, so the
-  plugin's main-menu hook (`@vaapivideo`) opens a three-line menu (**Zoom** /
-  **Mediaplayer** / **Audio passthrough**). Bind it in `keymacros.conf`; VDR
-  can append follow-up keypresses for one-key actions:
+  plugin's main-menu hook (`@vaapivideo`) opens a short menu (**Zoom** /
+  **Mediaplayer** / **Audio passthrough**, and **Ambient light** while
+  `Hyperion` is on). Bind it in `keymacros.conf`; VDR can append follow-up
+  keypresses for one-key actions:
 
-      Blue      @vaapivideo Ok             # cycle zoom, menu closes itself
-      Yellow    @vaapivideo Down Ok        # open the mediaplayer browser
-      User3     @vaapivideo Down Down Ok   # toggle audio passthrough
+      Blue      @vaapivideo Ok                  # cycle zoom, menu closes itself
+      Yellow    @vaapivideo Down Ok             # open the mediaplayer browser
+      User3     @vaapivideo Down Down Ok        # toggle audio passthrough
+      User4     @vaapivideo Down Down Down Ok   # pick the ambient light
 
   To keep the main menu free of the entry, set **Quick action** in the setup
-  to one of the three. The entry disappears and `@vaapivideo` runs that action
-  straight away, without menu or follow-up keys (`Blue @vaapivideo`). VDR
-  gives a plugin only one hook, so the other two actions lose their key macro
-  (zoom stays on SVDRP `ZOOM` and `Blue` in the mediaplayer).
+  to one of these actions. The entry disappears and `@vaapivideo` runs that
+  action straight away, without menu or follow-up keys (`Blue @vaapivideo`).
+  VDR gives a plugin only one hook, so the other actions lose their key macro
+  (zoom stays on SVDRP `ZOOM` and `Blue` in the mediaplayer, the ambient light
+  on SVDRP `AMBI`).
 
 - **Scripting** — `svdrpsend PLUG vaapivideo ZOOM [next|0-5]`.
 
@@ -622,28 +629,26 @@ source's cadence instead of resampling.
 
 ## DVD plugin
 
-The [dvd plugin](https://github.com/vdr-projects/vdr-plugin-dvd) plays through
-this device: menus and still frames, DVD subtitles and menu buttons, and AC-3,
-DTS, LPCM and MPEG audio. Subpictures go through VDR's own decoder onto the OSD
-plane, timed against the frame on screen rather than the packets being read,
-which run over a second ahead. AC-3 and DTS can take the passthrough path like
-any Dolby track.
+The [dvd plugin](https://github.com/vdr-projects/vdr-plugin-dvd) 1.0.0 plays
+through this device: menus and still frames, DVD subtitles and menu buttons,
+and AC-3, DTS, LPCM and MPEG audio. It hands the audio over undecoded, so this
+device decodes it as it does for TV, and AC-3 and DTS can take the passthrough
+path like any Dolby track. Subpictures go through VDR's own decoder onto the
+OSD plane, timed against the frame on screen rather than the packets being
+read, which run over a second ahead.
 
 - Subtitles the disc switches on by itself appear only with the dvd plugin's
-  setting *Display subtitles* on (default off). Forced subtitles and a subtitle
-  track selected by hand show regardless.
+  setting *Display subtitles* on (default off). Forced subtitles and a track
+  chosen with key 2, VDR's subtitle menu or the disc's menu show regardless.
+- Before VDR 2.8.3, leave *Use Dolby Digital* on in VDR's DVB setup: with it
+  off, VDR drops the AC-3 and DTS packets before they reach the device.
 - A 4:3 title after a 16:9 menu keeps its 4:3 shape. Such menus are often coded
   4:3 with a pan&scan display size, and FFmpeg keeps that size for every later
   sequence that names none; the decoder spells out the default there.
-- The dvd plugin clears the device at its first audio packet, usually halfway
-  through the title's first picture. The decoder keeps that picture when the
-  stream continues it, so a title starts on its first frame instead of half a
-  second later.
-- dvd plugin 0.3.8 on VDR 2.8.3 (API 14) selects the Dolby track for every
-  audio stream, and VDR drops the packets of any other track. Without the
-  bitstreamout plugin it decodes AC-3 to LPCM itself, which VDR then drops
-  too, so AC-3 is silent; DTS it does not forward at all. LPCM and MPEG audio
-  play once the plugin corrects the track, a moment into the title.
+- At the start of a replay the dvd plugin clears the device at its first audio
+  packet, usually halfway through the first picture. The decoder keeps that
+  picture when the stream continues it, so the replay starts on its first
+  frame instead of half a second later.
 
 
 ## HDR
@@ -720,6 +725,75 @@ detection does that.
   has no FFmpeg decoder.
 
 
+## Ambient light
+
+With `Hyperion` on, the plugin sends the video on screen to a
+[Hyperion.ng](https://hyperion-project.org) server, which drives the LEDs
+behind the TV. The picture is tapped inside the plugin, so live TV,
+recordings, the mediaplayer and the dvd plugin all count without a grabber,
+and the OSD stays out.
+
+- **Server.** `Hyperion server` names Hyperion's FlatBuffers server
+  (`host[:port]`, port 19400 by default, IPv6 in brackets with an optional
+  `%zone`); that server speaks TCP only. An entry that is no host and port
+  keeps the setup page open for its correction, so Hyperion is not switched on
+  with the server used before. The plugin registers as `VDR` with
+  priority 150, inside the FlatBuffers range 100–199; in Hyperion a lower
+  number wins.
+- **Picture.** 256×144 RGB24, 25 times a second. Hyperion snaps each LED's
+  area and a detected black border to whole pixels: at 128×72 that put the
+  edge LEDs of a letterboxed film up to two rows off, and 256×144 halves the
+  color error. 25 Hz is the rate Hyperion's smoothing updates the LEDs at; on
+  the network that is about 22 Mbit/s, so a Hyperion on another box is better
+  wired than on 2.4 GHz WLAN. The GPU scales the shown surface to 512×288 and
+  the CPU averages each 2×2 square: scaled straight down, 7 to 15 times
+  smaller, the GPU scaler aliases, and fine detail such as foliage makes the
+  LEDs flicker. RGB, not NV12: Hyperion converts NV12 with the BT.601 matrix,
+  which shifts BT.709 and BT.2020 colors, and NV12 would halve the color
+  detail the LEDs show.
+- **HDR.** PQ is mapped to SDR against the 203 cd/m² reference of BT.2408:
+  linear up to 75 % of it, then rolled off softly, so highlights keep some
+  detail; the reference itself ends up near 96 % of full brightness. HLG passes
+  as it is. The BT.2020 primaries are not converted, which leaves HDR colors a
+  little less saturated on the LEDs.
+- **Idle.** A paused or still picture is repeated twice a second, without GPU
+  work, so Hyperion does not drop the connection. Three seconds without a
+  current picture (radio, stop, a mode change, or captures that fail) close
+  it, which hands the LEDs back to Hyperion's other sources; a zap stays
+  within that. An unreachable server is retried every 3 s and logged once.
+- **Effects.** **Ambient light** in the plugin's menu (or the quick action of
+  that name, or SVDRP `AMBI`) picks what the LEDs show: the video, nothing, or
+  one of the effects Hyperion lists. The plugin starts the effect at its own
+  priority 150 over Hyperion's JSON-RPC, on the web server port 8090 of the
+  same host, so Hyperion needs its effect engine and API access from the local
+  network without a token (its default). The pick lasts until VDR stops; VDR
+  starts with the video. Stopping VDR or `DETA` clears the effect, `ATTA`
+  starts it again, and so does a Hyperion that restarted. **Off** frees
+  priority 150, so Hyperion's own sources or its background effect take over.
+- **Test pattern.** The same menu opens a test pattern on the whole screen,
+  sent to the LEDs at the same moment: *Colors* (red, green, blue, white)
+  shows a wrong color order, *Edges* (top red, right green, bottom blue, left
+  yellow) a side mixed up, *Position* (a white block running clockwise along
+  the edge) where the LED layout's start, direction or count per side is off,
+  as only the LEDs beside the block should light up, and *Delay* (black and
+  white each second) whether the LEDs change before the picture, as with a TV
+  that processes the picture slowly; then raise the delay of Hyperion's
+  smoothing. Up/Down switch the pattern, Left/Right step it by hand and hold
+  it there, OK or Back end it.
+- **Status.** Below the server, the setup page shows what the plugin does
+  (sending the video, no video on screen, the effect, off) or why it fails,
+  for example a server that refuses the connection; SVDRP `AMBI` reports the
+  same.
+- **Hyperion's mapping.** Set *Image to LED mapping* to **Mean color
+  squared** (`multicolor_mean_squared`). It averages the light of an LED's
+  area rather than its code values, so a small bright detail on a dark area
+  counts as it looks; plain *Mean color* comes out too dark on mixed areas, at
+  the same cost and flicker. The *Dominant color* modes pick a single color
+  out of an LED's area, the most frequent exact one or a cluster's, so they
+  flicker more and cost more CPU (the whole-image one far more); the *whole
+  image* modes paint all LEDs one color.
+
+
 ## SVDRP commands
 
 | Command                        | Description                                                |
@@ -732,6 +806,7 @@ detection does that.
 | `PLUG vaapivideo PLAY <uri>`   | Start mediaplayer on a file, URL, or `.m3u/.m3u8` playlist |
 | `PLUG vaapivideo ZOOM [next\|0-5]` | Cycle manual zoom (`next`) or select a stop (0 = off)  |
 | `PLUG vaapivideo TRACE [on\|off]` | Turn A/V-sync and stream-start tracing on or off (no argument queries) |
+| `PLUG vaapivideo AMBI [video\|off\|<effect>]` | Show the ambient light, its status and Hyperion's effects, or pick the video, nothing, or an effect (name case-insensitive) |
 
 `DETA` hands the display to another application and `ATTA` reclaims it without
 restarting VDR; `ATTA` also makes the plugin the primary device and re-tunes
@@ -968,6 +1043,7 @@ threading, buffering, correction regimes, diagnostics — is documented in
 | `src/filter.cpp`      | FFmpeg filter-graph build (deinterlace / scale; opt-in denoise / sharpen; HW and SW)  |
 | `src/display.cpp`     | DRM atomic mode-setting, PRIME import, page-flip thread                               |
 | `src/audio.cpp`       | ALSA output (multichannel PCM / downmix, chmap), IEC61937 passthrough, HDMI ELD read  |
+| `src/hyperion.cpp`    | Ambient light: displayed surface → VPP 512×288 → 2×2 average → RGB24 → Hyperion.ng FlatBuffers; effects over JSON-RPC |
 | `src/osd.cpp`         | DRM dumb-buffer OSD overlay (ARGB8888 plane)                                          |
 | `src/mediaplayer.cpp` | libavformat demux, file browser, cControl with OSD replay bar                         |
 | `src/subtitle.cpp`    | Mediaplayer subtitle decode (SubRip/ASS/mov_text, DVB) + OSD rendering; DVD subpicture timing |

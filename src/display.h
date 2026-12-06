@@ -152,6 +152,19 @@ class cVaapiDisplay : public cThread {
     /// AVFrame, with the connector HDR state it is shown with in @p hdrKind. Returns nullptr, and logs why,
     /// when no frame is on screen (none yet, mode change, window off-screen) or the download fails.
     [[nodiscard]] auto GrabDisplayedFrame(StreamHdrKind &hdrKind) -> std::unique_ptr<AVFrame, FreeAVFrame>;
+    /// RefShownSurface() result.
+    struct ShownSurface {
+        /// Keeps the producing VPP graph alive while `frame` is held (see FilterGraphToken). Declared first, so
+        /// it is released after the frame.
+        FilterGraphToken graphToken;
+        std::unique_ptr<AVFrame, FreeAVFrame> frame; ///< VAAPI surface ref; null when unchanged or no video
+        StreamHdrKind hdrKind{StreamHdrKind::Sdr};   ///< Connector HDR state the frame is shown with
+        uint64_t serial{};                           ///< Commit serial of the video picture; 0 = no video
+    };
+    /// Reference the latest committed video picture for the Hyperion client; `frame` stays null while the serial is
+    /// still @p lastSerial. No download and no log, unlike GrabDisplayedFrame(), so polling is cheap. A picture kept
+    /// up over a stream switch, a notice or black frame, a modeset and an off-screen window count as no video.
+    [[nodiscard]] auto RefShownSurface(uint64_t lastSerial) -> ShownSurface;
     /// True from the pop of a submitted frame until its flip has landed (import, commit, VSync wait). EOS
     /// drains count it so the last picture is not cut; the re-presents that follow are not counted.
     [[nodiscard]] auto HasFrameInFlight() const noexcept -> bool {
@@ -481,8 +494,10 @@ class cVaapiDisplay : public cThread {
     /// thread only): KMS never scales, so a stale-sized fb would be cropped, not shrunk. Cleared by the
     /// first fitting fb or the DISPLAY_MODE_RESIZE_WAIT_MS watchdog.
     bool awaitingResizedFb{};
-    uint64_t resizeWaitSince{};         ///< cTimeMs::Now() when awaitingResizedFb was set; arms that watchdog.
-    mutable cMutex bufferMutex;         ///< Guards pendingFrames, pendingBuffer, displayedBuffer
+    uint64_t resizeWaitSince{}; ///< cTimeMs::Now() when awaitingResizedFb was set; arms that watchdog.
+    mutable cMutex bufferMutex; ///< Guards pendingFrames, pendingBuffer, displayedBuffer
+    /// Bumped each time a frame becomes pendingBuffer (guarded by bufferMutex); RefShownSurface() reports it.
+    uint64_t commitSerial{};
     uint32_t connectorId{};             ///< DRM connector object ID
     uint32_t crtcId{};                  ///< DRM CRTC object ID
     OsdOverlay currentOsd{};            ///< OSD staged for the next commit (guarded by osdMutex)
@@ -553,6 +568,7 @@ class cVaapiDisplay : public cThread {
     std::atomic<bool> geometryChanged{false};
     /// Last committed fb, on screen once its flip lands; becomes displayedBuffer when the next commit succeeds.
     DrmFramebuffer pendingBuffer;
+    bool pendingSynthetic{}; ///< pendingBuffer is a painted notice or black frame (guarded by bufferMutex)
     /// pendingBuffer is on screen: set by its flip event (at once for a synchronous commit, or when the
     /// watchdog gives up on a lost event), cleared by the next commit. Tells GrabDisplayedFrame() which
     /// buffer is scanned out.

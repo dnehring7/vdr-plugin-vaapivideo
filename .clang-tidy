@@ -50,8 +50,9 @@ CheckOptions:
   cppcoreguidelines-pro-bounds-avoid-unchecked-container-access.ExcludeClasses: '::std::map;::std::unordered_map;::std::flat_map;::std::span'
   # Plain structs (all members public) are aggregates, not classes with invariants.
   misc-non-private-member-variables-in-classes.IgnoreClassesWithAllMemberVariablesBeingPublic: true
-  # Private glibc/kernel headers behind <getopt.h> and ESTRPIPE: no IWYU mapping to the public header.
-  misc-include-cleaner.IgnoreHeaders: 'getopt\.h;bits/getopt_.*\.h;asm-generic/errno\.h'
+  # Private glibc/kernel headers behind <getopt.h>, ESTRPIPE and SOL_SOCKET/SO_ERROR: no IWYU mapping to the public
+  # header. <netinet/in.h> declares IPPROTO_TCP as an enum the check does not credit to it.
+  misc-include-cleaner.IgnoreHeaders: 'getopt\.h;bits/getopt_.*\.h;asm-generic/errno\.h;asm-generic/socket\.h;netinet/in\.h'
   # if (!ptr) and if (count) are idiomatic; value conversions (bool b = ptr) still need an explicit test.
   readability-implicit-bool-conversion.AllowIntegerConditions: true
   readability-implicit-bool-conversion.AllowPointerConditions: true

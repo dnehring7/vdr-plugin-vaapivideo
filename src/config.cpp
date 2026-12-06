@@ -8,14 +8,18 @@
 #include "config.h"
 
 // POSIX
+#include <arpa/inet.h>
 #include <strings.h>
+#include <sys/socket.h>
 
 // C++ Standard Library
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,6 +30,7 @@
 // VDR
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wvariadic-macros"
+#include <vdr/thread.h>
 #include <vdr/tools.h>
 #pragma GCC diagnostic pop
 
@@ -202,16 +207,20 @@ namespace {
         matchResolution.load(std::memory_order_relaxed) ? "on" : "off",
         MinResolutionModeName(minResolution.load(std::memory_order_relaxed)),
         MaxRefreshModeName(maxRefreshRate.load(std::memory_order_relaxed)), modeScope.empty() ? "none" : modeScope);
+    const std::string ambientLight = hyperion.load(std::memory_order_relaxed)
+                                         ? std::format("{} ({})", GetHyperionServer(), AmbientDescription(GetAmbient()))
+                                         : std::string{"off"};
     return std::format("PCM Latency: {}ms, Passthrough Latency: {}ms, Passthrough: {}, PCM channels: {}, HDR: {}, "
                        "Clear on channel switch: {}, Quick action: {}, Trace: {}, Post-proc: {}, Mode switch: {}, "
-                       "Zoom levels (0=off): {}, Bookmarks: {}",
+                       "Zoom levels (0=off): {}, Hyperion: {}, Bookmarks: {}",
                        pcmLatency.load(std::memory_order_relaxed), passthroughLatency.load(std::memory_order_relaxed),
                        PassthroughModeName(passthroughMode.load(std::memory_order_relaxed)),
                        PcmChannelModeName(pcmChannelMode.load(std::memory_order_relaxed)),
                        HdrModeName(hdrMode.load(std::memory_order_relaxed)),
                        clearOnChannelSwitch.load(std::memory_order_relaxed) ? "on" : "off",
                        QuickActionName(quickAction.load(std::memory_order_relaxed)),
-                       trace.load(std::memory_order_relaxed) ? "on" : "off", postProc, modeSwitch, zoom, mark);
+                       trace.load(std::memory_order_relaxed) ? "on" : "off", postProc, modeSwitch, zoom, ambientLight,
+                       mark);
 }
 
 [[nodiscard]] auto VaapiConfig::GetZoomLevelOfStop(int stop) const -> int {
@@ -219,6 +228,139 @@ namespace {
         return 0;
     }
     return zoomLevel.at(static_cast<size_t>(stop - 1)).load(std::memory_order_relaxed);
+}
+
+namespace {
+
+/// Guards VaapiConfig::hyperionServer: the setup menu writes it on the main thread, the Hyperion client reads it.
+[[nodiscard]] auto HyperionMutex() -> cMutex & {
+    static cMutex mutex;
+    return mutex;
+}
+
+} // namespace
+
+[[nodiscard]] auto ParseHyperionServer(std::string_view server) -> std::optional<HyperionServerAddress> {
+    // Host names as resolvers take them; "_" for local names that break the DNS rule. Also a scope's interface name.
+    constexpr std::string_view kNameChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
+    if (server.empty() || server.size() >= CONFIG_HYPERION_SERVER_CAPACITY) {
+        return std::nullopt;
+    }
+    HyperionServerAddress address{.host = server, .port = CONFIG_HYPERION_PORT_DEFAULT};
+    bool ipv6 = false;
+    if (server.starts_with('[')) {
+        const size_t close = server.find(']');
+        const std::string_view rest = close == std::string_view::npos ? "" : server.substr(close + 1);
+        if (close == std::string_view::npos || (!rest.empty() && !rest.starts_with(':'))) {
+            return std::nullopt;
+        }
+        address.host = server.substr(1, close - 1);
+        if (!rest.empty()) {
+            address.port = rest.substr(1);
+        }
+        ipv6 = true;
+    } else if (const size_t colon = server.find(':'); colon != std::string_view::npos) {
+        // One colon separates the port; more make a bare IPv6 address, which takes the default port.
+        ipv6 = server.rfind(':') != colon;
+        if (!ipv6) {
+            address.host = server.substr(0, colon);
+            address.port = server.substr(colon + 1);
+        }
+    }
+
+    unsigned port = 0;
+    const char *const portEnd = std::to_address(address.port.end());
+    if (const auto [end, error] = std::from_chars(std::to_address(address.port.begin()), portEnd, port);
+        error != std::errc{} || end != portEnd || port == 0 || port > 65535) {
+        return std::nullopt;
+    }
+    if (!ipv6) {
+        return !address.host.empty() && address.host.find_first_not_of(kNameChars) == std::string_view::npos
+                   ? std::optional{address}
+                   : std::nullopt;
+    }
+    // An IPv6 literal, with an optional "%interface" scope (fe80::1%eth0).
+    const size_t scope = address.host.find('%');
+    if (scope != std::string_view::npos &&
+        (scope + 1 == address.host.size() ||
+         address.host.substr(scope + 1).find_first_not_of(kNameChars) != std::string_view::npos)) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 16> bytes{};
+    const std::string literal{address.host.substr(0, scope)};
+    return inet_pton(AF_INET6, literal.c_str(), bytes.data()) == 1 ? std::optional{address} : std::nullopt;
+}
+
+[[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string {
+    switch (pick.mode) {
+        case AmbientMode::Video:
+            return "video";
+        case AmbientMode::Off:
+            return "off";
+        case AmbientMode::Effect:
+            break;
+    }
+    return "effect " + pick.effect;
+}
+
+[[nodiscard]] auto VaapiConfig::GetAmbient() const -> AmbientSetting {
+    const cMutexLock lock(&HyperionMutex());
+    return ambient;
+}
+
+[[nodiscard]] auto VaapiConfig::GetHyperionEffects() const -> std::vector<std::string> {
+    const cMutexLock lock(&HyperionMutex());
+    return hyperionEffects;
+}
+
+auto VaapiConfig::SetAmbient(AmbientMode mode, std::string_view effect) -> void {
+    const cMutexLock lock(&HyperionMutex());
+    if (mode != AmbientMode::Effect) {
+        effect = {};
+    }
+    if (mode != ambient.mode || effect != ambient.effect) {
+        ambient.mode = mode;
+        ambient.effect = effect;
+        ambientGeneration.fetch_add(1, std::memory_order_release);
+    }
+}
+
+auto VaapiConfig::SetHyperionEffects(std::vector<std::string> effects) -> void {
+    const cMutexLock lock(&HyperionMutex());
+    hyperionEffects = std::move(effects);
+    hyperionEffectsGeneration.fetch_add(1, std::memory_order_release);
+}
+
+[[nodiscard]] auto VaapiConfig::GetHyperionServer() const -> std::string {
+    const cMutexLock lock(&HyperionMutex());
+    return hyperionServer.empty() ? std::string{CONFIG_HYPERION_SERVER_DEFAULT} : hyperionServer;
+}
+
+[[nodiscard]] auto VaapiConfig::GetHyperionStatus() const -> HyperionStatus {
+    const cMutexLock lock(&HyperionMutex());
+    return hyperionStatus;
+}
+
+auto VaapiConfig::SetHyperionStatus(HyperionStatus status) -> void {
+    const cMutexLock lock(&HyperionMutex());
+    if (status != hyperionStatus) {
+        hyperionStatus = std::move(status);
+        hyperionStatusGeneration.fetch_add(1, std::memory_order_release);
+    }
+}
+
+[[nodiscard]] auto VaapiConfig::SetHyperionServer(std::string_view server) -> bool {
+    if (server == CONFIG_HYPERION_SERVER_DEFAULT) {
+        server = {};
+    } else if (!server.empty() && !ParseHyperionServer(server)) {
+        return false;
+    }
+    const cMutexLock lock(&HyperionMutex());
+    if (server != hyperionServer) {
+        hyperionServer = server;
+        hyperionServerGeneration.fetch_add(1, std::memory_order_release);
+    }
+    return true;
 }
 
 namespace {
@@ -410,6 +552,16 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
     }
     if (strcasecmp(name, "ModeSwitchReplay") == 0) {
         ParseBoolValue("ModeSwitchReplay", value, modeSwitchReplay);
+        return true;
+    }
+    if (strcasecmp(name, "Hyperion") == 0) {
+        ParseBoolValue("Hyperion", value, hyperion);
+        return true;
+    }
+    if (strcasecmp(name, "HyperionServer") == 0) {
+        if (!SetHyperionServer(value)) [[unlikely]] {
+            RejectValue("HyperionServer", value, "is not a host[:port] with a port of 1 to 65535");
+        }
         return true;
     }
     // Keys Zoom1..Zoom<N>, written by the SetupStore() loop in vaapivideo.cpp. zoomActive is

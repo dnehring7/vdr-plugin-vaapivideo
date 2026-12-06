@@ -11,8 +11,8 @@
  *
  * Subsystem lifetime follows initState (0=detached, 1=in-progress, 2=ready): AttachHardware() claims it by
  * CAS, DetachHardware() parks it at 1 during teardown. The decoder thread holds raw pointers to display and
- * audioProcessor, so DestroySubsystems() tears down decoder -> display -> audioProcessor. Detach() must shut
- * the player down before the hardware (see there).
+ * audioProcessor, the Hyperion thread one to display, so DestroySubsystems() tears down hyperion -> decoder ->
+ * display -> audioProcessor. Detach() must shut the player down before the hardware (see there).
  */
 
 #include "device.h"
@@ -22,6 +22,7 @@
 #include "config.h"
 #include "decoder.h"
 #include "display.h"
+#include "hyperion.h"
 #include "mediaplayer.h"
 #include "osd.h"
 #include "pes.h"
@@ -3005,6 +3006,12 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
 
     decoder->SetAudioProcessor(audioProcessor.get()); // A/V sync clock source
 
+    // Optional: without it the ambient light just stays dark.
+    hyperion = std::make_unique<cHyperionClient>(display.get(), vaapi.hwDeviceRef);
+    if (!hyperion->Initialize()) [[unlikely]] {
+        hyperion.reset();
+    }
+
     // Pre-fill the OSD cache: MakePrimaryDevice() may query GetOsdSize() before any repaint fills it.
     osdWidth = static_cast<int>(display->GetOutputWidth());
     osdHeight = static_cast<int>(display->GetOutputHeight());
@@ -3042,8 +3049,13 @@ auto cVaapiDevice::CloseHardware() -> void {
 }
 
 auto cVaapiDevice::DestroySubsystems() -> void {
-    // Reverse of AttachHardware(): decoder first, as its threads dereference raw display and audioProcessor
-    // pointers on every frame. No back-references flow the other way; each Shutdown() is idempotent.
+    // Reverse of AttachHardware(): the Hyperion client and the decoder first, as their threads dereference raw
+    // display (decoder: also audioProcessor) pointers. No back-references flow the other way; each Shutdown() is
+    // idempotent.
+    if (hyperion) {
+        hyperion->Shutdown();
+        hyperion.reset();
+    }
     if (decoder) [[likely]] {
         decoder->Shutdown();
         decoder.reset();

@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.9.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-11-29 14:35+0100\n"
+"POT-Creation-Date: 2026-11-29 18:50+0100\n"
 "PO-Revision-Date: 2026-10-04 09:40+0200\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Spanish <vdr@linuxtv.org>\n"
@@ -15,6 +15,9 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Status"
+msgstr "Estado"
 
 msgid "VAAPI Video"
 msgstr "VAAPI Video"
@@ -89,6 +92,15 @@ msgstr "Zoom (en pasos de 0,1 %)"
 msgid "Zoom level %d"
 msgstr "Nivel de zoom %d"
 
+msgid "Ambient light"
+msgstr "Luz ambiental"
+
+msgid "Hyperion"
+msgstr "Hyperion"
+
+msgid "Hyperion server"
+msgstr "Servidor Hyperion"
+
 msgid "General"
 msgstr "General"
 
@@ -98,11 +110,47 @@ msgstr "Pantalla negra al cambiar de canal"
 msgid "Quick action"
 msgstr "Acción rápida"
 
+msgid "Invalid Hyperion server"
+msgstr "Servidor Hyperion no válido"
+
 msgid "VAAPI device not ready"
 msgstr "Dispositivo VAAPI no preparado"
 
+msgid "Off"
+msgstr "Desactivado"
+
+msgid "Colors: red, green, blue, white"
+msgstr "Colores: rojo, verde, azul, blanco"
+
+msgid "Edges: top red, right green, bottom blue, left yellow"
+msgstr "Bordes: arriba rojo, derecha verde, abajo azul, izquierda amarillo"
+
+msgid "Position: a white block runs clockwise along the edge"
+msgstr "Posición: un bloque blanco recorre el borde en sentido horario"
+
+msgid "Only the LEDs beside it should light up"
+msgstr "Solo deben encenderse los LED junto a él"
+
+msgid "Delay: black and white"
+msgstr "Retardo: negro y blanco"
+
+msgid "LEDs ahead of the screen: raise Hyperion's smoothing delay"
+msgstr "LED adelantados a la pantalla: aumente el retardo de suavizado de Hyperion"
+
+msgid "Up/Down: next pattern, Left/Right: step, Back: end"
+msgstr "Arriba/Abajo: siguiente patrón, Izquierda/Derecha: paso, Atrás: salir"
+
+msgid "Test pattern"
+msgstr "Patrón de prueba"
+
+msgid "Hyperion lists no effects"
+msgstr "Hyperion no ofrece efectos"
+
 msgid "Mediaplayer"
 msgstr "Reproductor multimedia"
+
+msgid "Hyperion is switched off"
+msgstr "Hyperion está desactivado"
 
 msgid "Zoom"
 msgstr "Zoom"
@@ -212,3 +260,24 @@ msgstr "reproductor multimedia"
 
 msgid "audio passthrough"
 msgstr "passthrough de audio"
+
+msgid "ambient light"
+msgstr "luz ambiental"
+
+msgid "inactive"
+msgstr "inactivo"
+
+msgid "sending the video"
+msgstr "enviando el vídeo"
+
+msgid "no video on screen"
+msgstr "sin vídeo en pantalla"
+
+msgid "running the effect"
+msgstr "efecto en curso"
+
+msgid "showing a test pattern"
+msgstr "mostrando un patrón de prueba"
+
+msgid "error"
+msgstr "error"

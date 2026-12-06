@@ -29,6 +29,7 @@
 #pragma GCC diagnostic pop
 
 class cAudioProcessor;
+class cHyperionClient;
 class cStatus;
 class cVaapiDecoder;
 class cVaapiDisplay;
@@ -515,7 +516,9 @@ class cVaapiDevice : public cDevice {
     std::unique_ptr<cVaapiDisplay> display; ///< DRM page-flip display manager
     int drmFd{-1};                          ///< DRM primary node fd
     std::string drmPath;                    ///< DRM primary device path
-    std::atomic<int> initState{0};          ///< 0=detached, 1=pending, 2=ready
+    /// Ambient-light sender (hyperion.h); reads the display, so DestroySubsystems() stops it first.
+    std::unique_ptr<cHyperionClient> hyperion;
+    std::atomic<int> initState{0}; ///< 0=detached, 1=pending, 2=ready
     /// True from a hardware-releasing SetPlayMode(pmExtern) to the next SetPlayMode(), which then re-attaches.
     std::atomic<bool> externActive{false};
     std::atomic<bool> startupComplete{false}; ///< Gates deferred-attach against --detached

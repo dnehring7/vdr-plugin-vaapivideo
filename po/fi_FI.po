@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.9.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-11-29 14:35+0100\n"
+"POT-Creation-Date: 2026-11-29 18:50+0100\n"
 "PO-Revision-Date: 2026-10-04 09:40+0200\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Finnish <vdr@linuxtv.org>\n"
@@ -15,6 +15,9 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Status"
+msgstr "Tila"
 
 msgid "VAAPI Video"
 msgstr "VAAPI Video"
@@ -89,6 +92,15 @@ msgstr "Zoomaus (0,1 %:n askelin)"
 msgid "Zoom level %d"
 msgstr "Zoomaustaso %d"
 
+msgid "Ambient light"
+msgstr "Taustavalo"
+
+msgid "Hyperion"
+msgstr "Hyperion"
+
+msgid "Hyperion server"
+msgstr "Hyperion-palvelin"
+
 msgid "General"
 msgstr "Yleiset"
 
@@ -98,11 +110,47 @@ msgstr "Musta kuva kanavanvaihdossa"
 msgid "Quick action"
 msgstr "Pikatoiminto"
 
+msgid "Invalid Hyperion server"
+msgstr "Virheellinen Hyperion-palvelin"
+
 msgid "VAAPI device not ready"
 msgstr "VAAPI-laite ei ole valmis"
 
+msgid "Off"
+msgstr "Pois päältä"
+
+msgid "Colors: red, green, blue, white"
+msgstr "Värit: punainen, vihreä, sininen, valkoinen"
+
+msgid "Edges: top red, right green, bottom blue, left yellow"
+msgstr "Reunat: ylhäällä punainen, oikealla vihreä, alhaalla sininen, vasemmalla keltainen"
+
+msgid "Position: a white block runs clockwise along the edge"
+msgstr "Sijainti: valkoinen palkki kiertää reunaa myötäpäivään"
+
+msgid "Only the LEDs beside it should light up"
+msgstr "Vain sen vieressä olevien LEDien pitäisi syttyä"
+
+msgid "Delay: black and white"
+msgstr "Viive: musta ja valkoinen"
+
+msgid "LEDs ahead of the screen: raise Hyperion's smoothing delay"
+msgstr "LEDit kuvaa edellä: kasvata Hyperionin pehmennyksen viivettä"
+
+msgid "Up/Down: next pattern, Left/Right: step, Back: end"
+msgstr "Ylös/Alas: seuraava kuvio, Vasen/Oikea: askel, Takaisin: lopeta"
+
+msgid "Test pattern"
+msgstr "Testikuva"
+
+msgid "Hyperion lists no effects"
+msgstr "Hyperion ei tarjoa tehosteita"
+
 msgid "Mediaplayer"
 msgstr "Mediasoitin"
+
+msgid "Hyperion is switched off"
+msgstr "Hyperion on pois päältä"
 
 msgid "Zoom"
 msgstr "Zoomaus"
@@ -212,3 +260,24 @@ msgstr "mediasoitin"
 
 msgid "audio passthrough"
 msgstr "äänen läpivienti"
+
+msgid "ambient light"
+msgstr "taustavalo"
+
+msgid "inactive"
+msgstr "ei käytössä"
+
+msgid "sending the video"
+msgstr "lähettää kuvaa"
+
+msgid "no video on screen"
+msgstr "ei kuvaa ruudulla"
+
+msgid "running the effect"
+msgstr "tehoste käynnissä"
+
+msgid "showing a test pattern"
+msgstr "näyttää testikuvaa"
+
+msgid "error"
+msgstr "virhe"
