@@ -53,9 +53,6 @@ struct cVaapiOsdProviderState {
 /// VDR OSD provider -- allocates cVaapiOsd instances backed by DRM dumb buffers.
 class cVaapiOsdProvider : public cOsdProvider {
   public:
-    // ========================================================================
-    // === SPECIAL MEMBERS ===
-    // ========================================================================
     /// The cOsdProvider base ctor installs it as VDR's OSD provider; @p display is borrowed, null while detached.
     explicit cVaapiOsdProvider(cVaapiDisplay *display);
     ~cVaapiOsdProvider() noexcept override;
@@ -115,9 +112,9 @@ class cVaapiOsdProvider : public cOsdProvider {
     /// Borrowed display, null while detached. Atomic: the SVDRP thread swaps it (Attach/Detach) while the
     /// VDR main thread reads it; DetachDisplay() runs before the device frees the display.
     std::atomic<cVaapiDisplay *> display_{nullptr};
+    static inline cVaapiOsdProvider *instance_ = nullptr; ///< See GetInstance(); VDR owns the object
     /// Shared with every cVaapiOsd it creates; keeps mutex and list alive past provider destruction.
     std::shared_ptr<cVaapiOsdProviderState> state_{std::make_shared<cVaapiOsdProviderState>()};
-    static inline cVaapiOsdProvider *instance_ = nullptr; ///< See GetInstance(); VDR owns the object
 };
 
 // ============================================================================
@@ -127,9 +124,6 @@ class cVaapiOsdProvider : public cOsdProvider {
 /// VDR OSD backed by one DRM dumb GEM buffer + KMS framebuffer, mmap'd for direct ARGB writes.
 class cVaapiOsd : public cOsd {
   public:
-    // ========================================================================
-    // === SPECIAL MEMBERS ===
-    // ========================================================================
     /// Geometry and the borrowed fd only: the buffer follows in Allocate(), because a constructor
     /// cannot report the allocation failing.
     cVaapiOsd(int posX, int posY, uint lvl, int fd, int fbWidth, int fbHeight, cVaapiOsdProvider *provider);

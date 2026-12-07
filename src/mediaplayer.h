@@ -54,8 +54,8 @@
 #include <vdr/tools.h>
 #pragma GCC diagnostic pop
 
-class cVaapiDevice;
 class cSubtitleConverter;
+class cVaapiDevice;
 
 // The MEDIAPLAYER_* constants live in mediaplayer.cpp, their only user; likewise
 // DEVICE_MEDIAPLAYER_BACKPRESSURE_FRAMES (the pre-anchor video-depth gate) in device.cpp.
@@ -66,8 +66,8 @@ class cSubtitleConverter;
 
 /// One playlist row.
 struct PlaylistEntry {
-    std::string uri;   ///< Absolute path or URL to open
     std::string title; ///< Display label; defaults to the basename of @c uri
+    std::string uri;   ///< Absolute path or URL to open
 };
 
 /// True for a file-browser media extension or a URL scheme (file, http(s), ftp); case-insensitive.
@@ -121,32 +121,35 @@ class cVaapiMediaSource final : public IMediaSource {
     /// on shutdown or for a pending seek/next instead of waiting out the I/O timeout. ReadPacket() clears
     /// @p interrupt once an aborted read has consumed it.
     explicit cVaapiMediaSource(std::atomic<bool> *stop = nullptr, std::atomic<bool> *interrupt = nullptr) noexcept
-        : stopFlag(stop), interruptFlag(interrupt) {}
+        : interruptFlag(interrupt), stopFlag(stop) {}
     ~cVaapiMediaSource() noexcept override;
     cVaapiMediaSource(const cVaapiMediaSource &) = delete;
     cVaapiMediaSource(cVaapiMediaSource &&) noexcept = delete;
     auto operator=(const cVaapiMediaSource &) -> cVaapiMediaSource & = delete;
     auto operator=(cVaapiMediaSource &&) noexcept -> cVaapiMediaSource & = delete;
 
+    // ========================================================================
+    // === NESTED TYPES ===
+    // ========================================================================
     /// One demuxed audio stream. @c info.extradata aliases @c extradataStorage, so the table is reserved
     /// once in PopulateStreamInfo() and never reallocates.
     struct AudioTrackDesc {
         int avStreamIndex{-1};                       ///< Index into formatCtx->streams
-        AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base (drives Rebase90k)
-        AudioStreamInfo info;                        ///< Decoder descriptor; .extradata aliases extradataStorage
         std::vector<uint8_t> extradataStorage;       ///< Owns the extradata bytes for this track
+        AudioStreamInfo info;                        ///< Decoder descriptor; .extradata aliases extradataStorage
         std::string language;                        ///< ISO-639 from the "language" metadata tag; "" if absent
         int srcChannels{0};                          ///< Container channel count for the labels; 0 = unknown
+        AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base (drives Rebase90k)
     };
 
     /// One supported subtitle stream (text or DVB bitmap). @c codecpar borrows formatCtx's AVStream, so it
     /// is valid only while the source is open; the converter copies what it needs when opening its decoder.
     struct SubtitleTrackDesc {
         int avStreamIndex{-1};                       ///< Index into formatCtx->streams
-        AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base (drives Rebase90k)
         AVCodecID codecId{AV_CODEC_ID_NONE};         ///< Subtitle codec (text or dvb_subtitle)
         const AVCodecParameters *codecpar{nullptr};  ///< Borrowed; used to open the converter's decoder
         std::string language;                        ///< ISO-639 from the "language" metadata tag; "" if absent
+        AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base (drives Rebase90k)
     };
 
     // ========================================================================
@@ -232,31 +235,50 @@ class cVaapiMediaSource final : public IMediaSource {
     /// it they rebase to NOPTS and drop.
     [[nodiscard]] auto Rebase90k(int64_t ts, AVRational tb, bool seedOrigin = true) noexcept -> int64_t;
 
+    // ========================================================================
+    // === INPUT ===
+    // ========================================================================
+    bool eofReached{false}; ///< Latched when av_read_frame() returns AVERROR_EOF; cleared by Seek()/Flush()
     std::unique_ptr<AVFormatContext, FreeAVFormatContext> formatCtx; ///< Open input; null until Open() succeeds
-    std::atomic<bool> *stopFlag{nullptr};      ///< Non-owning; shutdown signal polled by the interrupt_callback.
     std::atomic<bool> *interruptFlag{nullptr}; ///< Non-owning; seek/next signal polled by the interrupt_callback.
-    int videoStreamIndex{-1};                  ///< formatCtx->streams index of the video stream; -1 = none
-    int audioStreamIndex{-1};                  ///< formatCtx->streams index of the decoding audio stream
-    AVRational videoTimeBase{.num = 1, .den = 90000}; ///< Video stream time base (drives Rebase90k)
-    AVRational audioTimeBase{.num = 1, .den = 90000}; ///< Audio stream time base (drives Rebase90k)
-    /// Later start of video and the chosen audio in 90 kHz (else formatCtx->start_time, else the first
-    /// packet's PTS); subtracted from every emitted PTS so the replay bar and Seek() share a zero-based timeline.
-    int64_t ptsOrigin90k{AV_NOPTS_VALUE};
+    std::atomic<bool> *stopFlag{nullptr};      ///< Non-owning; shutdown signal polled by the interrupt_callback.
+
+    // ========================================================================
+    // === TIMELINE ===
+    // ========================================================================
     /// Post-seek audio discard bound (the seek target): earlier audio is dropped, so the master clock
     /// anchors at the requested position, not at the earlier keyframe libavformat lands on.
     int64_t discardAudioBefore90k{AV_NOPTS_VALUE};
     int64_t discardVideoBefore90k{AV_NOPTS_VALUE}; ///< Preroll discard bound; see DiscardVideoPrerollBefore()
-    VideoStreamInfo videoInfo;                  ///< Video decoder descriptor; .extradata aliases videoExtradataStorage
-    AudioStreamInfo audioInfo;                  ///< Mirror of audioTracks[currentAudioTrack].info (the decoding stream)
+    /// Later start of video and the chosen audio in 90 kHz (else formatCtx->start_time, else the first
+    /// packet's PTS); subtracted from every emitted PTS so the replay bar and Seek() share a zero-based timeline.
+    int64_t ptsOrigin90k{AV_NOPTS_VALUE};
+
+    // ========================================================================
+    // === VIDEO STREAM ===
+    // ========================================================================
     std::vector<uint8_t> videoExtradataStorage; ///< Owns the bytes videoInfo.extradata points at
-    std::vector<AudioTrackDesc> audioTracks;    ///< All audio streams; index == cDisplayTracks menu index
-    int currentAudioTrack{-1};                  ///< Index into audioTracks of the decoding stream (-1 = none)
-    std::vector<SubtitleTrackDesc> subtitleTracks; ///< All selectable subtitle streams; index == chooser menu index
-    int currentSubtitleTrack{-1};                  ///< Index into subtitleTracks of the routed stream (-1 = off)
-    int subtitleStreamIndex{-1};                   ///< Mirror of subtitleTracks[currentSubtitleTrack].avStreamIndex
+    double videoFps{0.0};                       ///< GetVideoFps() value, set at Open(); 0.0 if not advertised
+    VideoStreamInfo videoInfo;                  ///< Video decoder descriptor; .extradata aliases videoExtradataStorage
+    int videoStreamIndex{-1};                   ///< formatCtx->streams index of the video stream; -1 = none
+    AVRational videoTimeBase{.num = 1, .den = 90000}; ///< Video stream time base (drives Rebase90k)
+
+    // ========================================================================
+    // === AUDIO TRACKS ===
+    // ========================================================================
+    AudioStreamInfo audioInfo; ///< Mirror of audioTracks[currentAudioTrack].info (the decoding stream)
+    int audioStreamIndex{-1};  ///< formatCtx->streams index of the decoding audio stream
+    AVRational audioTimeBase{.num = 1, .den = 90000}; ///< Audio stream time base (drives Rebase90k)
+    std::vector<AudioTrackDesc> audioTracks;          ///< All audio streams; index == cDisplayTracks menu index
+    int currentAudioTrack{-1};                        ///< Index into audioTracks of the decoding stream (-1 = none)
+
+    // ========================================================================
+    // === SUBTITLE TRACKS ===
+    // ========================================================================
+    int currentSubtitleTrack{-1}; ///< Index into subtitleTracks of the routed stream (-1 = off)
+    int subtitleStreamIndex{-1};  ///< Mirror of subtitleTracks[currentSubtitleTrack].avStreamIndex
     AVRational subtitleTimeBase{.num = 1, .den = 90000}; ///< Mirror of the routed subtitle stream's time base
-    double videoFps{0.0};                                ///< GetVideoFps() value, set at Open(); 0.0 if not advertised
-    bool eofReached{false}; ///< Latched when av_read_frame() returns AVERROR_EOF; cleared by Seek()/Flush()
+    std::vector<SubtitleTrackDesc> subtitleTracks; ///< All selectable subtitle streams; index == chooser menu index
 };
 
 // ============================================================================
@@ -269,10 +291,18 @@ class cVaapiMediaSource final : public IMediaSource {
 // NOLINTNEXTLINE(misc-multiple-inheritance) -- standard VDR pattern; cf. cDvbPlayer in VDR core.
 class cVaapiPlayer final : public cPlayer, public cThread {
   public:
-    /// Lifecycle only, as IsFinished() and Action()'s EOF checks observe it. The transient pause, seek
-    /// and trick phases live in @c playMode and @c seekPending, so no variable gets a second writer.
-    enum class State : uint8_t { Running, Eof, Stopped };
+    /// @p uri is what the user selected (media file, .m3u path or URL), the bookmark identity; @p startMs
+    /// is the absolute resume position of the FIRST entry (0 = start).
+    explicit cVaapiPlayer(std::string uri, std::vector<PlaylistEntry> entries, int startMs);
+    ~cVaapiPlayer() noexcept override;
+    cVaapiPlayer(const cVaapiPlayer &) = delete;
+    cVaapiPlayer(cVaapiPlayer &&) noexcept = delete;
+    auto operator=(const cVaapiPlayer &) -> cVaapiPlayer & = delete;
+    auto operator=(cVaapiPlayer &&) noexcept -> cVaapiPlayer & = delete;
 
+    // ========================================================================
+    // === NESTED TYPES ===
+    // ========================================================================
     /// Play phase, modeled on ePlayModes in vdr/dvbplayer.c. The VDR main thread (keys) writes
     /// it; the demux thread only on auto-exits (reverse reaching the start, EOF in a trick, a failed trick
     /// seek). Fast = keyframe stepping paced by the decoder's trick hold; Slow = full decode below real
@@ -282,14 +312,9 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// Base of a staged seek, as fseek()'s whence; relative seeks add on top of a staged jump.
     enum class SeekOrigin : uint8_t { Current, Start, End };
 
-    /// @p uri is what the user selected (media file, .m3u path or URL), the bookmark identity; @p startMs
-    /// is the absolute resume position of the FIRST entry (0 = start).
-    explicit cVaapiPlayer(std::string uri, std::vector<PlaylistEntry> entries, int startMs);
-    ~cVaapiPlayer() noexcept override;
-    cVaapiPlayer(const cVaapiPlayer &) = delete;
-    cVaapiPlayer(cVaapiPlayer &&) noexcept = delete;
-    auto operator=(const cVaapiPlayer &) -> cVaapiPlayer & = delete;
-    auto operator=(cVaapiPlayer &&) noexcept -> cVaapiPlayer & = delete;
+    /// Lifecycle only, as IsFinished() and Action()'s EOF checks observe it. The transient pause, seek
+    /// and trick phases live in @c playMode and @c seekPending, so no variable gets a second writer.
+    enum class State : uint8_t { Running, Eof, Stopped };
 
     // ========================================================================
     // === PLAYBACK COMMANDS (called from cVaapiControl on the VDR main thread) ===
@@ -372,6 +397,24 @@ class cVaapiPlayer final : public cPlayer, public cThread {
 
   private:
     // ========================================================================
+    // === INTERNAL TYPES ===
+    // ========================================================================
+    /// Per-track-type switch request: Set*Track() (VDR main thread) stages it, Action() services it before
+    /// the pause branch so a frozen player still switches.
+    struct TrackSwitchState {
+        std::atomic<int> menuIndex{-1};   ///< Index last selected; lets Set*Track() no-op redundant re-selections.
+        std::atomic<bool> pending{false}; ///< Set by Set*Track(); serviced (and cleared) in Action().
+        std::atomic<int> targetIdx{-1};   ///< Descriptor index requested; -1 = none/off.
+        std::atomic<int> trackCount{0};   ///< Registered track count; range check in Set*Track().
+    };
+
+    /// One-shot feed transition for the demux thread, staged by the state machine and consumed in
+    /// Action() like seekPending. Enter* start a trick feed at the anchored position; Exit re-anchors
+    /// normal play. Slow-forward has its own command instead of the consumer reading playMode: the
+    /// command is staged BEFORE playMode is published, so the mode store may not have landed yet.
+    enum class TrickCommand : uint8_t { None, EnterForward, EnterSlowForward, EnterReverse, Exit };
+
+    // ========================================================================
     // === PLAYLIST ENTRIES ===
     // ========================================================================
     /// Move to the next playlist entry, or finish when the list is exhausted.
@@ -412,12 +455,6 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     // ========================================================================
     // === TRICK PLAY (state machine on the VDR main thread; feed in Action) ===
     // ========================================================================
-    /// One-shot feed transition for the demux thread, staged by the state machine and consumed in
-    /// Action() like seekPending. Enter* start a trick feed at the anchored position; Exit re-anchors
-    /// normal play. Slow-forward has its own command instead of the consumer reading playMode: the
-    /// command is staged BEFORE playMode is published, so the mode store may not have landed yet.
-    enum class TrickCommand : uint8_t { None, EnterForward, EnterSlowForward, EnterReverse, Exit };
-
     /// Demux-thread fail-closed exit when a trick transition or step cannot proceed (its seek failed):
     /// trick mode would play the wrong timeline or retry forever. Returns to where the trick began
     /// (pause for slow, play for fast), without a re-anchor, since seeking is what failed.
@@ -476,44 +513,46 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// Wake the demux thread out of its pause park; breaking a blocking read is ArmDemuxInterrupt()'s job.
     auto WakeDemux() -> void;
 
-    const std::string originUri; ///< What the user selected (file / .m3u path / URL); the bookmark identity
-    int startPositionMs{0};      ///< First-entry resume position; consumed by ApplyStartPosition() before Start()
-    std::vector<PlaylistEntry> playlist; ///< One entry for a single file/URL; expanded rows for an .m3u
-    std::atomic<size_t> currentIndex{0}; ///< Index into playlist of the entry playing now
+    // ========================================================================
+    // === SYNCHRONIZATION ===
+    // ========================================================================
+    cCondVar pauseCondition;    ///< Wakes Action() out of pause loop
+    mutable cMutex pauseMutex;  ///< Pairs with pauseCondition; never held across a demux read
+    mutable cMutex sourceMutex; ///< Guards source-pointer swaps across Action() and command methods
 
-    std::unique_ptr<cVaapiMediaSource> source;        ///< Current entry's demuxer; swapped under sourceMutex
-    std::unique_ptr<cSubtitleConverter> subtitles;    ///< Subtitle decode + overlay; created lazily in OpenCurrentEntry
-    std::atomic<State> state{State::Running};         ///< Lifecycle state; Eof/Stopped are what IsFinished() reports
-    std::atomic<PlayMode> playMode{PlayMode::Play};   ///< Play phase (see PlayMode); the demux loop parks while Pause
-    std::atomic<bool> trickForward{true};             ///< Trick direction; meaningful while playMode is Slow/Fast
-    std::atomic<int> trickSpeedIdx{VDR_NORMAL_SPEED}; ///< Speed notch: index into the trick-speed table
-    std::atomic<TrickCommand> trickCommand{TrickCommand::None}; ///< Staged feed transition; consumed in Action()
-    /// Shown position (ms) captured on the MAIN thread at the trick keypress, BEFORE DeviceTrickSpeed() or
-    /// DevicePlay() wipe the decoder's lastPts (a demux-side read races that flush and anchors at 0).
-    /// PerformTrickTransition() re-anchors here; -1 = none.
-    std::atomic<int> trickAnchorMs{-1};
-    int64_t reverseTargetPts90k{-1}; ///< Demux-thread only: next reverse-step container seek target (90 kHz)
-    int64_t reverseShownPts90k{-1};  ///< Demux-thread only: PTS of the last submitted reverse keyframe (progress guard)
-    std::atomic<bool> seekPending{false}; ///< Set by RequestSeek()/RequestJump(), consumed by Action()
-    std::atomic<int64_t> seekDeltaMs{0};  ///< Relative seek staged with seekPending (ms, may be negative)
-    std::atomic<SeekOrigin> seekOrigin{SeekOrigin::Current}; ///< Base of seekDeltaMs; RequestJump() stages Start/End
-    /// Per-track-type switch request: Set*Track() (VDR main thread) stages it, Action() services it before
-    /// the pause branch so a frozen player still switches.
-    struct TrackSwitchState {
-        std::atomic<bool> pending{false}; ///< Set by Set*Track(); serviced (and cleared) in Action().
-        std::atomic<int> targetIdx{-1};   ///< Descriptor index requested; -1 = none/off.
-        std::atomic<int> menuIndex{-1};   ///< Index last selected; lets Set*Track() no-op redundant re-selections.
-        std::atomic<int> trackCount{0};   ///< Registered track count; range check in Set*Track().
-    };
-    TrackSwitchState audioSwitch;           ///< Audio-track switch request (menuIndex = index currently decoding).
-    TrackSwitchState subtitleSwitch;        ///< Subtitle-track switch request (menuIndex = last requested, -1 = off).
+    // ========================================================================
+    // === PLAYLIST ENTRIES ===
+    // ========================================================================
+    std::atomic<size_t> currentIndex{0};    ///< Index into playlist of the entry playing now
     std::atomic<bool> nextRequested{false}; ///< Set by RequestNextEntry(), consumed by Action() to advance the playlist
-    std::atomic<bool> stopping{false};      ///< Shutdown signal; also breaks blocking libavformat I/O
+    const std::string originUri;            ///< What the user selected (file / .m3u path / URL); the bookmark identity
+    std::vector<PlaylistEntry> playlist;    ///< One entry for a single file/URL; expanded rows for an .m3u
+    std::unique_ptr<cVaapiMediaSource> source; ///< Current entry's demuxer; swapped under sourceMutex
+    int startPositionMs{0}; ///< First-entry resume position; consumed by ApplyStartPosition() before Start()
+    std::unique_ptr<cSubtitleConverter> subtitles; ///< Subtitle decode + overlay; created lazily in OpenCurrentEntry
+
+    // --- Entry metadata snapshots ---
+    // Entry-metadata snapshots (set on open, cleared on close). The main-thread queries GetIndex,
+    // FramesPerSecond and BuildBookmark read these instead of taking sourceMutex, which the demux thread
+    // holds across blocking network I/O (cDvbPlayer serves GetIndex from cached indexes likewise).
+    std::atomic<int> cachedDurationMs{-1};   ///< Current entry's duration; -1 = no entry open, 0 = live/unknown
+    std::atomic<double> cachedVideoFps{0.0}; ///< Current entry's container fps; 0.0 = unknown
+
+    // ========================================================================
+    // === PLAY STATE AND DEMUX SIGNALING ===
+    // ========================================================================
     /// Breaks a blocking av_read_frame()/av_seek_frame() on a slow network URL, so a staged command runs
     /// promptly, not after the I/O timeout. INVARIANT: armed via ArmDemuxInterrupt() strictly BEFORE its
     /// command is staged. Polled via cVaapiMediaSource::IsIoInterrupted(); cleared by the consuming
     /// branches in Action() and by ReadPacket().
     std::atomic<bool> ioInterrupt{false};
+    std::atomic<PlayMode> playMode{PlayMode::Play}; ///< Play phase (see PlayMode); the demux loop parks while Pause
+    std::atomic<State> state{State::Running};       ///< Lifecycle state; Eof/Stopped are what IsFinished() reports
+    std::atomic<bool> stopping{false};              ///< Shutdown signal; also breaks blocking libavformat I/O
+
+    // ========================================================================
+    // === CLOCK AND SEEK ===
+    // ========================================================================
     /// Max AUDIO PTS submitted (90 kHz), the reference of Action()'s lookahead throttle; NOPTS for
     /// video-only. Audio only: a max over both streams would carry a TS's video-leads-audio mux offset,
     /// inflate the lookahead and starve the audio queue.
@@ -522,15 +561,28 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// between a flush and the first frame at the new position; without it a rapid follow-up seek would
     /// count from 0. -1 = none.
     std::atomic<int> pendingSeekTargetMs{-1};
-    // Entry-metadata snapshots (set on open, cleared on close). The main-thread queries GetIndex,
-    // FramesPerSecond and BuildBookmark read these instead of taking sourceMutex, which the demux thread
-    // holds across blocking network I/O (cDvbPlayer serves GetIndex from cached indexes likewise).
-    std::atomic<int> cachedDurationMs{-1};   ///< Current entry's duration; -1 = no entry open, 0 = live/unknown
-    std::atomic<double> cachedVideoFps{0.0}; ///< Current entry's container fps; 0.0 = unknown
+    std::atomic<int64_t> seekDeltaMs{0}; ///< Relative seek staged with seekPending (ms, may be negative)
+    std::atomic<SeekOrigin> seekOrigin{SeekOrigin::Current}; ///< Base of seekDeltaMs; RequestJump() stages Start/End
+    std::atomic<bool> seekPending{false}; ///< Set by RequestSeek()/RequestJump(), consumed by Action()
 
-    mutable cMutex sourceMutex; ///< Guards source-pointer swaps across Action() and command methods
-    cCondVar pauseCondition;    ///< Wakes Action() out of pause loop
-    mutable cMutex pauseMutex;  ///< Pairs with pauseCondition; never held across a demux read
+    // ========================================================================
+    // === TRICK PLAY ===
+    // ========================================================================
+    int64_t reverseShownPts90k{-1};  ///< Demux-thread only: PTS of the last submitted reverse keyframe (progress guard)
+    int64_t reverseTargetPts90k{-1}; ///< Demux-thread only: next reverse-step container seek target (90 kHz)
+    /// Shown position (ms) captured on the MAIN thread at the trick keypress, BEFORE DeviceTrickSpeed() or
+    /// DevicePlay() wipe the decoder's lastPts (a demux-side read races that flush and anchors at 0).
+    /// PerformTrickTransition() re-anchors here; -1 = none.
+    std::atomic<int> trickAnchorMs{-1};
+    std::atomic<TrickCommand> trickCommand{TrickCommand::None}; ///< Staged feed transition; consumed in Action()
+    std::atomic<bool> trickForward{true};             ///< Trick direction; meaningful while playMode is Slow/Fast
+    std::atomic<int> trickSpeedIdx{VDR_NORMAL_SPEED}; ///< Speed notch: index into the trick-speed table
+
+    // ========================================================================
+    // === TRACK SWITCHING ===
+    // ========================================================================
+    TrackSwitchState audioSwitch;    ///< Audio-track switch request (menuIndex = index currently decoding).
+    TrackSwitchState subtitleSwitch; ///< Subtitle-track switch request (menuIndex = last requested, -1 = off).
 };
 
 // ============================================================================
@@ -589,19 +641,19 @@ class cVaapiControl final : public cControl {
     /// hold-to-scan release, then cycle the trick state.
     [[nodiscard]] auto HandleTrickKey(eKeys key, bool forward) -> eOSState;
 
-    std::unique_ptr<cVaapiPlayer> player;       ///< Sole owner; cControl::player is VDR's borrowed alias
-    cSkinDisplayReplay *displayReplay{nullptr}; ///< Skin replay display; owned while barVisible
+    // ========================================================================
+    // === STATE ===
+    // ========================================================================
     cTimeMs barTimeout;                         ///< Auto-hide deadline for the replay bar
-    cTimeMs lastBarRefresh;                     ///< Rate limit for RefreshReplayBar()
     bool barVisible{false};                     ///< Whether the replay bar is currently on screen
+    cSkinDisplayReplay *displayReplay{nullptr}; ///< Skin replay display; owned while barVisible
+    cTimeMs lastBarRefresh;                     ///< Rate limit for RefreshReplayBar()
+    std::unique_ptr<cVaapiPlayer> player;       ///< Sole owner; cControl::player is VDR's borrowed alias
 };
 
 // ============================================================================
 // === FILE BROWSER ===
 // ============================================================================
-
-/// Stop a running background folder delete and join it; the rest of its tree stays. Plugin Stop(), main thread.
-auto ShutdownFolderDelete() -> void;
 
 /// Directory browser listing subdirectories, then playlists, then media files.
 class cVaapiFileBrowser final : public cOsdMenu {
@@ -623,8 +675,12 @@ class cVaapiFileBrowser final : public cOsdMenu {
     [[nodiscard]] auto ProcessKey(eKeys Key) -> eOSState override;
 
   private:
+    // ========================================================================
+    // === INTERNAL TYPES ===
+    // ========================================================================
     /// What a row stands for.
     enum class EntryKind : uint8_t { Parent, Directory, File, Playlist };
+
     /// One row of the listing.
     struct BrowserEntry {
         EntryKind kind;         ///< Row type; decides the icon prefix and what kOk does
@@ -667,12 +723,18 @@ class cVaapiFileBrowser final : public cOsdMenu {
     /// Log and show why deleting @p fullPath failed, then relist.
     auto ReportDeleteFailure(const std::string &fullPath, const std::error_code &ec) -> void;
 
-    std::string mediaRoot;                ///< Canonical --media-dir (empty if unresolvable); Delete stays inside it
+    // ========================================================================
+    // === STATE ===
+    // ========================================================================
+    std::vector<MediaBookmark> bookmarks; ///< Snapshot taken at open and after each delete; feeds the status line
     std::string currentDir;               ///< Directory being listed; the base for BuildFullPath()
     std::vector<BrowserEntry> entries;    ///< Rows in display order; index matches the cOsdMenu item index
-    std::vector<MediaBookmark> bookmarks; ///< Snapshot taken at open and after each delete; feeds the status line
     int helpKeys{-1};                     ///< Help-button set on screen (-1 = none yet); SetHelp() repaints
+    std::string mediaRoot;                ///< Canonical --media-dir (empty if unresolvable); Delete stays inside it
     int statusResumeMs{0};                ///< Position in the status line (0 = none); SetStatus() repaints
 };
+
+/// Stop a running background folder delete and join it; the rest of its tree stays. Plugin Stop(), main thread.
+auto ShutdownFolderDelete() -> void;
 
 #endif // VDR_VAAPIVIDEO_MEDIAPLAYER_H

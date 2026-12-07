@@ -117,24 +117,26 @@ extern "C" {
 namespace {
 
 // ============================================================================
-// === LOCAL CONSTANTS ===
+// === CONSTANTS ===
 // ============================================================================
 
+/// VDR's audio track slots; a track beyond them cannot be listed or selected.
+constexpr int MEDIAPLAYER_AUDIO_TRACK_CAPACITY = static_cast<int>(ttAudioLast) - static_cast<int>(ttAudioFirst) + 1;
+/// Demux thread back-off when the device queues are full or input stalls.
+constexpr int MEDIAPLAYER_BACKPRESSURE_SLEEP_MS = 5;
 /// Back-off when ReadPacket reports EAGAIN or no work is available.
 constexpr int MEDIAPLAYER_DEMUX_IDLE_SLEEP_MS = 5;
 /// Periodic re-check while paused; safety net against a missed broadcast.
 constexpr int MEDIAPLAYER_DEMUX_PAUSE_WAKEUP_MS = 100;
-/// Replay-bar auto-hide delay after a key event.
-constexpr int MEDIAPLAYER_OSD_TIMEOUT_DEFAULT_S = 4;
-/// Replay-bar update cadence; about 2 Hz looks live without flicker.
-constexpr int MEDIAPLAYER_OSD_REFRESH_INTERVAL_MS = 500;
-
-/// VDR's audio track slots; a track beyond them cannot be listed or selected.
-constexpr int MEDIAPLAYER_AUDIO_TRACK_CAPACITY = static_cast<int>(ttAudioLast) - static_cast<int>(ttAudioFirst) + 1;
-
-/// Demux thread back-off when the device queues are full or input stalls.
-constexpr int MEDIAPLAYER_BACKPRESSURE_SLEEP_MS = 5;
-
+///@{
+/// End-of-stream tail drain (cVaapiPlayer::DrainTailAtEof): at EOF the decode queue (~4 s) and decoded
+/// reserve (~1.3 s) still hold unseen frames, so tearing down at once cuts playback seconds short (worst on
+/// video-only clips, where no audio clock throttles the demuxer).
+///   - STALL_MS: bail when depth stops shrinking; must exceed one frame interval.
+///   - TIMEOUT_MS: backstop so a wedged pipeline can't hang shutdown; covers the ~5 s tail.
+constexpr int MEDIAPLAYER_EOF_DRAIN_STALL_MS = 1500;
+constexpr int MEDIAPLAYER_EOF_DRAIN_TIMEOUT_MS = 20000;
+///@}
 /// Real-time pacing brake: max lead (90 kHz ticks) of the latest submitted audio PTS over the audio master
 /// clock before the demux throttles; libavformat reads files far faster than real time, so without it the
 /// decoder queue and jitterBuf overrun their caps. Keyed off audio only (latestAudioPts90k): the video depth
@@ -142,13 +144,10 @@ constexpr int MEDIAPLAYER_BACKPRESSURE_SLEEP_MS = 5;
 /// compressed in the packetQueue. 1.5 s, not 1 s, so the budget still reaches the ~1.3 s reserve cap when
 /// interlaced content deinterlaces to 50 fps.
 constexpr int64_t MEDIAPLAYER_LOOKAHEAD_MAX_90K = 135000;
-
-///@{
-/// Default seek deltas applied by the key bindings (milliseconds).
-constexpr int MEDIAPLAYER_SEEK_SHORT_MS = 10000;
-constexpr int MEDIAPLAYER_SEEK_LONG_MS = 60000;
-///@}
-
+/// Replay-bar update cadence; about 2 Hz looks live without flicker.
+constexpr int MEDIAPLAYER_OSD_REFRESH_INTERVAL_MS = 500;
+/// Replay-bar auto-hide delay after a key event.
+constexpr int MEDIAPLAYER_OSD_TIMEOUT_S = 4;
 ///@{
 /// Reverse stepping: seek target offset below the last shown keyframe (1 ms, so av_seek_frame with
 /// AVSEEK_FLAG_BACKWARD lands on the preceding keyframe), and the extra back-step when a container with
@@ -156,15 +155,10 @@ constexpr int MEDIAPLAYER_SEEK_LONG_MS = 60000;
 constexpr int64_t MEDIAPLAYER_REVERSE_EPSILON_90K = 90;
 constexpr int64_t MEDIAPLAYER_REVERSE_RETRY_STEP_90K = 45000;
 ///@}
-
 ///@{
-/// End-of-stream tail drain (cVaapiPlayer::DrainTailAtEof): at EOF the decode queue (~4 s) and decoded
-/// reserve (~1.3 s) still hold unseen frames, so tearing down at once cuts playback seconds short (worst on
-/// video-only clips, where no audio clock throttles the demuxer).
-///   - TIMEOUT_MS: backstop so a wedged pipeline can't hang shutdown; covers the ~5 s tail.
-///   - STALL_MS: bail when depth stops shrinking; must exceed one frame interval.
-constexpr int MEDIAPLAYER_EOF_DRAIN_TIMEOUT_MS = 20000;
-constexpr int MEDIAPLAYER_EOF_DRAIN_STALL_MS = 1500;
+/// Default seek deltas applied by the key bindings.
+constexpr int MEDIAPLAYER_SEEK_LONG_MS = 60000;
+constexpr int MEDIAPLAYER_SEEK_SHORT_MS = 10000;
 ///@}
 
 } // namespace
@@ -600,7 +594,7 @@ auto StartPlayback(PlaylistEntry origin) -> StartPlaybackResult {
 auto TakeBrowserReopen() noexcept -> bool { return std::exchange(PendingBrowserReopen(), false); }
 
 // ============================================================================
-// === cVaapiMediaSource ===
+// === MEDIA SOURCE ===
 // ============================================================================
 
 namespace {
@@ -745,7 +739,9 @@ extern "C" auto InterruptOnStop(void *opaque) -> int {
 
 cVaapiMediaSource::~cVaapiMediaSource() noexcept { Close(); }
 
+// ============================================================================
 // === OPEN AND CLOSE ===
+// ============================================================================
 
 // Back to the pre-Open state; idempotent (the dtor and Open() call it). Every field must be reset here or
 // re-set by PopulateStreamInfo(), or it leaks into the next Open().
@@ -814,7 +810,9 @@ auto cVaapiMediaSource::Close() noexcept -> void {
     return true;
 }
 
+// ============================================================================
 // === IMediaSource OVERRIDES ===
+// ============================================================================
 
 auto cVaapiMediaSource::Flush() -> void {
     if (formatCtx) {
@@ -952,7 +950,9 @@ auto cVaapiMediaSource::Flush() -> void {
     }
 }
 
+// ============================================================================
 // === DEMUX AND SEEK ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiMediaSource::IsIoInterrupted() const noexcept -> bool {
     const bool stop = stopFlag != nullptr && stopFlag->load(std::memory_order_acquire);
@@ -994,7 +994,9 @@ auto cVaapiMediaSource::Flush() -> void {
     return true;
 }
 
+// ============================================================================
 // === STREAM INFO ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiMediaSource::GetDurationMs() const noexcept -> int {
     if (!formatCtx || formatCtx->duration <= 0) {
@@ -1009,7 +1011,9 @@ auto cVaapiMediaSource::Flush() -> void {
     return static_cast<int>(std::clamp<int64_t>(duration90k / PTS_TICKS_PER_MS, 0, std::numeric_limits<int>::max()));
 }
 
+// ============================================================================
 // === AUDIO TRACKS ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiMediaSource::SelectAudioTrack(int trackIdx) -> bool {
     if (trackIdx < 0 || std::cmp_greater_equal(trackIdx, audioTracks.size())) {
@@ -1025,7 +1029,9 @@ auto cVaapiMediaSource::Flush() -> void {
     return true;
 }
 
+// ============================================================================
 // === SUBTITLE TRACKS ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiMediaSource::SelectSubtitleTrack(int trackIdx) -> bool {
     // trackIdx < 0 disables routing (subtitles off); an index past the table is rejected.
@@ -1037,7 +1043,9 @@ auto cVaapiMediaSource::Flush() -> void {
     return true;
 }
 
+// ============================================================================
 // === STREAM SETUP AND TIMELINE ===
+// ============================================================================
 
 auto cVaapiMediaSource::ApplyCurrentAudioTrack() -> void {
     if (currentAudioTrack < 0 || std::cmp_greater_equal(currentAudioTrack, audioTracks.size())) {
@@ -1288,7 +1296,7 @@ auto cVaapiMediaSource::PopulateStreamInfo() -> void {
 }
 
 // ============================================================================
-// === cVaapiPlayer ===
+// === PLAYER ===
 // ============================================================================
 
 namespace {
@@ -1351,8 +1359,8 @@ namespace {
 } // namespace
 
 cVaapiPlayer::cVaapiPlayer(std::string uri, std::vector<PlaylistEntry> entries, int startMs)
-    : cPlayer(pmAudioVideo), cThread("vaapivideo/mediaplayer"), originUri(std::move(uri)), startPositionMs(startMs),
-      playlist(std::move(entries)) {
+    : cPlayer(pmAudioVideo), cThread("vaapivideo/mediaplayer"), originUri(std::move(uri)), playlist(std::move(entries)),
+      startPositionMs(startMs) {
     if (playlist.empty()) {
         esyslog("vaapivideo/mediaplayer: cVaapiPlayer constructed with empty playlist");
     }
@@ -1383,7 +1391,9 @@ cVaapiPlayer::~cVaapiPlayer() noexcept {
     }
 }
 
+// ============================================================================
 // === PLAYBACK COMMANDS (called from cVaapiControl on the VDR main thread) ===
+// ============================================================================
 
 auto cVaapiPlayer::Backward() -> void { CycleTrick(false); }
 
@@ -1460,10 +1470,12 @@ auto cVaapiPlayer::RequestSeek(int64_t deltaMs) -> void {
     WakeDemux();
 }
 
+// ============================================================================
 // === PLAYBACK STATUS ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiPlayer::BuildBookmark() const -> MediaBookmark {
-    MediaBookmark bm{.uri = originUri, .positionMs = 0};
+    MediaBookmark bm{.positionMs = 0, .uri = originUri};
     if (bm.uri.empty() || HasUrlScheme(originUri) || IsPlaylistUri(originUri) || IsFinished()) {
         return bm;
     }
@@ -1552,7 +1564,9 @@ auto cVaapiPlayer::RequestSeek(int64_t deltaMs) -> void {
     return (idx < playlist.size()) ? playlist.at(idx).title : std::string{};
 }
 
+// ============================================================================
 // === cPlayer OVERRIDES (public) ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiPlayer::FramesPerSecond() -> double {
     // Lock-free (cached at open), like GetIndex.
@@ -1629,7 +1643,9 @@ auto cVaapiPlayer::SetSubtitleTrack(eTrackType Type, const tTrackId * /*TrackId*
     WakeDemux();
 }
 
+// ============================================================================
 // === cPlayer OVERRIDES (protected) ===
+// ============================================================================
 
 auto cVaapiPlayer::Activate(bool On) -> void {
     // On: open the first entry and start the demux; on failure Stopped makes cVaapiControl exit via
@@ -1665,7 +1681,9 @@ auto cVaapiPlayer::Activate(bool On) -> void {
     }
 }
 
+// ============================================================================
 // === cThread OVERRIDES ===
+// ============================================================================
 
 auto cVaapiPlayer::Action() -> void {
     // Each iteration: service staged commands -> park while paused -> honor device backpressure -> read
@@ -1929,7 +1947,9 @@ auto cVaapiPlayer::Action() -> void {
     }
 }
 
+// ============================================================================
 // === PLAYLIST ENTRIES ===
+// ============================================================================
 
 auto cVaapiPlayer::AdvancePlaylist() -> void {
     const size_t next = currentIndex.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -2111,7 +2131,9 @@ auto cVaapiPlayer::DrainTailAtEof() -> void {
     return true;
 }
 
+// ============================================================================
 // === CLOCK AND SEEK ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiPlayer::GetCurrentPositionMs() const noexcept -> int {
     auto *vaapiDev = FindPrimaryVaapiDevice();
@@ -2207,7 +2229,9 @@ auto cVaapiPlayer::PerformSeek(SeekOrigin origin, int64_t deltaMs) -> void {
     return true;
 }
 
+// ============================================================================
 // === TRICK PLAY (state machine on the VDR main thread; feed in Action) ===
+// ============================================================================
 
 auto cVaapiPlayer::AbortTrick(const char *reason) -> void {
     // Slow modes are entered from pause, fast ones from play.
@@ -2448,7 +2472,9 @@ auto cVaapiPlayer::StepTrickSpeed(int increment) -> void {
     DeviceTrickSpeed(speed, forward);
 }
 
+// ============================================================================
 // === TRACK SWITCHING ===
+// ============================================================================
 
 auto cVaapiPlayer::PerformAudioSwitch(int trackIdx) -> void {
     const cMutexLock lock(&sourceMutex);
@@ -2579,7 +2605,9 @@ auto cVaapiPlayer::RegisterSubtitleTracks() -> void {
     (void)DeviceSetCurrentSubtitleTrack(ttNone);
 }
 
+// ============================================================================
 // === DEMUX SIGNALING ===
+// ============================================================================
 
 auto cVaapiPlayer::WakeDemux() -> void {
     const cMutexLock lock(&pauseMutex);
@@ -2587,7 +2615,7 @@ auto cVaapiPlayer::WakeDemux() -> void {
 }
 
 // ============================================================================
-// === cVaapiControl ===
+// === CONTROL ===
 // ============================================================================
 
 cVaapiControl::~cVaapiControl() noexcept {
@@ -2604,7 +2632,9 @@ cVaapiControl::~cVaapiControl() noexcept {
     dsyslog("vaapivideo/mediaplayer: control destroyed");
 }
 
+// ============================================================================
 // === cControl OVERRIDES ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiControl::GetHeader() -> cString {
     return player ? cString{player->GetTitle().c_str()} : cString{""};
@@ -2751,7 +2781,9 @@ cVaapiControl::cVaapiControl(cVaapiPlayer *typedPlayer) : cControl(typedPlayer),
     dsyslog("vaapivideo/mediaplayer: control launched");
 }
 
+// ============================================================================
 // === REPLAY BAR ===
+// ============================================================================
 
 auto cVaapiControl::HideReplayBar() -> void {
     if (barVisible) {
@@ -2788,11 +2820,13 @@ auto cVaapiControl::ShowReplayBar() -> void {
         displayReplay = Skins.Current()->DisplayReplay(false);
         barVisible = true;
     }
-    barTimeout.Set(MEDIAPLAYER_OSD_TIMEOUT_DEFAULT_S * 1000);
+    barTimeout.Set(MEDIAPLAYER_OSD_TIMEOUT_S * 1000);
     RefreshReplayBar();
 }
 
+// ============================================================================
 // === KEY HANDLERS ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiControl::HandleJumpKey(eKeys key, bool toEnd) -> eOSState {
     // Discrete presses only: a held key would re-flush the same spot or run through a playlist.
@@ -2847,7 +2881,7 @@ auto cVaapiControl::ShowReplayBar() -> void {
 }
 
 // ============================================================================
-// === cVaapiFileBrowser ===
+// === FILE BROWSER ===
 // ============================================================================
 
 namespace {
@@ -3087,7 +3121,9 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
     LoadDirectory(startDir);
 }
 
+// ============================================================================
 // === cOsdMenu OVERRIDES ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiFileBrowser::ProcessKey(eKeys Key) -> eOSState {
     // Reap a finished folder delete. While one runs, NeedsFastResponse makes VDR call in every 10 ms, not every
@@ -3141,7 +3177,7 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
                 case EntryKind::Playlist:
                 case EntryKind::File:
                     // StartPlayback expands a .m3u itself, so both kinds share one path.
-                    switch (StartPlayback(PlaylistEntry{.uri = fullPath, .title = entry->name})) {
+                    switch (StartPlayback(PlaylistEntry{.title = entry->name, .uri = fullPath})) {
                         case StartPlaybackResult::Started:
                             return osEnd;
                         case StartPlaybackResult::EmptyPlaylist:
@@ -3160,7 +3196,9 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
     }
 }
 
+// ============================================================================
 // === DIRECTORY LISTING ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiFileBrowser::BuildFullPath(const BrowserEntry &entry) const -> std::string {
     if (entry.kind == EntryKind::Parent) {
@@ -3291,7 +3329,9 @@ auto cVaapiFileBrowser::ReloadKeepingRow() -> void {
     }
 }
 
+// ============================================================================
 // === SELECTION ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiFileBrowser::GetSelectedEntry() const -> const BrowserEntry * {
     const int idx = Current();
@@ -3343,7 +3383,9 @@ auto cVaapiFileBrowser::SelectEntryByName(std::string_view name) -> bool {
     return false;
 }
 
+// ============================================================================
 // === DELETE ===
+// ============================================================================
 
 auto cVaapiFileBrowser::DeleteSelected() -> void {
     const auto *entry = GetSelectedDeletableEntry();

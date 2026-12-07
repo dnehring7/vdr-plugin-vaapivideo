@@ -33,8 +33,8 @@ inline constexpr int64_t PTS_TICKS_PER_MS = 90;
 /// Fallback aspect ratio for a zero display or mode height
 inline constexpr double CONFIG_DISPLAY_ASPECT_DEFAULT = 16.0 / 9.0;
 inline constexpr uint32_t CONFIG_DISPLAY_HEIGHT_DEFAULT = 1080;   ///< Output height without --resolution (px)
-inline constexpr uint32_t CONFIG_DISPLAY_WIDTH_DEFAULT = 1920;    ///< Output width without --resolution (px)
 inline constexpr uint32_t CONFIG_DISPLAY_REFRESH_DEFAULT_HZ = 50; ///< Output refresh without --resolution (Hz)
+inline constexpr uint32_t CONFIG_DISPLAY_WIDTH_DEFAULT = 1920;    ///< Output width without --resolution (px)
 // DISPLAY_PRERENDER_CAPACITY lives in display.cpp, its only user, beside the underrun threshold derived from it.
 
 // ============================================================================
@@ -150,6 +150,7 @@ inline constexpr int CONFIG_HDR_MODE_COUNT = static_cast<int>(HdrMode::Off) + 1;
 // ============================================================================
 // === VAAPI VPP DEINTERLACE MODES (internal, NOT a user option) ===
 // ============================================================================
+
 // The hardware (deinterlace_vaapi) modes, distinct from the user-facing DeinterlaceMode below: caps.cpp probes
 // which ones the driver advertises, and filter.cpp's ClampDeinterlaceMode() maps the user's Hw* choice onto the
 // best advertised one. Human labels live in DeinterlaceModeName(), never here.
@@ -185,6 +186,7 @@ inline constexpr int CONFIG_VPP_DEINT_MODE_COUNT = static_cast<int>(VppDeintMode
 // ============================================================================
 // === POST-PROCESSING OPTIONS (deinterlace / denoise / scale / sharpen) ===
 // ============================================================================
+
 // Four independent user policies. Each Sw* value runs its filter inside one hwdownload->[SW filters]->hwupload
 // block (filter.cpp); Auto/Off/Hw* keep the frame on the GPU. Numeric values are part of the setup.conf wire
 // format -- do not renumber.
@@ -325,6 +327,7 @@ inline constexpr int CONFIG_SHARPEN_LEVEL_DEFAULT = 20; ///< Mild: stronger valu
 // ============================================================================
 // === DISPLAY MODE SWITCHING ===
 // ============================================================================
+
 // Runtime CRTC mode switching: pick the connector mode that best matches the playing stream. Refresh and
 // resolution are independent policies, and each playback source (live TV / recordings / mediaplayer) has its own
 // enable switch; all default to off, so an untouched install stays on the --resolution mode. See
@@ -472,11 +475,11 @@ inline constexpr int CONFIG_ZOOM_LEVEL_MAX = 499; ///< Max zoom-in factor (tenth
 // === HYPERION ===
 // ============================================================================
 
-/// Hyperion.ng's FlatBuffers server on this host, at its default port.
-inline constexpr std::string_view CONFIG_HYPERION_SERVER_DEFAULT = "localhost:19400";
 inline constexpr std::string_view CONFIG_HYPERION_PORT_DEFAULT = "19400"; ///< Port of a server given without one
 /// Longest "host[:port]" in bytes, terminator included: a 253-character DNS name, a colon and five digits.
 inline constexpr size_t CONFIG_HYPERION_SERVER_CAPACITY = 260;
+/// Hyperion.ng's FlatBuffers server on this host, at its default port.
+inline constexpr std::string_view CONFIG_HYPERION_SERVER_DEFAULT = "localhost:19400";
 
 /// A Hyperion server setting split for getaddrinfo(); both views point into the parsed text or the default port.
 struct HyperionServerAddress {
@@ -498,8 +501,8 @@ enum class AmbientMode : uint8_t {
 
 /// The ambient light as picked.
 struct AmbientSetting {
-    AmbientMode mode{AmbientMode::Video}; ///< What the LEDs show
     std::string effect;                   ///< Hyperion's name of the effect for AmbientMode::Effect, else empty
+    AmbientMode mode{AmbientMode::Video}; ///< What the LEDs show
 };
 
 /// "video", "off" or "effect <name>", untranslated, for the log and SVDRP.
@@ -556,8 +559,8 @@ inline constexpr int CONFIG_BOOKMARK_CAPACITY = 5; ///< Resume bookmarks kept (s
 /// directly only in the single-threaded startup SetupParse(); a teardown on the SVDRP thread races everything
 /// later, so go through the locked accessors in mediaplayer.cpp.
 struct MediaBookmark {
-    std::string uri;   ///< Origin URI the user selected (file, .m3u path, or URL); empty = unused slot
     int positionMs{0}; ///< Resume position; 0 = start point only (playlist / stream / played to the end)
+    std::string uri;   ///< Origin URI the user selected (file, .m3u path, or URL); empty = unused slot
 
     /// Lets a flush tell whether the list changed while it was saving.
     [[nodiscard]] auto operator==(const MediaBookmark &) const -> bool = default;
@@ -577,53 +580,12 @@ struct MediaBookmark {
 /// The atomics change at any time (setup menu on the main thread, SVDRP TRACE / ZOOM on the SVDRP thread);
 /// readers use relaxed loads, as each is an independent scalar with no ordering dependency.
 struct VaapiConfig {
+    // --- General ---
     /// Most recent first; an empty uri is an unused slot. Locked access only, see MediaBookmark.
     std::array<MediaBookmark, CONFIG_BOOKMARK_CAPACITY> bookmarks;
     std::atomic<bool> clearOnChannelSwitch{false}; ///< Black frame on channel switch instead of leaving the last frame
     DisplayConfig display;                         ///< Default output mode; written only before threads start
     std::atomic<HdrMode> hdrMode{HdrMode::Auto};   ///< Re-read on every codec change / filter-graph rebuild
-    std::atomic<bool> hyperion{false};             ///< Send the video on screen to Hyperion (hyperion.h)
-    /// Hyperion server "host[:port]", empty for CONFIG_HYPERION_SERVER_DEFAULT (a static initializer must not
-    /// allocate). Locked access only, through GetHyperionServer() / SetHyperionServer().
-    std::string hyperionServer;
-    /// Bumped by every SetHyperionServer() that changes the server, so the client reconnects at once.
-    std::atomic<uint32_t> hyperionServerGeneration{0};
-    /// Ambient light picked on the remote; never persisted. Locked access only, through GetAmbient() / SetAmbient().
-    AmbientSetting ambient;
-    /// Bumped by every SetAmbient() that changes the pick, so the client acts on it at once.
-    std::atomic<uint32_t> ambientGeneration{0};
-    /// Hyperion's effect names as the client last read them, sorted. Locked access only, through
-    /// GetHyperionEffects() / SetHyperionEffects().
-    std::vector<std::string> hyperionEffects;
-    std::atomic<uint32_t> hyperionEffectsGeneration{0}; ///< Bumped by SetHyperionEffects(), so an open menu redraws
-    std::atomic<bool> hyperionEffectsWanted{false};     ///< Set by an opening effect menu: read the list again
-    /// What the Hyperion client last reported. Locked access only, through GetHyperionStatus() / SetHyperionStatus().
-    HyperionStatus hyperionStatus;
-    std::atomic<uint32_t> hyperionStatusGeneration{0}; ///< Bumped by a SetHyperionStatus() that changes it
-    /// Test pattern on screen, which the client sends instead of anything else: HyperionTestCode() (hyperion.h) of
-    /// the pattern and its phase; 0 = none.
-    std::atomic<uint32_t> hyperionTest{0};
-    // Post-processing policies: re-read on every filter-graph rebuild.
-    std::atomic<DeinterlaceMode> deinterlaceMode{DeinterlaceMode::Auto}; ///< Deinterlacer selection
-    std::atomic<int> denoiseLevel{CONFIG_DENOISE_LEVEL_DEFAULT};         ///< Strength for DenoiseMode::Hw
-    std::atomic<DenoiseMode> denoiseMode{DenoiseMode::Auto};             ///< Denoise selection
-    std::atomic<ScaleMode> scaleMode{ScaleMode::Auto};                   ///< Scaler selection
-    std::atomic<int> sharpenLevel{CONFIG_SHARPEN_LEVEL_DEFAULT};         ///< Strength for SharpenMode::Hw
-    std::atomic<SharpenMode> sharpenMode{SharpenMode::Auto};             ///< Sharpening selection
-    // Display mode switching: two match policies plus one enable switch per playback source, re-read at every
-    // mode evaluation.
-    std::atomic<bool> matchRefreshRate{false}; ///< Track the stream's frame rate with the CRTC refresh rate
-    std::atomic<bool> matchResolution{false};  ///< Track the stream's coded size with the CRTC resolution
-    std::atomic<MaxRefreshMode> maxRefreshRate{MaxRefreshMode::Hz60};      ///< Ceiling for the k*source rate search
-    std::atomic<MinResolutionMode> minResolution{MinResolutionMode::P720}; ///< Floor for the resolution search
-    std::atomic<bool> modeSwitchLiveTv{false};      ///< Allow mode switching while watching live TV
-    std::atomic<bool> modeSwitchMediaplayer{false}; ///< Allow mode switching in the plugin's mediaplayer
-    std::atomic<bool> modeSwitchReplay{false};      ///< Allow mode switching while replaying recordings
-    std::atomic<int> passthroughLatency{0}; ///< A/V offset (ms, signed) for IEC61937 passthrough; + delays audio
-    std::atomic<PassthroughMode> passthroughMode{PassthroughMode::Auto}; ///< Re-read on every codec change
-    /// Decoded-PCM channel policy; re-read per decoded frame
-    std::atomic<PcmChannelMode> pcmChannelMode{PcmChannelMode::Auto};
-    std::atomic<int> pcmLatency{0}; ///< A/V offset (ms, signed) for PCM decode path; + delays audio
     std::atomic<QuickAction> quickAction{QuickAction::Off}; ///< Main-menu hook behavior; read by the VDR main thread
     /// Diagnostic tracing (-t / --trace, SVDRP TRACE on|off); never persisted. Hot paths read it relaxed via
     /// IsTraceEnabled().
@@ -636,6 +598,55 @@ struct VaapiConfig {
     /// (+34.4%), 2 = 2.00:1 (+12.5%); 3-5 off.
     std::array<std::atomic<int>, CONFIG_ZOOM_PRESET_COUNT> zoomLevel{344, 125, 0, 0, 0};
 
+    // --- Hyperion and the ambient light ---
+    /// Ambient light picked on the remote; never persisted. Locked access only, through GetAmbient() / SetAmbient().
+    AmbientSetting ambient;
+    /// Bumped by every SetAmbient() that changes the pick, so the client acts on it at once.
+    std::atomic<uint32_t> ambientGeneration{0};
+    std::atomic<bool> hyperion{false}; ///< Send the video on screen to Hyperion (hyperion.h)
+    /// Hyperion's effect names as the client last read them, sorted. Locked access only, through
+    /// GetHyperionEffects() / SetHyperionEffects().
+    std::vector<std::string> hyperionEffects;
+    std::atomic<uint32_t> hyperionEffectsGeneration{0}; ///< Bumped by SetHyperionEffects(), so an open menu redraws
+    std::atomic<bool> hyperionEffectsWanted{false};     ///< Set by an opening effect menu: read the list again
+    /// Hyperion server "host[:port]", empty for CONFIG_HYPERION_SERVER_DEFAULT (a static initializer must not
+    /// allocate). Locked access only, through GetHyperionServer() / SetHyperionServer().
+    std::string hyperionServer;
+    /// Bumped by every SetHyperionServer() that changes the server, so the client reconnects at once.
+    std::atomic<uint32_t> hyperionServerGeneration{0};
+    /// What the Hyperion client last reported. Locked access only, through GetHyperionStatus() / SetHyperionStatus().
+    HyperionStatus hyperionStatus;
+    std::atomic<uint32_t> hyperionStatusGeneration{0}; ///< Bumped by a SetHyperionStatus() that changes it
+    /// Test pattern on screen, which the client sends instead of anything else: HyperionTestCode() (hyperion.h) of
+    /// the pattern and its phase; 0 = none.
+    std::atomic<uint32_t> hyperionTest{0};
+
+    // --- Post-processing policies (re-read on every filter-graph rebuild) ---
+    std::atomic<DeinterlaceMode> deinterlaceMode{DeinterlaceMode::Auto}; ///< Deinterlacer selection
+    std::atomic<int> denoiseLevel{CONFIG_DENOISE_LEVEL_DEFAULT};         ///< Strength for DenoiseMode::Hw
+    std::atomic<DenoiseMode> denoiseMode{DenoiseMode::Auto};             ///< Denoise selection
+    std::atomic<ScaleMode> scaleMode{ScaleMode::Auto};                   ///< Scaler selection
+    std::atomic<int> sharpenLevel{CONFIG_SHARPEN_LEVEL_DEFAULT};         ///< Strength for SharpenMode::Hw
+    std::atomic<SharpenMode> sharpenMode{SharpenMode::Auto};             ///< Sharpening selection
+
+    // --- Display mode switching ---
+    // Two match policies plus one enable switch per playback source, re-read at every mode evaluation.
+    std::atomic<bool> matchRefreshRate{false}; ///< Track the stream's frame rate with the CRTC refresh rate
+    std::atomic<bool> matchResolution{false};  ///< Track the stream's coded size with the CRTC resolution
+    std::atomic<MaxRefreshMode> maxRefreshRate{MaxRefreshMode::Hz60};      ///< Ceiling for the k*source rate search
+    std::atomic<MinResolutionMode> minResolution{MinResolutionMode::P720}; ///< Floor for the resolution search
+    std::atomic<bool> modeSwitchLiveTv{false};      ///< Allow mode switching while watching live TV
+    std::atomic<bool> modeSwitchMediaplayer{false}; ///< Allow mode switching in the plugin's mediaplayer
+    std::atomic<bool> modeSwitchReplay{false};      ///< Allow mode switching while replaying recordings
+
+    // --- Audio ---
+    std::atomic<int> passthroughLatency{0}; ///< A/V offset (ms, signed) for IEC61937 passthrough; + delays audio
+    std::atomic<PassthroughMode> passthroughMode{PassthroughMode::Auto}; ///< Re-read on every codec change
+    /// Decoded-PCM channel policy; re-read per decoded frame
+    std::atomic<PcmChannelMode> pcmChannelMode{PcmChannelMode::Auto};
+    std::atomic<int> pcmLatency{0}; ///< A/V offset (ms, signed) for PCM decode path; + delays audio
+
+    // --- Access and setup.conf ---
     [[nodiscard]] auto BuildSummary() const -> std::string;  ///< One-line snapshot for the log and SVDRP CONF
     [[nodiscard]] auto GetAmbient() const -> AmbientSetting; ///< Locked copy of ambient
     [[nodiscard]] auto GetHyperionEffects() const -> std::vector<std::string>; ///< Locked copy of hyperionEffects

@@ -265,8 +265,8 @@ struct DecodeSupport {
 ///@{
 /// Probe surface size in pixels: small enough to avoid wasting VRAM, large enough that no driver
 /// rejects it as below its minimum surface alignment (typically 16 px).
-constexpr int PROBE_SURFACE_WIDTH = 64;
 constexpr int PROBE_SURFACE_HEIGHT = 64;
+constexpr int PROBE_SURFACE_WIDTH = 64;
 ///@}
 
 /// True if the driver allocates a surface of class @p rtFormat.
@@ -912,8 +912,8 @@ struct SinkHdrCaps {
 };
 
 constexpr size_t EDID_BLOCK_BYTES = 128;            ///< One EDID block
-constexpr size_t EDID_EXTENSION_COUNT_OFFSET = 126; ///< Base-block byte: number of extension blocks
 constexpr size_t EDID_CHECKSUM_OFFSET = 127;        ///< Last byte of every block: its checksum
+constexpr size_t EDID_EXTENSION_COUNT_OFFSET = 126; ///< Base-block byte: number of extension blocks
 
 /// Desired-content-luminance EDID code -> cd/m^2 (CTA-861-G sec.7.5.13).
 [[nodiscard]] auto LuminanceCodeToNits(uint8_t code) -> double { return 50.0 * std::pow(2.0, code / 32.0); }

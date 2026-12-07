@@ -104,15 +104,26 @@ extern "C" {
 namespace {
 
 // --- Packet / present queues ---
-/// Decode queue depth, ~4 s at 50 fps. Overflow drops oldest; trick mode limits it to DECODER_TRICK_QUEUE_CAPACITY.
-constexpr size_t DECODER_QUEUE_CAPACITY = 200;
-constexpr int DECODER_SUBMIT_TIMEOUT_MS = 100; ///< VSync backpressure budget inside display->SubmitFrame().
 /// Fallback TimedWait bound of the decode/present loops when idle or held. Every producer and control path
 /// broadcasts its condvar, so the waits are wake-driven; this only bounds the reaction to a broadcast racing a loop's
 /// lock-free predicate reads and to changes nothing broadcasts (AV-delay knob, audio-clock anomalies), and paces the
 /// loopTickCallback watchdog (3 s encryption-notice grace, 30x margin). 10 Hz idle keeps the CPU cost negligible;
 /// do not lower it toward a poll.
 constexpr int DECODER_IDLE_WAIT_MS = 100;
+/// Decode queue depth, ~4 s at 50 fps. Overflow drops oldest; trick mode limits it to DECODER_TRICK_QUEUE_CAPACITY.
+constexpr size_t DECODER_QUEUE_CAPACITY = 200;
+constexpr int DECODER_SUBMIT_TIMEOUT_MS = 100; ///< VSync backpressure budget inside display->SubmitFrame().
+
+// --- Decode output ---
+/// Most frames an EOS codec drain flushes at once: the reorder delay and the deinterlacer's look-ahead, doubled
+/// at field rate.
+constexpr size_t DECODER_EOS_FLUSH_MAX_FRAMES = 8;
+/// Most frames one decoded picture becomes: two at field-rate deinterlacing. The handoff backpressure keeps room
+/// for them; with one slot left, a pair's second field would pass the cap and be dropped as overflow.
+constexpr size_t DECODER_OUTPUT_BATCH_MAX_FRAMES = 2;
+/// Most MPEG-1/2 pictures dropped after a Clear() while waiting for an I-picture (~4 s at 25 fps): a stream
+/// without I-pictures (intra refresh) would otherwise never resume.
+constexpr size_t DECODER_RESYNC_DROP_LIMIT = 100;
 
 // --- Filter rebuild debounce ---
 /// Quiet window a RequestFilterRebuild() burst must clear before the graph is rebuilt: it swallows the several
@@ -131,29 +142,31 @@ constexpr int DECODER_SYNC_CATCHUP_SUMMARY_INTERVAL_MS = 10000;
 
 // --- Sync controller: corridor / EMA / hard transients ---
 constexpr int DECODER_SYNC_COOLDOWN_MS = 5000; ///< Min interval between soft corrections; equals 5x EMA time constant.
-/// Max age of a pre-correction stableDelta snapshot as seek hint; older, the hint uses smoothedDelta. Equal to the
-/// cooldown: with no correction in that window, smoothedDelta is at its own steady state and the better seed.
-constexpr int DECODER_SYNC_HINT_AGE_MAX_MS = DECODER_SYNC_COOLDOWN_MS;
 /// Soft half-width: 50 ms, below the ~80 ms lip-sync perception threshold.
 constexpr int64_t DECODER_SYNC_CORRIDOR_90K = 50 * PTS_TICKS_PER_MS;
 /// EMA alpha = 1/N (~= 1 s at 50 fps); the residual accumulator avoids a truncation stall.
 constexpr int DECODER_SYNC_EMA_SAMPLES = 50;
-/// Mean-seed samples before the EMA starts; sqrt(N) cuts the 50p deinterlace bias.
-constexpr int DECODER_SYNC_WARMUP_SAMPLES = 50;
-constexpr int DECODER_SYNC_LOG_INTERVAL_MS = 2000; ///< Sync-stats evaluation cadence (not every check emits a line).
-/// Max silence between sync lines: a stable stream still proves liveness every 30 s, the systemd watchdog ping
-/// cadence, so the two liveness signals interleave.
-constexpr int DECODER_SYNC_LOG_HEARTBEAT_MS = 30000;
-/// EMA drift since the last line that justifies a new one: 1 ms. Sub-millisecond wobble around a converged EMA only
-/// buries real events.
-constexpr int64_t DECODER_SYNC_LOG_AVG_STEP_90K = PTS_TICKS_PER_MS;
 constexpr int DECODER_SYNC_FREERUN_FRAMES = 1; ///< Unpaced frames after Clear() / track switch / trick-exit.
+/// Live hard-ahead sleep cap: prevents an endless chase and upstream queue overflow.
+constexpr int DECODER_SYNC_HARD_AHEAD_MAX_MS = 500;
 /// Hard-transient threshold, 200 ms: beyond it the soft corridor cannot recover in one event.
 constexpr int64_t DECODER_SYNC_HARD_THRESHOLD_90K = 200 * PTS_TICKS_PER_MS;
 /// Per-event soft-correction cap = HARD_THRESHOLD (200 ms); one event clears any in-corridor offset.
 constexpr int DECODER_SYNC_CORRECTION_MAX_MS = static_cast<int>(DECODER_SYNC_HARD_THRESHOLD_90K / PTS_TICKS_PER_MS);
-/// Live hard-ahead sleep cap: prevents an endless chase and upstream queue overflow.
-constexpr int DECODER_SYNC_HARD_AHEAD_MAX_MS = 500;
+/// Max age of a pre-correction stableDelta snapshot as seek hint; older, the hint uses smoothedDelta. Equal to the
+/// cooldown: with no correction in that window, smoothedDelta is at its own steady state and the better seed.
+constexpr int DECODER_SYNC_HINT_AGE_MAX_MS = DECODER_SYNC_COOLDOWN_MS;
+/// Mean-seed samples before the EMA starts; sqrt(N) cuts the 50p deinterlace bias.
+constexpr int DECODER_SYNC_WARMUP_SAMPLES = 50;
+
+// --- Sync controller: log ---
+/// EMA drift since the last line that justifies a new one: 1 ms. Sub-millisecond wobble around a converged EMA only
+/// buries real events.
+constexpr int64_t DECODER_SYNC_LOG_AVG_STEP_90K = PTS_TICKS_PER_MS;
+/// Max silence between sync lines: a stable stream still proves liveness every 30 s, the systemd watchdog ping
+/// cadence, so the two liveness signals interleave.
+constexpr int DECODER_SYNC_LOG_HEARTBEAT_MS = 30000;
+constexpr int DECODER_SYNC_LOG_INTERVAL_MS = 2000; ///< Sync-stats evaluation cadence (not every check emits a line).
 
 // --- Stream-start trace milestones (cVaapiDecoder::startTrace; see StreamStartTrace in common.h) ---
 constexpr uint32_t TRACE_DECODED = 1U << 0;   ///< First frame out of the codec + filter (decode thread)
@@ -167,38 +180,27 @@ constexpr uint32_t TRACE_PACED = 1U << 2;     ///< First clock-gated submit: A/V
 /// ~1500 ms after a channel switch or recording start, which converges as the clock advances. Mediaplayer streams are
 /// aligned at the source (cVaapiMediaSource::PopulateStreamInfo() rebases both to the later stream start).
 constexpr int64_t DECODER_DRAIN_FUTURE_MAX_MS = 3000;
+/// Post-flush grace before drain gaps count as misses: after a Clear(), seek or mediaplayer open the pipeline stalls
+/// legitimately (filter rebuild, HDMI retrain on a mode switch, audio re-anchor). Mirrors the display's
+/// DISPLAY_WARMUP_GRACE_MS.
+constexpr uint64_t DECODER_DRAIN_MISS_GRACE_MS = 3000;
 /// Wall time the drain holds the first frame still (jitterBuf non-empty, ap set, GetClock() NOPTS) for the audio
 /// clock to anchor before falling back to no-clock freerun, so post-seek frames stay buffered instead of running ahead
 /// of the clock at VSync rate. Entered only once audio was queued since the Clear() (none may come); bounded so audio
 /// that never anchors cannot freeze video; the nearCap escape skips it when jitterBuf fills.
 constexpr uint64_t DECODER_NO_CLOCK_HOLD_MS = 1500;
-/// Post-flush grace before drain gaps count as misses: after a Clear(), seek or mediaplayer open the pipeline stalls
-/// legitimately (filter rebuild, HDMI retrain on a mode switch, audio re-anchor). Mirrors the display's
-/// DISPLAY_WARMUP_GRACE_MS.
-constexpr uint64_t DECODER_DRAIN_MISS_GRACE_MS = 3000;
 
 // --- Trick-play pacing ---
 /// Floor on any PTS-derived trick hold: a near-zero step would compute a zero hold and free-run.
 constexpr uint64_t DECODER_TRICK_HOLD_MIN_MS = 10;
 /// Ceiling on any PTS-derived trick hold: a PTS discontinuity (recording join, PCR break) can measure minutes.
 constexpr uint64_t DECODER_TRICK_HOLD_MAX_MS = 2000;
-/// Nominal content per reverse step (dvbplayer.c steps back d = 0.4 * fps, snapped to the I-frame below); slow
-/// reverse's fallback for a step without two PTS.
-constexpr uint64_t DECODER_TRICK_REVERSE_STEP_MS = 400;
 /// Content one slow-reverse step may count (~one broadcast GOP). More is a discontinuity or a very long GOP: better
 /// faster than 1/speed than one picture held for many seconds.
 constexpr uint64_t DECODER_TRICK_REVERSE_STEP_MAX_MS = 1000;
-
-/// Most MPEG-1/2 pictures dropped after a Clear() while waiting for an I-picture (~4 s at 25 fps): a stream
-/// without I-pictures (intra refresh) would otherwise never resume.
-constexpr size_t DECODER_RESYNC_DROP_LIMIT = 100;
-
-/// Most frames one decoded picture becomes: two at field-rate deinterlacing. The handoff backpressure keeps room
-/// for them; with one slot left, a pair's second field would pass the cap and be dropped as overflow.
-constexpr size_t DECODER_OUTPUT_BATCH_MAX = 2;
-/// Most frames an EOS codec drain flushes at once: the reorder delay and the deinterlacer's look-ahead, doubled
-/// at field rate.
-constexpr size_t DECODER_EOS_FLUSH_MAX = 8;
+/// Nominal content per reverse step (dvbplayer.c steps back d = 0.4 * fps, snapped to the I-frame below); slow
+/// reverse's fallback for a step without two PTS.
+constexpr uint64_t DECODER_TRICK_REVERSE_STEP_MS = 400;
 
 } // namespace
 
@@ -1107,8 +1109,8 @@ auto cVaapiDecoder::Action() -> void {
         // frames. A drain requested after this sample can still overshoot once.
         size_t batchMax = 1;
         if (!inTrick) {
-            batchMax =
-                codecDrainPending.load(std::memory_order_acquire) ? DECODER_EOS_FLUSH_MAX : DECODER_OUTPUT_BATCH_MAX;
+            batchMax = codecDrainPending.load(std::memory_order_acquire) ? DECODER_EOS_FLUSH_MAX_FRAMES
+                                                                         : DECODER_OUTPUT_BATCH_MAX_FRAMES;
         }
         {
             const cMutexLock hl(&handoffMutex);
@@ -1485,7 +1487,7 @@ auto cVaapiDecoder::PresentAction() -> void {
                         noClockBlockedSinceMs = nowMs;
                     }
                     // As full as the decode thread fills it: it stops a whole batch short of the cap.
-                    const bool nearCap = jitterBuf.size() + DECODER_OUTPUT_BATCH_MAX > DECODER_RESERVE_CAPACITY;
+                    const bool nearCap = jitterBuf.size() + DECODER_OUTPUT_BATCH_MAX_FRAMES > DECODER_RESERVE_CAPACITY;
                     if (!nearCap && nowMs - noClockBlockedSinceMs < DECODER_NO_CLOCK_HOLD_MS) {
                         break;
                     }

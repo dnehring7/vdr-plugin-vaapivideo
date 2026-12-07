@@ -25,6 +25,18 @@
 // === STREAM DATA MODEL ===
 // ============================================================================
 
+/// Audio elementary stream descriptor. Designated-initializer call sites (audio.cpp) depend on the
+/// field order.
+struct AudioStreamInfo {
+    uint64_t channelMask{0};             ///< Container's native speaker mask, read for raw PCM only; 0 = unknown
+    int channels{0};                     ///< Decoded output channel count
+    AVCodecID codecId{AV_CODEC_ID_NONE}; ///< FFmpeg codec identifier
+    const uint8_t *extradata{nullptr};   ///< Non-owning; caller owns the buffer lifetime
+    int extradataSize{0};                ///< Byte length of @c extradata
+    int profile{AV_PROFILE_UNKNOWN};     ///< Container's codec profile (the DTS-HD flavor); unknown on the PES path
+    int sampleRate{0};                   ///< Audio sample rate in Hz
+};
+
 /// Luma bit depth from the SPS or the container. Selects the decode backend (HEVC Main 10
 /// versus Main), not the output format: filter.cpp emits P010 only for HDR passthrough and
 /// downconverts 10-bit SDR to NV12.
@@ -39,42 +51,37 @@ enum class BitDepth : uint8_t {
 /// hasSps tells a partial guess from authoritative values. Chroma subsampling is not
 /// tracked: the whole pipeline (VA surfaces, scale_vaapi, DRM scanout) is 4:2:0 only.
 struct VideoStreamInfo {
-    BitDepth bitDepth{BitDepth::k8};                               ///< Luma bit-depth (drives backend selection)
-    AVCodecID codecId{AV_CODEC_ID_NONE};                           ///< FFmpeg codec id
-    int codedHeight{0};                                            ///< Coded picture height (luma samples)
-    int codedWidth{0};                                             ///< Coded picture width (luma samples)
-    AVColorPrimaries primaries{AVCOL_PRI_UNSPECIFIED};             ///< VUI color primaries
-    AVColorRange range{AVCOL_RANGE_UNSPECIFIED};                   ///< VUI color range (Limited / Full)
-    AVColorSpace colorSpace{AVCOL_SPC_UNSPECIFIED};                ///< VUI matrix coefficients
-    AVColorTransferCharacteristic transfer{AVCOL_TRC_UNSPECIFIED}; ///< VUI transfer function
-    const uint8_t *extradata{nullptr};  ///< Non-owning init data (SPS/PPS/VPS concat); nullptr on PES path
-    int extradataSize{0};               ///< Byte length of @c extradata
+    // --- Codec and coded format ---
+    BitDepth bitDepth{BitDepth::k8};     ///< Luma bit-depth (drives backend selection)
+    AVCodecID codecId{AV_CODEC_ID_NONE}; ///< FFmpeg codec id
+    int codedHeight{0};                  ///< Coded picture height (luma samples)
+    int codedWidth{0};                   ///< Coded picture width (luma samples)
+    const uint8_t *extradata{nullptr};   ///< Non-owning init data (SPS/PPS/VPS concat); nullptr on PES path
+    int extradataSize{0};                ///< Byte length of @c extradata
+    bool hasSps{false};              ///< True iff authoritative: in-band parameter set parsed, or container-supplied
+    int level{0};                    ///< Codec level (level_idc or general_level_idc)
+    int profile{AV_PROFILE_UNKNOWN}; ///< Codec profile, such as AV_PROFILE_HEVC_MAIN_10
+
+    // --- Frame rate, scan and 3D ---
     int fpsDen{1};                      ///< Container-reported frame-rate denominator; 0 means unknown
     int fpsNum{0};                      ///< Container-reported frame-rate numerator; 0 means unknown
-    bool hasSps{false};                 ///< True iff authoritative: in-band parameter set parsed, or container-supplied
     bool hasStreamInterlaceInfo{false}; ///< True iff streamInterlaced came from bitstream/container metadata
+    uint32_t stereo3d{0};               ///< DRM_MODE_FLAG_3D_* layout the container declares; 0 = 2D
     bool streamInterlaced{false};       ///< Positive sequence/container hint; forces deinterlace at graph build
-    int level{0};                       ///< Codec level (level_idc or general_level_idc)
-    int profile{AV_PROFILE_UNKNOWN};    ///< Codec profile, such as AV_PROFILE_HEVC_MAIN_10
+
+    // --- VUI color ---
+    AVColorSpace colorSpace{AVCOL_SPC_UNSPECIFIED};                ///< VUI matrix coefficients
+    AVColorPrimaries primaries{AVCOL_PRI_UNSPECIFIED};             ///< VUI color primaries
+    AVColorRange range{AVCOL_RANGE_UNSPECIFIED};                   ///< VUI color range (Limited / Full)
+    AVColorTransferCharacteristic transfer{AVCOL_TRC_UNSPECIFIED}; ///< VUI transfer function
+
+    // --- HDR ---
     // Container HDR static metadata (codecpar coded_side_data); VP9/AV1 carry it here, not in the
     // bitstream, so the HDR_OUTPUT_METADATA blob gets real luminance instead of zeros.
-    bool hasMasteringDisplay{false};               ///< masteringDisplay is valid
-    bool hasContentLight{false};                   ///< contentLight is valid
-    AVMasteringDisplayMetadata masteringDisplay{}; ///< Display primaries + luminance
     AVContentLightMetadata contentLight{};         ///< MaxCLL / MaxFALL
-    uint32_t stereo3d{0};                          ///< DRM_MODE_FLAG_3D_* layout the container declares; 0 = 2D
-};
-
-/// Audio elementary stream descriptor. Designated-initializer call sites (audio.cpp) depend on the
-/// field order.
-struct AudioStreamInfo {
-    uint64_t channelMask{0};             ///< Container's native speaker mask, read for raw PCM only; 0 = unknown
-    int channels{0};                     ///< Decoded output channel count
-    AVCodecID codecId{AV_CODEC_ID_NONE}; ///< FFmpeg codec identifier
-    const uint8_t *extradata{nullptr};   ///< Non-owning; caller owns the buffer lifetime
-    int extradataSize{0};                ///< Byte length of @c extradata
-    int profile{AV_PROFILE_UNKNOWN};     ///< Container's codec profile (the DTS-HD flavor); unknown on the PES path
-    int sampleRate{0};                   ///< Audio sample rate in Hz
+    bool hasContentLight{false};                   ///< contentLight is valid
+    bool hasMasteringDisplay{false};               ///< masteringDisplay is valid
+    AVMasteringDisplayMetadata masteringDisplay{}; ///< Display primaries + luminance
 };
 
 // ============================================================================
@@ -160,8 +167,8 @@ inline constexpr std::array<AVCodecID, 6> STREAM_AUDIO_PASSTHROUGH_TABLE{{
 /// evidence (exact payload fill, Dolby head-span, lone DTS/TrueHD sync). Only `chained` is strong
 /// enough for cVaapiDevice::PlayAudio's one-payload fresh-stream confirm; anything weaker needs 2-of-2.
 struct AudioDetection {
-    AVCodecID codecId{AV_CODEC_ID_NONE}; ///< Detected codec; AV_CODEC_ID_NONE = nothing corroborated
     bool chained{false};                 ///< True iff two chained frame headers corroborated codecId
+    AVCodecID codecId{AV_CODEC_ID_NONE}; ///< Detected codec; AV_CODEC_ID_NONE = nothing corroborated
     int sampleRate{48000};               ///< Stream rate: 48 kHz unless a TrueHD major sync names its own
 };
 

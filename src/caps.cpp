@@ -409,7 +409,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
 auto DisplayCaps::CanDriveHdrPlane() const noexcept -> bool {
     // Missing any one of these makes an HDR commit silently fall back or fail with EINVAL.
     return hasHdrOutputMetadata && hasColorspaceEnum && colorspaceBt2020Ycc && hasMaxBpc && maxBpcSupported >= 10 &&
-           planeSupportsP010 && planeColorEncodingValid && planeColorEncodingBt2020;
+           planeSupportsP010 && planeColorEncodingBt709 && planeColorEncodingBt2020;
 }
 
 auto DisplayCaps::SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool {

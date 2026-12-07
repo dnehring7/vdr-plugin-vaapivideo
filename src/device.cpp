@@ -118,6 +118,22 @@ namespace {
 // paces the single-cursor mediaplayer demux. MEDIAPLAYER_LOOKAHEAD_MAX_90K is the coarser PTS-distance
 // brake (so a TS mux interleave offset can't over-fill the decoder jitterBuf after a seek).
 
+/// Fallback ES window for DetectAudioCodec() when a single payload is inconclusive. Sized for AAC-LATM,
+/// whose AudioMuxElements span PES boundaries, so its LOAS sync chains only across payloads (~2 frames,
+/// ~1 KB). ADTS/MP2/AC-3 resolve on one payload and must not reach here: the front-erase lands mid-frame
+/// and a ~1.5 KB AC-3 frame cannot fit a corroborating pair in 2 KB.
+constexpr size_t DEVICE_AUDIO_DETECT_WINDOW_BYTES = 2048;
+/// How long PlayAudio() may drop non-private_stream_1 PES after a dolby-entry track switch before it accepts
+/// whatever the mux delivers. Two PES periods of headroom (AC-3 ~32 ms per PES, MPEG audio up to ~192 ms),
+/// short enough that an unusual mux costs a hiccup, not the audio.
+constexpr uint64_t DEVICE_AUDIO_TRACK_SWITCH_GRACE_MS = 500;
+/// Grace after a channel switch before a stream that never decodes gets the encrypted notice. Also the
+/// radio black-frame delay: SetPlayMode() arms both watchdogs from it so the graces cannot drift apart.
+constexpr int DEVICE_ENCRYPTED_NOTICE_DELAY_MS = 3000;
+#if APIVERSNUM >= 30014
+/// eosDrainSinceMs once the drain has been reported: still latched (no second RequestEosDrain()), no longer pending.
+constexpr uint64_t DEVICE_EOS_DRAIN_REPORTED = std::numeric_limits<uint64_t>::max();
+#endif
 /// Decoded-reserve depth that backpressures the mediaplayer demux, only while the audio clock is NOPTS.
 /// With audio, the audio high-water covers that window; for video-only streams this is the sole gate against
 /// a demuxer reading at file speed. Once the clock anchors, IsMediaPlayerBackpressured() drops it: a video
@@ -126,39 +142,16 @@ namespace {
 constexpr size_t DEVICE_MEDIAPLAYER_BACKPRESSURE_FRAMES = (DECODER_RESERVE_CAPACITY * 3) / 4;
 static_assert(DEVICE_MEDIAPLAYER_BACKPRESSURE_FRAMES < DECODER_RESERVE_CAPACITY,
               "mediaplayer backpressure must engage below the reserve cap");
-
+///@{
+/// radioSplashEventId cache sentinels; DVB event ids are 16-bit, so these never collide with one.
+/// EMPTY = a blank frame is queued (distinct from event 0, so blank->caption still repaints).
+/// DIRTY = repaint on the next poll; published before a forced submit so a failed submit is retried.
+constexpr uint32_t DEVICE_RADIO_SPLASH_EVENT_EMPTY = std::numeric_limits<uint32_t>::max();
+constexpr uint32_t DEVICE_RADIO_SPLASH_EVENT_DIRTY = DEVICE_RADIO_SPLASH_EVENT_EMPTY - 1;
+///@}
 /// How often the decoder tick re-checks the present EPG event while a radio splash is on screen.
 /// Program boundaries are minutes apart; a few seconds stays responsive without taxing the Schedules lock.
 constexpr int DEVICE_RADIO_SPLASH_POLL_MS = 2000;
-
-///@{
-/// radioSplashEventId cache sentinels; DVB event ids are 16-bit, so these never collide with one.
-/// EMPTY_TEXT = a blank frame is queued (distinct from event 0, so blank->caption still repaints).
-/// DIRTY = repaint on the next poll; published before a forced submit so a failed submit is retried.
-constexpr uint32_t DEVICE_RADIO_SPLASH_EMPTY_TEXT_ID = std::numeric_limits<uint32_t>::max();
-constexpr uint32_t DEVICE_RADIO_SPLASH_DIRTY_ID = DEVICE_RADIO_SPLASH_EMPTY_TEXT_ID - 1;
-///@}
-
-/// Grace after a channel switch before a stream that never decodes gets the encrypted notice. Also the
-/// radio black-frame delay: SetPlayMode() arms both watchdogs from it so the graces cannot drift apart.
-constexpr int DEVICE_ENCRYPTED_NOTICE_DELAY_MS = 3000;
-
-/// Fallback ES window for DetectAudioCodec() when a single payload is inconclusive. Sized for AAC-LATM,
-/// whose AudioMuxElements span PES boundaries, so its LOAS sync chains only across payloads (~2 frames,
-/// ~1 KB). ADTS/MP2/AC-3 resolve on one payload and must not reach here: the front-erase lands mid-frame
-/// and a ~1.5 KB AC-3 frame cannot fit a corroborating pair in 2 KB.
-constexpr size_t DEVICE_AUDIO_DETECT_WINDOW_BYTES = 2048;
-
-#if APIVERSNUM >= 30014
-/// eosDrainSinceMs once the drain has been reported: still latched (no second RequestEosDrain()), no longer pending.
-constexpr uint64_t DEVICE_EOS_DRAIN_REPORTED = std::numeric_limits<uint64_t>::max();
-#endif
-
-/// How long PlayAudio() may drop non-private_stream_1 PES after a dolby-entry track switch before it accepts
-/// whatever the mux delivers. Two PES periods of headroom (AC-3 ~32 ms per PES, MPEG audio up to ~192 ms),
-/// short enough that an unusual mux costs a hiccup, not the audio.
-constexpr uint64_t DEVICE_AUDIO_TRACK_SWITCH_GRACE_MS = 500;
-
 /// Smallest total length of a non-final PES chunk VDR's cTsToPes makes of an oversized picture (remux.c GetPes:
 /// `l = min(remaining, MAXPESLENGTH=0xFFF0)` plus the 6-byte header; a continuation adds a 3-byte extension,
 /// so 65529). Only the TOTAL length tells "picture continues": `l` also counts the variable extension header
@@ -178,21 +171,21 @@ constexpr uint32_t TRACE_DEVICE_ALL =
     TRACE_AUDIO_PES | TRACE_AUDIO_CODEC | TRACE_VIDEO_PES | TRACE_VIDEO_KEY | TRACE_VIDEO_CODEC;
 
 // --- Runtime display-mode switching (stability / rate-limit / matcher tolerances) ---
-/// How long a reactively observed format must hold before it may drive a modeset. Live-TV formats churn
-/// faster than this while the tuner settles, so only the one the viewer landed on gets through.
-constexpr uint64_t DEVICE_DISPLAY_MODE_STABLE_MS = 1500;
-/// Minimum gap between two applied changes. Each modeset costs an HDMI link retrain (~0.5-1 s of black),
-/// so back-to-back switches must be impossible even if the stability gate passes twice in a row.
-constexpr uint64_t DEVICE_DISPLAY_MODE_INTERVAL_MIN_MS = 3000;
+/// Tier-A rate tolerance (0.02%): rounding noise only. Keeps 59.94 and 60 distinct.
+constexpr uint32_t DEVICE_DISPLAY_MODE_EXACT_TOLERANCE_PPM = 200;
 /// No format published for this long after a stop: hand the output back to the default. Playback can end
 /// in a source that never decodes (radio, scrambled, no free tuner), where nothing else moves the mode.
 constexpr uint64_t DEVICE_DISPLAY_MODE_IDLE_RESTORE_MS = 5000;
-constexpr uint32_t DEVICE_DISPLAY_MODE_EXACT_TOLERANCE_PPM =
-    200; ///< Tier-A rate tolerance (0.02%): rounding noise only. Keeps 59.94 and 60 distinct.
+/// Minimum gap between two applied changes. Each modeset costs an HDMI link retrain (~0.5-1 s of black),
+/// so back-to-back switches must be impossible even if the stability gate passes twice in a row.
+constexpr uint64_t DEVICE_DISPLAY_MODE_INTERVAL_MIN_MS = 3000;
 /// Tier-B rate tolerance (0.5%), consulted only when tier A finds nothing. Lets 59.94 content land on a
 /// 60 Hz-only panel and 23.976 on a 24 Hz-only one.
 constexpr uint32_t DEVICE_DISPLAY_MODE_LOOSE_TOLERANCE_PPM = 5000;
 constexpr uint32_t DEVICE_DISPLAY_MODE_RATE_MULTIPLE_MAX = 8; ///< Highest k considered in the k*source refresh search.
+/// How long a reactively observed format must hold before it may drive a modeset. Live-TV formats churn
+/// faster than this while the tuner settles, so only the one the viewer landed on gets through.
+constexpr uint64_t DEVICE_DISPLAY_MODE_STABLE_MS = 1500;
 
 } // namespace
 
@@ -418,9 +411,9 @@ namespace {
             continue;
         }
         candidates.push_back({.height = mode.vdisplay,
-                              .refreshMilliHz = rateMilliHz,
-                              .preferred = (mode.type & DRM_MODE_TYPE_PREFERRED) != 0,
                               .index = modeIndex,
+                              .preferred = (mode.type & DRM_MODE_TYPE_PREFERRED) != 0,
+                              .refreshMilliHz = rateMilliHz,
                               .width = mode.hdisplay});
     }
 
@@ -591,8 +584,8 @@ auto cVaapiSwitchAttacher::ChannelSwitch(const cDevice *device, const int channe
 } // namespace
 
 cVaapiDevice::cVaapiDevice()
-    : switchAttacher(std::make_unique<cVaapiSwitchAttacher>(this)),
-      spuDecoder(std::make_unique<cVaapiSpuDecoder>(*this)) {
+    : spuDecoder(std::make_unique<cVaapiSpuDecoder>(*this)),
+      switchAttacher(std::make_unique<cVaapiSwitchAttacher>(this)) {
     isyslog("vaapivideo/device: created");
     SetDescription("VAAPI Video Device");
     SetVideoFormat(true);
@@ -644,8 +637,8 @@ cVaapiDevice::~cVaapiDevice() noexcept {
 }
 
 namespace {
-constexpr uint64_t DEVICE_CLEAR_LOG_COOLDOWN_MS =
-    1000; ///< Min spacing between Clear() diagnostic logs; collapses a scrub/seek Clear() burst to ~1 line/s.
+/// Min spacing between Clear() diagnostic logs; collapses a scrub/seek Clear() burst to ~1 line/s.
+constexpr uint64_t DEVICE_CLEAR_LOG_COOLDOWN_MS = 1000;
 } // namespace
 
 auto cVaapiDevice::Clear() -> void {
@@ -879,9 +872,7 @@ auto cVaapiDevice::GetVideoSize(int &Width, int &Height, double &VideoAspect) ->
     }
 }
 
-// ----------------------------------------------------------------------------
-// GrabImage helpers
-// ----------------------------------------------------------------------------
+// --- GrabImage helpers ---
 
 namespace {
 
@@ -890,8 +881,8 @@ namespace {
 /// SizeX/SizeY with only a numeric check, so an absurd request must not drive a multi-gigabyte scale
 /// allocation (remote OOM via an exposed SVDRP port). Oversize is rejected, not clamped: a clamped image
 /// is not what the caller asked for. The per-axis caps also bound the pixel count.
-constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
 constexpr int DEVICE_GRAB_HEIGHT_MAX = 4320;
+constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
 ///@}
 
 /// GrabImage() buffer: VDR free()s it, hence malloc.
@@ -1427,7 +1418,7 @@ auto cVaapiDevice::TrickSpeed(int Speed, bool Forward) -> void {
 
 namespace {
 
-// === VT helpers =============================================================
+// --- VT helpers ---
 // Startup + ATTA: foreground VDR's VT (stdin) so the kernel delivers keypresses to VDR's KBD and logind
 // revokes the DRM master of the previously active VT's session; the card open that follows can take master
 // only while none exists. DETA: yield to tty1 so the user lands on getty. Needs the systemd drop-in
@@ -1435,12 +1426,12 @@ namespace {
 // Ctrl+Alt+F<n> to the user. See README. The VT ioctls work on any VT fd, so STDIN_FILENO (set up by
 // TTYPath=) is used and /dev/tty0 needs no udev rule.
 
+constexpr int DEVICE_DRM_MASTER_POLL_MS = 50; ///< Reopen cadence while another master is still there.
+/// OpenDrmAsMaster() retry window: logind revokes the other session's master asynchronously after the VT switch.
+constexpr int DEVICE_DRM_MASTER_TIMEOUT_MS = 1500;
 /// Cap on the wait for VT activation. A VT_PROCESS-mode owner that never releases would otherwise block
 /// startup until the watchdog fires.
 constexpr int DEVICE_VT_SWITCH_TIMEOUT_MS = 1500;
-/// OpenDrmAsMaster() retry window: logind revokes the other session's master asynchronously after the VT switch.
-constexpr int DEVICE_DRM_MASTER_TIMEOUT_MS = 1500;
-constexpr int DEVICE_DRM_MASTER_POLL_MS = 50; ///< Reopen cadence while another master is still there.
 
 std::atomic<bool> capWarned{false};  ///< VT_ACTIVATE denial logged at INFO once; repeats go to debug
 std::atomic<bool> noVtHinted{false}; ///< "stdin is not a VT" logged once
@@ -1564,56 +1555,6 @@ std::atomic<bool> noVtHinted{false}; ///< "stdin is not a VT" logged once
                 "with TTYPath= in the systemd drop-in");
     }
     return -1;
-}
-
-/// ResetHdmiAudio() wait for the card to power down: snd_hda_intel's usual power_save of 1 s plus the autosuspend
-/// delay, with headroom. A card held by another client never gets there and is left as it is.
-constexpr uint64_t DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS = 4000;
-constexpr int DEVICE_HDMI_AUDIO_IDLE_POLL_MS = 50; ///< Runtime-PM poll cadence during that wait.
-
-/// Closes a stdio stream; the file is read-only, so a close error loses nothing.
-struct CloseFile {
-    auto operator()(std::FILE *file) const noexcept -> void { (void)std::fclose(file); }
-};
-
-/// First line of a sysfs attribute, without the newline; empty when it cannot be read.
-[[nodiscard]] auto ReadSysfsLine(const std::string &path) -> std::string {
-    const std::unique_ptr<std::FILE, CloseFile> file{std::fopen(path.c_str(), "re")};
-    if (!file) {
-        return {};
-    }
-    std::array<char, 32> buffer{};
-    if (std::fgets(buffer.data(), static_cast<int>(buffer.size()), file.get()) == nullptr) {
-        return {};
-    }
-    std::string state{buffer.data()};
-    while (!state.empty() && (state.back() == '\n' || state.back() == ' ')) {
-        state.pop_back();
-    }
-    return state;
-}
-
-/// Runtime-PM state of the controller behind ALSA card @p card ("active", "suspended", ...); empty when sysfs has
-/// none (no runtime PM, or not a device-backed card).
-[[nodiscard]] auto ReadCardPowerState(int card) -> std::string {
-    return ReadSysfsLine(std::format("/sys/class/sound/card{}/device/power/runtime_status", card));
-}
-
-/// Property id of @p name on DRM object @p objectId, or 0 when the object has no such property.
-[[nodiscard]] auto FindDrmPropertyId(int fd, uint32_t objectId, uint32_t objectType, std::string_view name)
-    -> uint32_t {
-    const std::unique_ptr<drmModeObjectProperties, FreeDrmObjectProperties> props{
-        drmModeObjectGetProperties(fd, objectId, objectType)};
-    if (!props) {
-        return 0;
-    }
-    for (uint32_t i = 0; i < props->count_props; ++i) {
-        const std::unique_ptr<drmModePropertyRes, FreeDrmProperty> prop{drmModeGetProperty(fd, props->props[i])};
-        if (prop && name == prop->name) {
-            return prop->prop_id;
-        }
-    }
-    return 0;
 }
 
 } // namespace
@@ -3089,50 +3030,6 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
     return true;
 }
 
-auto cVaapiDevice::ResetHdmiAudio() -> void {
-    // Only an HDMI card whose controller runtime-suspends can be reset; with power_save=0 the HDA codecs never
-    // power down, and the wait would only add a black screen.
-    const int card = ResolveHdmiAlsaCard(audioDevice);
-    if (card < 0 || ReadCardPowerState(card).empty()) {
-        return;
-    }
-    if (ReadSysfsLine("/sys/module/snd_hda_intel/parameters/power_save") == "0") {
-        dsyslog("vaapivideo/device: HDMI audio reset skipped -- snd_hda_intel power_save is 0");
-        return;
-    }
-
-    // Off, not just blanked: while the sink is connected, the HDMI codec's silent stream keeps the card awake.
-    const uint32_t activePropId = FindDrmPropertyId(drmFd, crtcId, DRM_MODE_OBJECT_CRTC, "ACTIVE");
-    AtomicRequest request;
-    request.AddProperty(crtcId, activePropId, 0);
-    if (activePropId == 0 || request.HasFailed()) [[unlikely]] {
-        dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC %u has no ACTIVE property", crtcId);
-        return;
-    }
-    {
-        const cMutexLock modesetLock(&HdmiModesetMutex());
-        if (drmModeAtomicCommit(drmFd, request.GetHandle(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) != 0) [[unlikely]] {
-            dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC off failed: %s", std::strerror(errno));
-            return;
-        }
-    }
-
-    const cTimeMs elapsed;
-    std::string state = ReadCardPowerState(card);
-    while (state != "suspended" && elapsed.Elapsed() < DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS) {
-        cCondWait::SleepMs(DEVICE_HDMI_AUDIO_IDLE_POLL_MS);
-        state = ReadCardPowerState(card);
-    }
-    if (state == "suspended") {
-        isyslog("vaapivideo/device: HDMI audio reset -- card %d powered down after %llu ms", card,
-                static_cast<unsigned long long>(elapsed.Elapsed()));
-    } else {
-        isyslog("vaapivideo/device: HDMI audio reset incomplete -- card %d still %s after %llu ms (another client "
-                "holds it, or power_save is 0)",
-                card, state.c_str(), static_cast<unsigned long long>(DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS));
-    }
-}
-
 auto cVaapiDevice::CloseHardware() -> void {
     if (vaapi.hwDeviceRef) {
         av_buffer_unref(&vaapi.hwDeviceRef);
@@ -3321,6 +3218,105 @@ auto cVaapiDevice::DetachHardware() -> void {
     }
     vaapi.caps = std::move(*probed);
     return true;
+}
+
+namespace {
+
+constexpr int DEVICE_HDMI_AUDIO_IDLE_POLL_MS = 50; ///< Runtime-PM poll cadence during the idle wait.
+/// ResetHdmiAudio() wait for the card to power down: snd_hda_intel's usual power_save of 1 s plus the autosuspend
+/// delay, with headroom. A card held by another client never gets there and is left as it is.
+constexpr uint64_t DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS = 4000;
+
+/// Closes a stdio stream; the file is read-only, so a close error loses nothing.
+struct CloseFile {
+    /// Close @p file and ignore the result.
+    auto operator()(std::FILE *file) const noexcept -> void { (void)std::fclose(file); }
+};
+
+/// First line of a sysfs attribute, without the newline; empty when it cannot be read.
+[[nodiscard]] auto ReadSysfsLine(const std::string &path) -> std::string {
+    const std::unique_ptr<std::FILE, CloseFile> file{std::fopen(path.c_str(), "re")};
+    if (!file) {
+        return {};
+    }
+    std::array<char, 32> buffer{};
+    if (std::fgets(buffer.data(), static_cast<int>(buffer.size()), file.get()) == nullptr) {
+        return {};
+    }
+    std::string state{buffer.data()};
+    while (!state.empty() && (state.back() == '\n' || state.back() == ' ')) {
+        state.pop_back();
+    }
+    return state;
+}
+
+/// Runtime-PM state of the controller behind ALSA card @p card ("active", "suspended", ...); empty when sysfs has
+/// none (no runtime PM, or not a device-backed card).
+[[nodiscard]] auto ReadCardPowerState(int card) -> std::string {
+    return ReadSysfsLine(std::format("/sys/class/sound/card{}/device/power/runtime_status", card));
+}
+
+/// Property id of @p name on DRM object @p objectId, or 0 when the object has no such property.
+[[nodiscard]] auto FindDrmPropertyId(int fd, uint32_t objectId, uint32_t objectType, std::string_view name)
+    -> uint32_t {
+    const std::unique_ptr<drmModeObjectProperties, FreeDrmObjectProperties> props{
+        drmModeObjectGetProperties(fd, objectId, objectType)};
+    if (!props) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        const std::unique_ptr<drmModePropertyRes, FreeDrmProperty> prop{drmModeGetProperty(fd, props->props[i])};
+        if (prop && name == prop->name) {
+            return prop->prop_id;
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+auto cVaapiDevice::ResetHdmiAudio() -> void {
+    // Only an HDMI card whose controller runtime-suspends can be reset; with power_save=0 the HDA codecs never
+    // power down, and the wait would only add a black screen.
+    const int card = ResolveHdmiAlsaCard(audioDevice);
+    if (card < 0 || ReadCardPowerState(card).empty()) {
+        return;
+    }
+    if (ReadSysfsLine("/sys/module/snd_hda_intel/parameters/power_save") == "0") {
+        dsyslog("vaapivideo/device: HDMI audio reset skipped -- snd_hda_intel power_save is 0");
+        return;
+    }
+
+    // Off, not just blanked: while the sink is connected, the HDMI codec's silent stream keeps the card awake.
+    const uint32_t activePropId = FindDrmPropertyId(drmFd, crtcId, DRM_MODE_OBJECT_CRTC, "ACTIVE");
+    AtomicRequest request;
+    request.AddProperty(crtcId, activePropId, 0);
+    if (activePropId == 0 || request.HasFailed()) [[unlikely]] {
+        dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC %u has no ACTIVE property", crtcId);
+        return;
+    }
+    {
+        const cMutexLock modesetLock(&HdmiModesetMutex());
+        if (drmModeAtomicCommit(drmFd, request.GetHandle(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) != 0) [[unlikely]] {
+            dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC off failed: %s", std::strerror(errno));
+            return;
+        }
+    }
+
+    const cTimeMs elapsed;
+    std::string state = ReadCardPowerState(card);
+    while (state != "suspended" && elapsed.Elapsed() < DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS) {
+        cCondWait::SleepMs(DEVICE_HDMI_AUDIO_IDLE_POLL_MS);
+        state = ReadCardPowerState(card);
+    }
+    if (state == "suspended") {
+        isyslog("vaapivideo/device: HDMI audio reset -- card %d powered down after %llu ms", card,
+                static_cast<unsigned long long>(elapsed.Elapsed()));
+    } else {
+        isyslog("vaapivideo/device: HDMI audio reset incomplete -- card %d still %s after %llu ms (another client "
+                "holds it, or power_save is 0)",
+                card, state.c_str(), static_cast<unsigned long long>(DEVICE_HDMI_AUDIO_IDLE_TIMEOUT_MS));
+    }
 }
 
 [[nodiscard]] auto cVaapiDevice::SelectDrmConnector() -> bool {
@@ -3953,11 +3949,11 @@ auto cVaapiDevice::RefreshRadioSplash(bool force) -> void {
     // SubmitBlackFrame() serializes under vaDriverMutex.
     uint32_t presentEventId = 0;
     const std::string text = BuildRadioSplashText(presentEventId);
-    const uint32_t splashEventId = text.empty() ? DEVICE_RADIO_SPLASH_EMPTY_TEXT_ID : presentEventId;
+    const uint32_t splashEventId = text.empty() ? DEVICE_RADIO_SPLASH_EVENT_EMPTY : presentEventId;
     if (force) {
         // DIRTY matches no real key, so a failed forced submit is repainted by the next poll.
         radioSplashActive.store(true, std::memory_order_relaxed);
-        radioSplashEventId.store(DEVICE_RADIO_SPLASH_DIRTY_ID, std::memory_order_relaxed);
+        radioSplashEventId.store(DEVICE_RADIO_SPLASH_EVENT_DIRTY, std::memory_order_relaxed);
     } else if (splashEventId == radioSplashEventId.load(std::memory_order_relaxed)) {
         return; // nothing changed since the last paint
     }
@@ -3972,7 +3968,7 @@ auto cVaapiDevice::ResetNoVideoMonitors() noexcept -> void {
     radioBlackPending.store(false, std::memory_order_relaxed);
     radioCheckPending.store(false, std::memory_order_relaxed);
     radioSplashActive.store(false, std::memory_order_relaxed);
-    radioSplashEventId.store(DEVICE_RADIO_SPLASH_DIRTY_ID, std::memory_order_relaxed);
+    radioSplashEventId.store(DEVICE_RADIO_SPLASH_EVENT_DIRTY, std::memory_order_relaxed);
     // Plain store, not CAS: a lifecycle boundary disarms WHATEVER is armed.
     encryptedDeadlineMs.store(0, std::memory_order_relaxed);
 }

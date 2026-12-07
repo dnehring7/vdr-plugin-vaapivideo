@@ -56,6 +56,16 @@
 // === FILTER GRAPH TOKEN ===
 // ============================================================================
 
+/// Keep-alive handle every produced frame holds on the graph that produced it.
+///
+/// The graph, not just the surface: a VPP surface stays tied to the VA context that rendered it,
+/// and syncing it (av_hwframe_map() does on export) reaches back into that context. The AVFrame
+/// refcounts the surface but nothing refcounts the context, so a graph freed while its frames are
+/// still queued (up to ~1.3 s: DECODER_RESERVE_CAPACITY + display prerender) crashes the display
+/// thread on its next export. Rapid ScaleVideo() rebuilds (skin menu open/close) hit that window.
+/// Const: holders extend the graph's lifetime and never touch it.
+using FilterGraphToken = std::shared_ptr<const AVFilterGraph>;
+
 /// Deleter that frees a filter graph under the VA driver mutex: the last FilterGraphToken can drop
 /// on any thread (decode, present, display, or main during Clear()), and avfilter_graph_free()
 /// calls vaDestroyContext/vaDestroyConfig. Same-thread re-entry (a Reset() dropping the last
@@ -69,16 +79,6 @@ struct FreeFilterGraphLocked {
     /// Free @p graph, holding vaDriverMutex across the teardown when one was supplied.
     auto operator()(AVFilterGraph *graph) const noexcept -> void;
 };
-
-/// Keep-alive handle every produced frame holds on the graph that produced it.
-///
-/// The graph, not just the surface: a VPP surface stays tied to the VA context that rendered it,
-/// and syncing it (av_hwframe_map() does on export) reaches back into that context. The AVFrame
-/// refcounts the surface but nothing refcounts the context, so a graph freed while its frames are
-/// still queued (up to ~1.3 s: DECODER_RESERVE_CAPACITY + display prerender) crashes the display
-/// thread on its next export. Rapid ScaleVideo() rebuilds (skin menu open/close) hit that window.
-/// Const: holders extend the graph's lifetime and never touch it.
-using FilterGraphToken = std::shared_ptr<const AVFilterGraph>;
 
 // ============================================================================
 // === VIDEO FILTER CHAIN ===
@@ -103,32 +103,35 @@ class cVideoFilterChain {
     auto operator=(const cVideoFilterChain &) -> cVideoFilterChain & = delete;
     auto operator=(cVideoFilterChain &&) noexcept -> cVideoFilterChain & = delete;
 
+    // ========================================================================
+    // === NESTED TYPES ===
+    // ========================================================================
     /// All inputs Build() needs, filled per call. Build() keeps only its own buffer refs and vaDriverMutex.
     struct BuildParams {
         // --- Source stream ---
-        int fpsNum{0};                     ///< codecCtx->framerate.num; 0 = unknown (defaults to 50)
         int fpsDen{1};                     ///< codecCtx->framerate.den
-        AVBufferRef *hwFramesCtx{nullptr}; ///< codecCtx->hw_frames_ctx; nullptr for SW decode
+        int fpsNum{0};                     ///< codecCtx->framerate.num; 0 = unknown (defaults to 50)
         AVBufferRef *hwDeviceRef{nullptr}; ///< VAAPI device (required, borrowed -- Build() refs internally)
+        AVBufferRef *hwFramesCtx{nullptr}; ///< codecCtx->hw_frames_ctx; nullptr for SW decode
         bool streamInterlaced{false};      ///< Positive sequence/container hint; forces deinterlace when set
         cMutex *vaDriverMutex{nullptr};    ///< Stored in the graph's deleter -- see FreeFilterGraphLocked
 
         // --- Target surface ---
-        uint32_t outputWidth{0};  ///< Target video rect width; VPP output is DAR-fitted for 1:1 KMS scanout
         uint32_t outputHeight{0}; ///< Target video rect height
+        uint32_t outputParDen{1}; ///< Scanout pixel aspect denominator (see outputParNum)
         /// Scanout pixel aspect numerator, from ModePixelAspectRatio(): 1:1 on square-pixel timings, 64:45 on
         /// 720x576 flagged 16:9. KMS scans out 1:1, so only the DAR fit can compensate an anamorphic raster; the
         /// TV stretches the result back out.
         uint32_t outputParNum{1};
-        uint32_t outputParDen{1}; ///< Scanout pixel aspect denominator (see outputParNum)
         /// Display refresh in millihertz; decides whether an fps re-timing filter is needed. Not whole Hz: on a
         /// genuine 59.94 Hz mode, 60 would read as a mismatch and insert an fps=60 that duplicates a frame
         /// about every 1000.
         uint32_t outputRefreshMilliHz{0};
+        uint32_t outputWidth{0}; ///< Target video rect width; VPP output is DAR-fitted for 1:1 KMS scanout
 
         // --- HDR decisions (resolved by caller before Build) ---
-        bool hdrPassthrough{false}; ///< true -> emit P010 + BT.2020 color directives; false -> NV12 BT.709
         HdrStreamInfo hdrInfo{};    ///< Picks the PQ or HLG transfer function in the scale_vaapi args
+        bool hdrPassthrough{false}; ///< true -> emit P010 + BT.2020 color directives; false -> NV12 BT.709
 
         // --- GPU capabilities (queried from GpuCaps by caller) ---
         std::string_view deinterlaceMode; ///< Best advertised mode "motion_adaptive"/"bob"/...; empty = skip HW deint
@@ -136,12 +139,12 @@ class cVideoFilterChain {
         unsigned deinterlaceModeMask{};
 
         // --- Post-processing policies (resolved from config by caller) ---
+        DenoiseMode denoise{DenoiseMode::Auto}; ///< Denoise: none, a software hqdn3d preset, or Hw
+        int hwDenoiseLevel{0};                  ///< denoise_vaapi strength for Hw on a capable GPU; 0 = none
+        int hwSharpenLevel{0};                  ///< sharpness_vaapi strength for Hw on a capable GPU; 0 = none
+        ScaleMode scale{ScaleMode::Auto};       ///< Scaler: scale_vaapi, or swscale lanczos/bilinear
+        SharpenMode sharpen{SharpenMode::Auto}; ///< Sharpening: none, a software unsharp preset, or Hw
         DeinterlaceMode userDeint{DeinterlaceMode::Auto}; ///< Deinterlacer selection (GPU clamp or SW block)
-        DenoiseMode denoise{DenoiseMode::Auto};           ///< Denoise: none, a software hqdn3d preset, or Hw
-        int hwDenoiseLevel{0};                            ///< denoise_vaapi strength for Hw on a capable GPU; 0 = none
-        ScaleMode scale{ScaleMode::Auto};                 ///< Scaler: scale_vaapi, or swscale lanczos/bilinear
-        SharpenMode sharpen{SharpenMode::Auto};           ///< Sharpening: none, a software unsharp preset, or Hw
-        int hwSharpenLevel{0}; ///< sharpness_vaapi strength for Hw on a capable GPU; 0 = none
 
         // --- Manual zoom (symmetric crop before scale) ---
         double cropH{0.0}; ///< Per-side horizontal crop fraction (decoder derives it from the zoom-in factor); 0 = none
@@ -151,9 +154,9 @@ class cVideoFilterChain {
         uint32_t stereo3d{0}; ///< DRM_MODE_FLAG_3D_* layout of the active mode; 0 = 2D
 
         // --- Playback mode flags ---
-        bool trickMode{false};    ///< Trick speed: minimal chain + 1x deinterlace (no priming delay)
-        bool stillPicture{false}; ///< Single I-frame: no deinterlacer (a temporal one would never flush)
         bool compactLog{false};   ///< Resize/mode/trick/seek rebuild: one dsyslog line, not the full diagnostic
+        bool stillPicture{false}; ///< Single I-frame: no deinterlacer (a temporal one would never flush)
+        bool trickMode{false};    ///< Trick speed: minimal chain + 1x deinterlace (no priming delay)
     };
 
     // ========================================================================
@@ -228,21 +231,21 @@ class cVideoFilterChain {
     // ========================================================================
     // === STATE ===
     // ========================================================================
+    AVFilterContext *bufferSinkCtx_{}; ///< Owned by graph_; valid only while graph_ is live
+    AVFilterContext *bufferSrcCtx_{};  ///< Owned by graph_; valid only while graph_ is live
     /// Active graph; null until the first Build() and after every Reset(). The FilterGraphTokens
     /// produced frames hold on it keep a retired graph's VA context alive.
     std::shared_ptr<AVFilterGraph> graph_;
+    bool hasFpsFilter_{false}; ///< The active chain ends with `fps=N` (see HasFpsFilter())
+    bool holdsFrames_{false};  ///< See HoldsFrames()
     /// Source args, chain and output size of the previous build. A compact rebuild matching it
     /// byte for byte skips the chain line (reverse trick rebuilds an identical graph every keyframe
     /// step). Survives Reset() on purpose: it tracks the log, not the graph.
     std::string lastChainLogKey_;
-    AVFilterContext *bufferSrcCtx_{};  ///< Owned by graph_; valid only while graph_ is live
-    AVFilterContext *bufferSinkCtx_{}; ///< Owned by graph_; same lifetime
-    int outputFrameDurationMs_{20};    ///< 20 = 50 fps fallback; set by Build()
-    bool hasFpsFilter_{false};         ///< The active chain ends with `fps=N` (see HasFpsFilter())
-    bool holdsFrames_{false};          ///< See HoldsFrames()
     /// Pre-fps-filter output rate (see GetNaturalOutputRateMilliHz()); the decode thread publishes it
     /// with the stream format for display-mode matching.
     std::atomic<uint32_t> naturalOutputRateMilliHz_{0};
+    int outputFrameDurationMs_{20}; ///< 20 = 50 fps fallback; set by Build()
 };
 
 #endif // VDR_VAAPIVIDEO_FILTER_H

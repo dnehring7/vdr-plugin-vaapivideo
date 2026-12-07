@@ -48,11 +48,11 @@ inline constexpr size_t PES_DVD_SUBSTREAM_HEADER_BYTES = 4;
 
 /// Non-owning view into the input buffer passed to ParsePes(); lifetime is bounded by that buffer.
 struct PesPacket {
+    int64_t dts{AV_NOPTS_VALUE}; ///< Decode timestamp, 90 kHz; AV_NOPTS_VALUE if absent or corrupt
     bool isAudio{};              ///< stream_id 0xC0--0xDF or private_stream_1 (0xBD, DVB AC-3/DTS)
     bool isVideo{};              ///< stream_id 0xE0--0xEF
     const uint8_t *payload{};    ///< Points into the original input span; null if packet has no payload
     size_t payloadSize{};        ///< ES payload byte count (0 when payload is null)
-    int64_t dts{AV_NOPTS_VALUE}; ///< Decode timestamp, 90 kHz; AV_NOPTS_VALUE if absent or corrupt
     int64_t pts{AV_NOPTS_VALUE}; ///< Presentation timestamp, 90 kHz; AV_NOPTS_VALUE if absent or corrupt
 };
 

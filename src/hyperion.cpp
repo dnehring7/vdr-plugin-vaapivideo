@@ -86,8 +86,8 @@ constexpr uint64_t HYPERION_STOP_POLL_MS = 50; ///< Longest socket wait between 
 constexpr int HYPERION_TEST_POLL_MS = 10;
 
 // --- FlatBuffers server ---
-/// Union tag from hyperion_request.fbs: Command {Color, Image, Clear, Register}, ImageType {RawImage, NV12Image}.
 ///@{
+/// Union tag from hyperion_request.fbs: Command {Color, Image, Clear, Register}, ImageType {RawImage, NV12Image}.
 constexpr uint32_t HYPERION_COMMAND_IMAGE = 2;
 constexpr uint32_t HYPERION_COMMAND_REGISTER = 4;
 constexpr uint32_t HYPERION_IMAGE_RAW = 1;
@@ -106,7 +106,7 @@ constexpr uint32_t HYPERION_REPLY_MAX_BYTES = 65536; ///< A longer reply is corr
 
 // --- Effects (JSON-RPC) ---
 /// Bound on waiting for a stopped effect's script to end; random.py, for one, finishes a 750 ms fade first.
-constexpr uint64_t HYPERION_EFFECT_END_LIMIT_MS = 2000;
+constexpr uint64_t HYPERION_EFFECT_END_TIMEOUT_MS = 2000;
 /// Hyperion removes a cleared priority only at its 250 ms housekeeping, and an effect started there before that dies
 /// with it. Waited out after leaving the video priority; also the pace of the checks for a stopped effect's end.
 constexpr uint64_t HYPERION_EFFECT_SETTLE_MS = 250;
@@ -131,8 +131,11 @@ constexpr uint64_t HYPERION_SCALER_RETRY_MS = 10000; ///< Retry delay after a fa
 /// The VPP scales to this multiple of the image size and the CPU averages each square. Scaling 7-15x down in one step
 /// the VPP aliases, and fine detail makes the LEDs flicker; at twice the size each LED matches an area average.
 constexpr int HYPERION_SUPERSAMPLE = 2;
-constexpr int HYPERION_VPP_WIDTH = HYPERION_IMAGE_WIDTH * HYPERION_SUPERSAMPLE;   ///< Size the VPP scales to
-constexpr int HYPERION_VPP_HEIGHT = HYPERION_IMAGE_HEIGHT * HYPERION_SUPERSAMPLE; ///< See HYPERION_VPP_WIDTH.
+///@{
+/// Size the VPP scales to.
+constexpr int HYPERION_VPP_HEIGHT = HYPERION_IMAGE_HEIGHT * HYPERION_SUPERSAMPLE;
+constexpr int HYPERION_VPP_WIDTH = HYPERION_IMAGE_WIDTH * HYPERION_SUPERSAMPLE;
+///@}
 
 } // namespace
 
@@ -1467,7 +1470,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
         // that frame (fade.py sends one after the stop, random.py fades on for 750 ms). So wait for the script to
         // end, then clear again.
         bool scriptRuns = true;
-        const uint64_t giveUpMs = cTimeMs::Now() + HYPERION_EFFECT_END_LIMIT_MS;
+        const uint64_t giveUpMs = cTimeMs::Now() + HYPERION_EFFECT_END_TIMEOUT_MS;
         while (scriptRuns && cTimeMs::Now() < giveUpMs) {
             cCondWait::SleepMs(static_cast<int>(HYPERION_EFFECT_SETTLE_MS));
             if (!JsonRequest(R"({"command":"serverinfo"})", response, failure, abort)) {

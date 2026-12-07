@@ -60,7 +60,7 @@ extern "C" {
 namespace {
 
 // ============================================================================
-// === LOCAL CONSTANTS ===
+// === CONSTANTS ===
 // ============================================================================
 
 constexpr int64_t SUBTITLE_CUE_DURATION_DEFAULT_90K = 270000; ///< 3 s fallback when a cue carries no duration.
@@ -69,17 +69,20 @@ constexpr int64_t SUBTITLE_CUE_DURATION_MAX_90K = 90000LL * 3600;
 /// start_display_time sanity bound (decoders emit about 0): a corrupt huge delay would break the queue's
 /// ascending-start order.
 constexpr uint32_t SUBTITLE_CUE_START_DELAY_MAX_MS = 60000;
-constexpr size_t SUBTITLE_QUEUE_CAPACITY = 256; ///< Pending-cue bound (both decoders): malformed stream, stuck clock.
-constexpr int SUBTITLE_SHUTDOWN_TIMEOUT_S = 2;  ///< Action() join timeout in Shutdown().
-constexpr int SUBTITLE_TICK_MS = 50;            ///< Pacing cadence: how often Action() re-checks the cue vs clock.
-constexpr int SUBTITLE_DVB_CANVAS_WIDTH = 720;  ///< SD PAL canvas width for a DVB stream without a DDS
-constexpr int SUBTITLE_DVB_CANVAS_HEIGHT = 576; ///< SD PAL canvas height for a DVB stream without a DDS
-constexpr int SUBTITLE_DVB_COLORS_MAX = 256;    ///< 8 bpp palette ceiling for a DVB region bitmap.
+///@{
+/// SD PAL canvas for a DVB stream without a DDS.
+constexpr int SUBTITLE_DVB_CANVAS_HEIGHT = 576;
+constexpr int SUBTITLE_DVB_CANVAS_WIDTH = 720;
+///@}
+constexpr int SUBTITLE_DVB_COLORS_MAX = 256; ///< 8 bpp palette ceiling for a DVB region bitmap.
 /// Region w/h ceiling (a UHD canvas is 3840x2160): the 16-bit DVB fields allow 65535, which overflows
 /// cBitmap's int w*h.
 constexpr int SUBTITLE_DVB_DIMENSION_MAX = 4096;
+constexpr size_t SUBTITLE_QUEUE_CAPACITY = 256; ///< Pending-cue bound (both decoders): malformed stream, stuck clock.
+constexpr int SUBTITLE_SHUTDOWN_TIMEOUT_S = 2;  ///< Action() join timeout in Shutdown().
+constexpr int SUBTITLE_TICK_MS = 50;            ///< Pacing cadence: how often Action() re-checks the cue vs clock.
 
-// DVD subpictures (cVaapiSpuDecoder).
+// --- DVD subpictures (cVaapiSpuDecoder) ---
 constexpr int SUBTITLE_SPU_CLOCK_STALL_MS = 500;      ///< Clock unchanged or absent this long: still frame or pause
 constexpr int32_t SUBTITLE_SPU_LEAD_MAX_90K = 900000; ///< Read position further from the screen: another timeline
 
@@ -546,7 +549,7 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
             AppendLinesFromMarkup(rect->text, cue.lines);
         } else if (rect->type == SUBTITLE_BITMAP) {
             if (auto bitmap = BuildRegionBitmap(rect)) {
-                cue.regions.push_back({.x = rect->x, .y = rect->y, .bitmap = std::move(bitmap)});
+                cue.regions.push_back({.bitmap = std::move(bitmap), .x = rect->x, .y = rect->y});
             }
         }
     }
@@ -910,7 +913,7 @@ auto cVaapiSpuDecoder::processSPU(uint32_t pts, uint8_t *buf, bool AllowedShow) 
     if (pendingSpus_.size() >= SUBTITLE_QUEUE_CAPACITY) [[unlikely]] {
         return; // only a screen clock that never reaches the queue could fill it
     }
-    pendingSpus_.push_back({.pts = pts, .data = std::move(data), .allowedShow = AllowedShow, .clut = clut_});
+    pendingSpus_.push_back({.allowedShow = AllowedShow, .clut = clut_, .data = std::move(data), .pts = pts});
     readPts_ = pts;
     (void)Advance();
 }

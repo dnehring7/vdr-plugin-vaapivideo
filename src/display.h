@@ -93,28 +93,6 @@ struct VideoPlacement {
 /// modeRequestMutex, which are never nested with each other. See display.cpp.
 class cVaapiDisplay : public cThread {
   public:
-    // ========================================================================
-    // === NESTED TYPES ===
-    // ========================================================================
-
-    // -------------------------------------------------------------------------
-    // OsdOverlay
-    // -------------------------------------------------------------------------
-
-    /// OSD plane geometry, staged by SetOsd() and committed with the next frame (same vblank as the video).
-    struct OsdOverlay {
-        // === DATA ===
-        uint32_t fbId{};   ///< KMS FB object ID; 0 = plane hidden
-        uint32_t height{}; ///< Overlay height in pixels
-        uint32_t width{};  ///< Overlay width in pixels
-        int32_t x{};       ///< Left edge relative to display origin
-        int32_t y{};       ///< Top edge relative to display origin
-    };
-
-    // ========================================================================
-    // === LIFECYCLE ===
-    // ========================================================================
-
     cVaapiDisplay();
     ~cVaapiDisplay() noexcept override;
     cVaapiDisplay(const cVaapiDisplay &) = delete;
@@ -122,6 +100,31 @@ class cVaapiDisplay : public cThread {
     auto operator=(const cVaapiDisplay &) -> cVaapiDisplay & = delete;
     auto operator=(cVaapiDisplay &&) noexcept -> cVaapiDisplay & = delete;
 
+    // ========================================================================
+    // === NESTED TYPES ===
+    // ========================================================================
+    /// OSD plane geometry, staged by SetOsd() and committed with the next frame (same vblank as the video).
+    struct OsdOverlay {
+        uint32_t fbId{};   ///< KMS FB object ID; 0 = plane hidden
+        uint32_t height{}; ///< Overlay height in pixels
+        uint32_t width{};  ///< Overlay width in pixels
+        int32_t x{};       ///< Left edge relative to display origin
+        int32_t y{};       ///< Top edge relative to display origin
+    };
+
+    /// RefShownSurface() result.
+    struct ShownSurface {
+        /// Keeps the producing VPP graph alive while `frame` is held (see FilterGraphToken). Declared first, so
+        /// it is released after the frame.
+        FilterGraphToken graphToken;
+        std::unique_ptr<AVFrame, FreeAVFrame> frame; ///< VAAPI surface ref; null when unchanged or no video
+        StreamHdrKind hdrKind{StreamHdrKind::Sdr};   ///< Connector HDR state the frame is shown with
+        uint64_t serial{};                           ///< Commit serial of the video picture; 0 = no video
+    };
+
+    // ========================================================================
+    // === LIFECYCLE ===
+    // ========================================================================
     /// Set up planes, cache DRM property IDs, program the initial display mode, start the thread.
     [[nodiscard]] auto Initialize(int fileDescriptor, AVBufferRef *hwDevice, uint32_t crtcIdentifier,
                                   uint32_t connectorIdentifier, const drmModeModeInfo &displayMode) -> bool;
@@ -133,7 +136,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === SHARED RESOURCES ===
     // ========================================================================
-
     /// Borrowed DRM fd (cVaapiDevice owns it); callers must not close it.
     [[nodiscard]] auto GetDrmFd() const noexcept -> int { return drmFd; }
     /// Mutex serializing VA-driver calls between display and decoder: one VADisplay may not be driven
@@ -152,24 +154,15 @@ class cVaapiDisplay : public cThread {
     /// AVFrame, with the connector HDR state it is shown with in @p hdrKind. Returns nullptr, and logs why,
     /// when no frame is on screen (none yet, mode change, window off-screen) or the download fails.
     [[nodiscard]] auto GrabDisplayedFrame(StreamHdrKind &hdrKind) -> std::unique_ptr<AVFrame, FreeAVFrame>;
-    /// RefShownSurface() result.
-    struct ShownSurface {
-        /// Keeps the producing VPP graph alive while `frame` is held (see FilterGraphToken). Declared first, so
-        /// it is released after the frame.
-        FilterGraphToken graphToken;
-        std::unique_ptr<AVFrame, FreeAVFrame> frame; ///< VAAPI surface ref; null when unchanged or no video
-        StreamHdrKind hdrKind{StreamHdrKind::Sdr};   ///< Connector HDR state the frame is shown with
-        uint64_t serial{};                           ///< Commit serial of the video picture; 0 = no video
-    };
-    /// Reference the latest committed video picture for the Hyperion client; `frame` stays null while the serial is
-    /// still @p lastSerial. No download and no log, unlike GrabDisplayedFrame(), so polling is cheap. A picture kept
-    /// up over a stream switch, a notice or black frame, a modeset and an off-screen window count as no video.
-    [[nodiscard]] auto RefShownSurface(uint64_t lastSerial) -> ShownSurface;
     /// True from the pop of a submitted frame until its flip has landed (import, commit, VSync wait). EOS
     /// drains count it so the last picture is not cut; the re-presents that follow are not counted.
     [[nodiscard]] auto HasFrameInFlight() const noexcept -> bool {
         return frameInFlight.load(std::memory_order_acquire);
     }
+    /// Reference the latest committed video picture for the Hyperion client; `frame` stays null while the serial is
+    /// still @p lastSerial. No download and no log, unlike GrabDisplayedFrame(), so polling is cheap. A picture kept
+    /// up over a stream switch, a notice or black frame, a modeset and an off-screen window count as no video.
+    [[nodiscard]] auto RefShownSurface(uint64_t lastSerial) -> ShownSurface;
     /// Hand a decoded frame to the display thread (DISPLAY_PRERENDER_CAPACITY-deep queue).
     /// timeoutMs: -1 = block until a slot opens (VSync backpressure), 0 = non-blocking, >0 = ms.
     [[nodiscard]] auto SubmitFrame(std::unique_ptr<VaapiFrame> frame, int timeoutMs = -1) -> bool;
@@ -177,7 +170,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === UNDERRUN HINTS ===
     // ========================================================================
-
     /// Device paused (cVaapiDevice::Freeze()/Play()): the drain holds on purpose, so the underrun detector
     /// ignores re-presents rather than logging "queue empty" until its idle catch-all.
     auto SetDevicePaused(bool enable) noexcept -> void { devicePaused.store(enable, std::memory_order_relaxed); }
@@ -191,7 +183,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === STREAM SWITCH ===
     // ========================================================================
-
     /// Arm the stream-start trace: the first fresh frame committed to the CRTC, relative to @p epochMs.
     auto ArmStartTrace(uint64_t epochMs) noexcept -> void;
     /// Gate frame delivery and hold importMutex while the codec is torn down; pair with EndStreamSwitch().
@@ -203,7 +194,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === DISPLAY MODE ===
     // ========================================================================
-
     /// The mode programmed on the CRTC, read under modeRequestMutex (the display thread writes it).
     [[nodiscard]] auto GetActiveMode() const -> drmModeModeInfo;
     /// Bumped once per successful runtime mode change. Consumers cache against it to detect that
@@ -229,7 +219,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === OUTPUT PROPERTIES ===
     // ========================================================================
-
     /// Picture aspect the active mode is shown at (16/9 = 1.778), which on the anamorphic SD
     /// timings is NOT hdisplay/vdisplay. Use GetOutputPixelAspect() for the fit math.
     [[nodiscard]] auto GetAspectRatio() const noexcept -> double;
@@ -258,7 +247,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === VIDEO RECT ===
     // ========================================================================
-
     /// Thread-safe snapshot of the rect the next VPP build should target (differs from videoRect
     /// only between a ScaleVideo() call and the first fb of the new size).
     [[nodiscard]] auto GetTargetVideoRect() const -> cRect;
@@ -292,7 +280,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === HDR ===
     // ========================================================================
-
     /// True iff every KMS prerequisite for an HDR commit is present: P010 plane, BT.709 and BT.2020
     /// COLOR_ENCODING enums, HDR_OUTPUT_METADATA, a BT2020_YCC Colorspace and max bpc >= 10.
     /// HdrMode::On uses this to bypass the sink EDID gate.
@@ -310,18 +297,12 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === cThread OVERRIDES ===
     // ========================================================================
-
     auto Action() -> void override; ///< Display thread: drain DRM events -> map frame -> atomic commit -> wait for flip
 
   private:
     // ========================================================================
     // === INTERNAL TYPES ===
     // ========================================================================
-
-    // -------------------------------------------------------------------------
-    // DrmFramebuffer
-    // -------------------------------------------------------------------------
-
     /// Owns a KMS framebuffer backed by a VAAPI PRIME surface. Move-only.
     /// Destructor release order: AVFrame -> FB -> GEM (reversing this is a kernel use-after-free),
     /// then graphToken with the rest of the members (a VA-driver use-after-free if reversed).
@@ -334,11 +315,15 @@ class cVaapiDisplay : public cThread {
         /// Releases our own fb in destructor order first, then steals @p other's.
         auto operator=(DrmFramebuffer &&other) noexcept -> DrmFramebuffer &;
 
-        // === API ===
+        // ====================================================================
+        // === QUERIES ===
+        // ====================================================================
         /// True once the FB is registered with KMS (safe to reference from a commit).
         [[nodiscard]] auto IsValid() const noexcept -> bool { return fbId != 0; }
 
+        // ====================================================================
         // === DATA ===
+        // ====================================================================
         int drmFd{-1};        ///< Borrowed DRM fd (cVaapiDevice owns it)
         uint32_t fbId{};      ///< KMS FB object ID; 0 = invalid/unregistered
         AVFrame *frame{};     ///< Owned AVFrame keeping the VA surface ref alive for KMS scanout
@@ -351,19 +336,14 @@ class cVaapiDisplay : public cThread {
         uint32_t width{};    ///< Full surface width (may include codec padding beyond crop)
     };
 
-    // -------------------------------------------------------------------------
-    // DrmPlaneProps
-    // -------------------------------------------------------------------------
-
     /// Cached DRM atomic property IDs for a single display plane. Populated once by
     /// BindDrmPlane(); IDs are stable for the lifetime of the DRM device fd.
     struct DrmPlaneProps {
-        // === DATA ===
         uint32_t colorEncoding{};              ///< COLOR_ENCODING prop ID (YUV colorimetry override)
         uint64_t colorEncodingBt2020{};        ///< "ITU-R BT.2020 YCbCr" enum value
         bool colorEncodingBt2020Valid{};       ///< True when BT.2020 enum was resolved
         uint64_t colorEncodingBt709{};         ///< "ITU-R BT.709 YCbCr" enum value
-        bool colorEncodingValid{};             ///< True when BT.709 enum was resolved
+        bool colorEncodingBt709Valid{};        ///< True when BT.709 enum was resolved
         uint32_t colorRange{};                 ///< COLOR_RANGE prop ID
         uint64_t colorRangeLimited{};          ///< "YCbCr limited range" enum value
         bool colorRangeValid{};                ///< True when limited-range enum was resolved
@@ -383,38 +363,31 @@ class cVaapiDisplay : public cThread {
         uint32_t zpos{};                       ///< zpos prop ID; never written at commit time (see AppendOsdPlane)
     };
 
-    // -------------------------------------------------------------------------
-    // ModesetProps
-    // -------------------------------------------------------------------------
-
-    /// Cached CRTC and connector property IDs needed for ALLOW_MODESET commits.
-    /// Populated once by LoadDrmProperties().
-    struct ModesetProps {
-        // === DATA ===
-        uint32_t connectorCrtcId{}; ///< Connector CRTC_ID prop ID
-        uint32_t crtcActive{};      ///< CRTC ACTIVE prop ID
-        uint32_t crtcModeId{};      ///< CRTC MODE_ID blob prop ID
-        bool isValid{};             ///< True once all three IDs are resolved
-    };
-
     /// Connector property IDs and enum values for HDR output signaling, from ProbeHdrCapabilities().
     /// A zero ID means the driver lacks that property, and commits skip it (SDR still works).
     struct HdrConnectorProps {
-        // === DATA ===
         uint32_t colorspace{};          ///< "Colorspace" enum prop ID
         uint64_t colorspaceBt2020Ycc{}; ///< "BT2020_YCC" enum value
         uint64_t colorspaceDefault{};   ///< "Default" enum value
         bool colorspaceValid{};         ///< True iff both enums resolved AND are distinct (same value -> unusable)
         uint32_t hdrOutputMetadata{};   ///< "HDR_OUTPUT_METADATA" blob prop ID
         uint32_t maxBpc{};    ///< "max bpc" range prop ID; 0 when range has < 2 values (clamp(10,0,0)=0 rejected)
-        uint64_t maxBpcMin{}; ///< Minimum bpc from the range property
         uint64_t maxBpcMax{}; ///< Maximum bpc from the range property
+        uint64_t maxBpcMin{}; ///< Minimum bpc from the range property
+    };
+
+    /// Cached CRTC and connector property IDs needed for ALLOW_MODESET commits.
+    /// Populated once by LoadDrmProperties().
+    struct ModesetProps {
+        uint32_t connectorCrtcId{}; ///< Connector CRTC_ID prop ID
+        uint32_t crtcActive{};      ///< CRTC ACTIVE prop ID
+        uint32_t crtcModeId{};      ///< CRTC MODE_ID blob prop ID
+        bool isValid{};             ///< True once all three IDs are resolved
     };
 
     // ========================================================================
     // === DRM SETUP ===
     // ========================================================================
-
     /// Find the planeIndex-th plane supporting @p format on the active CRTC; cache its property IDs.
     /// Prefers HDR-capable planes (P010 + COLOR_ENCODING BT.2020) for the NV12 video slot.
     [[nodiscard]] auto BindDrmPlane(int planeIndex, uint32_t format) -> bool;
@@ -427,7 +400,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === MODE SETTING ===
     // ========================================================================
-
     /// Program a new display mode via an ALLOW_MODESET commit; resets HDR state to SDR.
     /// @p blankPlanes also detaches both planes in the SAME commit, mandatory for a runtime change:
     /// a framebuffer larger than the incoming mode makes the kernel reject the whole request (EINVAL).
@@ -443,7 +415,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === PRESENTATION ===
     // ========================================================================
-
     /// If staged HDR state differs from applied, append HDR_OUTPUT_METADATA + Colorspace + max bpc
     /// to @p req. Returns true when properties were appended. Sets @p failed on blob-alloc error
     /// (caller must abort the commit -- partial HDR metadata produces a green-cast image).
@@ -474,7 +445,6 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === PAGE-FLIP EVENTS ===
     // ========================================================================
-
     /// Poll the DRM fd for up to @p timeoutMs and dispatch what is pending; returns true when events were handled.
     [[nodiscard]] auto DrainDrmEvents(int timeoutMs) -> bool;
     /// libdrm page-flip callback. @p data is the commit serial CommitRequest() passed as user_data.
@@ -485,76 +455,83 @@ class cVaapiDisplay : public cThread {
     [[nodiscard]] auto WaitForPageFlip(int timeoutMs) -> bool;
 
     // ========================================================================
-    // === STATE ===
+    // === SYNCHRONIZATION ===
     // ========================================================================
-
-    drmModeModeInfo activeMode{};        ///< Currently programmed display mode (guarded by modeRequestMutex)
-    cTimeMs atomicFailureLogCooldown{0}; ///< Rate-limits commit-failure logs; display-thread-only like CommitRequest
-    /// Holds the video plane dark after a mode change until an fb sized for the new mode arrives (display
-    /// thread only): KMS never scales, so a stale-sized fb would be cropped, not shrunk. Cleared by the
-    /// first fitting fb or the DISPLAY_MODE_RESIZE_WAIT_MS watchdog.
-    bool awaitingResizedFb{};
-    uint64_t resizeWaitSince{}; ///< cTimeMs::Now() when awaitingResizedFb was set; arms that watchdog.
-    mutable cMutex bufferMutex; ///< Guards pendingFrames, pendingBuffer, displayedBuffer
-    /// Bumped each time a frame becomes pendingBuffer (guarded by bufferMutex); RefShownSurface() reports it.
-    uint64_t commitSerial{};
-    uint32_t connectorId{};             ///< DRM connector object ID
-    uint32_t crtcId{};                  ///< DRM CRTC object ID
-    OsdOverlay currentOsd{};            ///< OSD staged for the next commit (guarded by osdMutex)
-    DrmFramebuffer displayedBuffer;     ///< Previous fb: still scanned out until pendingBuffer's flip lands
-    int drmFd{-1};                      ///< Borrowed DRM fd; lifetime owned by cVaapiDevice
-    drmEventContext eventContext{};     ///< libdrm event dispatch table; only page_flip_handler is wired
-    cCondVar frameSlotCond;             ///< Broadcast on every pendingFrames push, pop and clear
-    std::atomic<bool> hasExited{false}; ///< Set by Action() just before return; Shutdown() polls this
-    AVBufferRef *hwDeviceRef{};         ///< Owned VAAPI hw-device context ref (av_buffer_ref of hwDevice)
+    // Lock order first (see the class comment), then the leaf mutexes. Declared before the members they
+    // guard, so they outlive them: a framebuffer's graph token takes vaDriverMutex when it is released.
     /// Spans frame import and commit; BeginStreamSwitch() holds it across codec teardown so MapVaapiFrame()
     /// cannot race it.
     mutable cMutex importMutex;
+    mutable cMutex bufferMutex; ///< Guards pendingFrames, pendingBuffer, displayedBuffer
     /// Serializes VA-driver calls (display map and grab download, decoder VPP, retired-graph teardown in
     /// FreeFilterGraphLocked on any thread): one VADisplay may not be driven from two threads at once.
     /// Precedes only the leaf mutexes (see the class lock order); the token deleter takes it alone.
     mutable cMutex vaDriverMutex;
+    mutable cMutex hdrStateMutex; ///< Guards stagedHdrState (decoder writes) and appliedHdrState
+    /// Guards modeRequest, modeRequestRejected, modeRequestPending and activeMode (written by the display
+    /// thread).
+    mutable cMutex modeRequestMutex;
+    mutable cMutex osdMutex;       ///< Guards currentOsd, osdDirty, osdGeneration and lastCommittedOsdFbId
+    mutable cMutex videoRectMutex; ///< Guards targetVideoRect, videoRect and videoHidden.
+    cCondVar frameSlotCond;        ///< Broadcast on every pendingFrames push, pop and clear
+
+    // ========================================================================
+    // === DRM OBJECTS ===
+    // ========================================================================
+    uint32_t connectorId{};         ///< DRM connector object ID
+    uint32_t crtcId{};              ///< DRM CRTC object ID
+    int drmFd{-1};                  ///< Borrowed DRM fd; lifetime owned by cVaapiDevice
+    drmEventContext eventContext{}; ///< libdrm event dispatch table; only page_flip_handler is wired
+    AVBufferRef *hwDeviceRef{};     ///< Owned VAAPI hw-device context ref (av_buffer_ref of hwDevice)
+    uint32_t modeBlobId{};          ///< KMS MODE_ID blob; must outlive CRTC enable, freed in Shutdown()
+    ModesetProps modesetProps{};    ///< Cached CRTC + connector prop IDs for modeset commits
+    uint32_t osdPlaneId{};          ///< DRM plane object ID for OSD (0 = no overlay plane on this hardware)
+    DrmPlaneProps osdProps{};       ///< Cached atomic prop IDs for the OSD plane
+    uint32_t videoPlaneId{};        ///< DRM plane object ID for the video plane
+    DrmPlaneProps videoProps{};     ///< Cached atomic prop IDs for the video plane
+
+    // ========================================================================
+    // === THREAD CONTROL ===
+    // ========================================================================
+    std::atomic<bool> hasExited{false}; ///< Set by Action() just before return; Shutdown() polls this
     /// Set during stream switch; gates new frame imports in Action() and SubmitFrame()
     std::atomic<bool> isClearing{false};
-    /// Serial of the newest event-bearing commit; only its event confirms pendingBuffer (display thread only).
-    uintptr_t flipSerial{};
-    std::atomic<bool> isFlipPending{false}; ///< True between commit and page-flip event; Action() waits on this
-    /// cTimeMs::Now() when isFlipPending was set, 0 = not pending. Action() force-clears the flag when no event
-    /// arrives within DISPLAY_PAGE_FLIP_STUCK_MS (the kernel can swallow one on the first plane attach).
-    std::atomic<uint64_t> flipPendingSinceMs{0};
     std::atomic<bool> ready{false};    ///< True after Initialize() succeeds; cleared first in Shutdown()
     std::atomic<bool> stopping{false}; ///< Tells Action() to exit; set after isClearing to avoid import/exit race
-    /// Decoder is in trick play (slow-paced commits expected); suppresses underrun log
-    std::atomic<bool> trickActive{false};
-    std::atomic<bool> syncSleeping{false}; ///< Decoder is in a sync-correction sleep; suppresses the underrun log
+
+    // ========================================================================
+    // === UNDERRUN HINTS ===
+    // ========================================================================
     std::atomic<bool> devicePaused{false}; ///< Mirrors cVaapiDevice::Freeze()/Play(); suppresses the underrun log
     /// cTimeMs::Now() of the latest fresh-frame commit; 0 = none since the last stream switch. Gates the
     /// underrun tracker.
     std::atomic<uint64_t> lastFrameCommitMs{0};
-    StreamStartTrace startTrace;             ///< Stream-start milestone: first fresh commit after a switch
-    uint32_t modeBlobId{};                   ///< KMS MODE_ID blob; must outlive CRTC enable, freed in Shutdown()
+    std::atomic<bool> syncSleeping{false}; ///< Decoder is in a sync-correction sleep; suppresses the underrun log
+    /// Decoder is in trick play (slow-paced commits expected); suppresses underrun log
+    std::atomic<bool> trickActive{false};
+
+    // ========================================================================
+    // === DISPLAY MODE ===
+    // ========================================================================
+    drmModeModeInfo activeMode{}; ///< Currently programmed display mode (guarded by modeRequestMutex)
+    /// Holds the video plane dark after a mode change until an fb sized for the new mode arrives (display
+    /// thread only): KMS never scales, so a stale-sized fb would be cropped, not shrunk. Cleared by the
+    /// first fitting fb or the DISPLAY_MODE_RESIZE_WAIT_MS watchdog.
+    bool awaitingResizedFb{};
+    /// Set by PerformDisplayModeChange() when the decoder must rebuild its VPP graph for the output mode (new
+    /// size, or a rate to re-target); consumed by TakeGeometryChange().
+    std::atomic<bool> geometryChanged{false};
     std::atomic<uint64_t> modeGeneration{0}; ///< Incremented after every successful runtime mode change
     /// Latest RequestDisplayMode() mode, kept once serviced (guarded by modeRequestMutex).
     drmModeModeInfo modeRequest{};
+    std::atomic<bool> modeRequestPending{false}; ///< True while modeRequest awaits the display thread
     /// The driver rejected modeRequest: the VPP target rate falls back to activeMode until a new request
     /// (guarded by modeRequestMutex).
     bool modeRequestRejected{false};
-    std::atomic<bool> modeRequestPending{false}; ///< True while modeRequest awaits the display thread
-    /// Guards modeRequest, modeRequestRejected, modeRequestPending and activeMode (written by the display
-    /// thread).
-    mutable cMutex modeRequestMutex;
     /// Set while the display thread is inside PerformDisplayModeChange(); gates SubmitFrame(). Separate from
     /// isClearing, which BeginStreamSwitch() owns: with one shared flag, whichever finished first would open a
     /// gate it never armed.
     std::atomic<bool> modesetActive{false};
-    ModesetProps modesetProps{}; ///< Cached CRTC + connector prop IDs for modeset commits
-    mutable cMutex osdMutex;     ///< Guards currentOsd, osdDirty, osdGeneration and lastCommittedOsdFbId
-    bool osdDirty{};             ///< currentOsd not yet committed; cleared by the commit that lands its generation
-    /// Bumped on every staged OSD change (guarded by osdMutex). A commit clears osdDirty only for the
-    /// generation it staged, so a SetOsd() racing the commit stays queued.
-    uint64_t osdGeneration{};
-    uint32_t osdPlaneId{};    ///< DRM plane object ID for OSD (0 = no overlay plane on this hardware)
-    DrmPlaneProps osdProps{}; ///< Cached atomic prop IDs for the OSD plane
     /// Active display size, packed as (width << 32) | height so GetOutputGeometry() takes both from one
     /// load and never sees a new width beside an old height. The single-value getters load separately.
     std::atomic<uint64_t> outputGeometry{(static_cast<uint64_t>(CONFIG_DISPLAY_WIDTH_DEFAULT) << 32) |
@@ -563,55 +540,81 @@ class cVaapiDisplay : public cThread {
     /// timing. GetAspectRatio() derives the picture aspect from it and the geometry. Published before the
     /// geometry (see PublishOutputGeometry()).
     std::atomic<uint64_t> outputPixelAspect{(1ULL << 32) | 1ULL};
-    /// Set by PerformDisplayModeChange() when the decoder must rebuild its VPP graph for the output mode (new
-    /// size, or a rate to re-target); consumed by TakeGeometryChange().
-    std::atomic<bool> geometryChanged{false};
+    /// Active refresh rate in millihertz, derived from the mode timings; falls back to 50000 when the mode
+    /// reports no clock.
+    std::atomic<uint32_t> outputRefreshMilliHz{CONFIG_DISPLAY_REFRESH_DEFAULT_HZ * 1000};
+    uint64_t resizeWaitSince{}; ///< cTimeMs::Now() when awaitingResizedFb was set; arms that watchdog.
+
+    // ========================================================================
+    // === FRAMES AND PAGE FLIPS ===
+    // ========================================================================
+    cTimeMs atomicFailureLogCooldown{0}; ///< Rate-limits commit-failure logs; display-thread-only like CommitRequest
+    /// Bumped each time a frame becomes pendingBuffer (guarded by bufferMutex); RefShownSurface() reports it.
+    uint64_t commitSerial{};
+    DrmFramebuffer displayedBuffer; ///< Previous fb: still scanned out until pendingBuffer's flip lands
+    /// cTimeMs::Now() when isFlipPending was set, 0 = not pending. Action() force-clears the flag when no event
+    /// arrives within DISPLAY_PAGE_FLIP_STUCK_MS (the kernel can swallow one on the first plane attach).
+    std::atomic<uint64_t> flipPendingSinceMs{0};
+    /// Serial of the newest event-bearing commit; only its event confirms pendingBuffer (display thread only).
+    uintptr_t flipSerial{};
+    /// A popped frame has not flipped yet: set before pendingDepth drops, cleared once the flip gate passes
+    /// (see HasFrameInFlight()).
+    std::atomic<bool> frameInFlight{false};
+    std::atomic<bool> isFlipPending{false}; ///< True between commit and page-flip event; Action() waits on this
     /// Last committed fb, on screen once its flip lands; becomes displayedBuffer when the next commit succeeds.
     DrmFramebuffer pendingBuffer;
-    bool pendingSynthetic{}; ///< pendingBuffer is a painted notice or black frame (guarded by bufferMutex)
     /// pendingBuffer is on screen: set by its flip event (at once for a synchronous commit, or when the
     /// watchdog gives up on a lost event), cleared by the next commit. Tells GrabDisplayedFrame() which
     /// buffer is scanned out.
     std::atomic<bool> pendingBufferShown{false};
-    /// Up to DISPLAY_PRERENDER_CAPACITY frames awaiting MapVaapiFrame (guarded by bufferMutex).
-    std::deque<std::unique_ptr<VaapiFrame>> pendingFrames;
-    /// A popped frame has not flipped yet: set before pendingDepth drops, cleared once the flip gate passes
-    /// (see HasFrameInFlight()).
-    std::atomic<bool> frameInFlight{false};
     /// Lock-free mirror of pendingFrames.size(), stored under bufferMutex on every push, pop and clear (see
     /// GetPendingDepth()).
     std::atomic<size_t> pendingDepth{0};
-    /// Active refresh rate in millihertz, derived from the mode timings; falls back to 50000 when the mode
-    /// reports no clock.
-    std::atomic<uint32_t> outputRefreshMilliHz{CONFIG_DISPLAY_REFRESH_DEFAULT_HZ * 1000};
-    uint32_t videoPlaneId{};    ///< DRM plane object ID for the video plane
-    DrmPlaneProps videoProps{}; ///< Cached atomic prop IDs for the video plane
+    /// Up to DISPLAY_PRERENDER_CAPACITY frames awaiting MapVaapiFrame (guarded by bufferMutex).
+    std::deque<std::unique_ptr<VaapiFrame>> pendingFrames;
+    bool pendingSynthetic{};     ///< pendingBuffer is a painted notice or black frame (guarded by bufferMutex)
+    StreamStartTrace startTrace; ///< Stream-start milestone: first fresh commit after a switch
+
+    // ========================================================================
+    // === OSD ===
+    // ========================================================================
+    OsdOverlay currentOsd{}; ///< OSD staged for the next commit (guarded by osdMutex)
+    bool osdDirty{};         ///< currentOsd not yet committed; cleared by the commit that lands its generation
+    /// Bumped on every staged OSD change (guarded by osdMutex). A commit clears osdDirty only for the
+    /// generation it staged, so a SetOsd() racing the commit stays queued.
+    uint64_t osdGeneration{};
+
+    // ========================================================================
+    // === VIDEO RECT ===
+    // ========================================================================
     /// Requested rect (next VPP build target).
     cRect targetVideoRect{0, 0, static_cast<int>(CONFIG_DISPLAY_WIDTH_DEFAULT),
                           static_cast<int>(CONFIG_DISPLAY_HEIGHT_DEFAULT)};
+    /// The requested window lies entirely off-screen: the video plane stays detached until one shows again. Both
+    /// rects keep the last visible window, so hiding needs no VPP rebuild.
+    bool videoHidden{false};
+    /// videoHidden as the last landed commit applied it: no video on screen, so GRAB has no frame to return.
+    std::atomic<bool> videoPlaneDetached{false};
     /// Active scanout rect; matches the current fb 1:1. Advances to targetVideoRect once a matching fb arrives,
     /// so old frames keep painting during a rebuild.
     cRect videoRect{0, 0, static_cast<int>(CONFIG_DISPLAY_WIDTH_DEFAULT),
                     static_cast<int>(CONFIG_DISPLAY_HEIGHT_DEFAULT)};
-    /// The requested window lies entirely off-screen: the video plane stays detached until one shows again. Both
-    /// rects keep the last visible window, so hiding needs no VPP rebuild.
-    bool videoHidden{false};
-    mutable cMutex videoRectMutex; ///< Guards targetVideoRect, videoRect and videoHidden.
-    /// videoHidden as the last landed commit applied it: no video on screen, so GRAB has no frame to return.
-    std::atomic<bool> videoPlaneDetached{false};
 
+    // ========================================================================
+    // === PLANE CACHES ===
+    // ========================================================================
     // Last-committed plane property caches: the ~0 sentinel forces a write, and a cache advances only on a
     // landed commit, so a failed one retries next frame.
     uint32_t lastCommittedOsdFbId{};               ///< OSD fbId in scanout after the last landed commit; 0 = none
     uint64_t lastOsdPixelBlendMode{~uint64_t{0}};  ///< OSD plane pixel blend mode last committed
     uint64_t lastVideoColorEncoding{~uint64_t{0}}; ///< Video plane COLOR_ENCODING last committed
     uint64_t lastVideoColorRange{~uint64_t{0}};    ///< Video plane COLOR_RANGE last committed
-    uint64_t lastVideoSrcW{~uint64_t{0}};          ///< Video plane SRC_W last committed (16.16 fixed point)
-    uint64_t lastVideoSrcH{~uint64_t{0}};          ///< Video plane SRC_H last committed (16.16 fixed point)
+    uint64_t lastVideoCrtcH{~uint64_t{0}};         ///< Video plane CRTC_H last committed (px)
+    uint64_t lastVideoCrtcW{~uint64_t{0}};         ///< Video plane CRTC_W last committed (px)
     uint64_t lastVideoCrtcX{~uint64_t{0}};         ///< Video plane CRTC_X last committed (px)
     uint64_t lastVideoCrtcY{~uint64_t{0}};         ///< Video plane CRTC_Y last committed (px)
-    uint64_t lastVideoCrtcW{~uint64_t{0}};         ///< Video plane CRTC_W last committed (px)
-    uint64_t lastVideoCrtcH{~uint64_t{0}};         ///< Video plane CRTC_H last committed (px)
+    uint64_t lastVideoSrcH{~uint64_t{0}};          ///< Video plane SRC_H last committed (16.16 fixed point)
+    uint64_t lastVideoSrcW{~uint64_t{0}};          ///< Video plane SRC_W last committed (16.16 fixed point)
 
     // ========================================================================
     // === HDR STATE ===
@@ -622,10 +625,10 @@ class cVaapiDisplay : public cThread {
     HdrStreamInfo appliedHdrState{};
     DisplayCaps displayCaps{};          ///< KMS + EDID capability snapshot; set by ProbeHdrCapabilities()
     HdrConnectorProps hdrProps{};       ///< Connector HDR prop IDs (HDR_OUTPUT_METADATA, Colorspace, max bpc)
-    mutable cMutex hdrStateMutex;       ///< Guards stagedHdrState (decoder writes) and appliedHdrState
     uint32_t pendingDestroyHdrBlobId{}; ///< Previous blob ID to destroy on the next successful flip
     HdrStreamInfo stagedHdrState{};     ///< HDR state staged by SetHdrOutputState(); consumed by AppendHdrOutputState
 
+    // --- OSD over HDR ---
     // OSD-over-HDR commit policy (display thread only; see CommitRequest()). On bandwidth-limited GPUs the OSD
     // plane beside a 4K 10-bpc video plane forces a clock-bump modeset; no static cap predicts it, so it is
     // detected at runtime. Reset on Initialize() and every mode change.

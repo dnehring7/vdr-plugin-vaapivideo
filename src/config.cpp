@@ -129,6 +129,73 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
 }
 
 // ============================================================================
+// === HYPERION ===
+// ============================================================================
+
+[[nodiscard]] auto ParseHyperionServer(std::string_view server) -> std::optional<HyperionServerAddress> {
+    // Host names as resolvers take them; "_" for local names that break the DNS rule. Also a scope's interface name.
+    constexpr std::string_view kNameChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
+    if (server.empty() || server.size() >= CONFIG_HYPERION_SERVER_CAPACITY) {
+        return std::nullopt;
+    }
+    HyperionServerAddress address{.host = server, .port = CONFIG_HYPERION_PORT_DEFAULT};
+    bool ipv6 = false;
+    if (server.starts_with('[')) {
+        const size_t close = server.find(']');
+        const std::string_view rest = close == std::string_view::npos ? "" : server.substr(close + 1);
+        if (close == std::string_view::npos || (!rest.empty() && !rest.starts_with(':'))) {
+            return std::nullopt;
+        }
+        address.host = server.substr(1, close - 1);
+        if (!rest.empty()) {
+            address.port = rest.substr(1);
+        }
+        ipv6 = true;
+    } else if (const size_t colon = server.find(':'); colon != std::string_view::npos) {
+        // One colon separates the port; more make a bare IPv6 address, which takes the default port.
+        ipv6 = server.rfind(':') != colon;
+        if (!ipv6) {
+            address.host = server.substr(0, colon);
+            address.port = server.substr(colon + 1);
+        }
+    }
+
+    unsigned port = 0;
+    const char *const portEnd = std::to_address(address.port.end());
+    if (const auto [end, error] = std::from_chars(std::to_address(address.port.begin()), portEnd, port);
+        error != std::errc{} || end != portEnd || port == 0 || port > 65535) {
+        return std::nullopt;
+    }
+    if (!ipv6) {
+        return !address.host.empty() && address.host.find_first_not_of(kNameChars) == std::string_view::npos
+                   ? std::optional{address}
+                   : std::nullopt;
+    }
+    // An IPv6 literal, with an optional "%interface" scope (fe80::1%eth0).
+    const size_t scope = address.host.find('%');
+    if (scope != std::string_view::npos &&
+        (scope + 1 == address.host.size() ||
+         address.host.substr(scope + 1).find_first_not_of(kNameChars) != std::string_view::npos)) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 16> bytes{};
+    const std::string literal{address.host.substr(0, scope)};
+    return inet_pton(AF_INET6, literal.c_str(), bytes.data()) == 1 ? std::optional{address} : std::nullopt;
+}
+
+[[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string {
+    switch (pick.mode) {
+        case AmbientMode::Video:
+            return "video";
+        case AmbientMode::Off:
+            return "off";
+        case AmbientMode::Effect:
+            break;
+    }
+    return "effect " + pick.effect;
+}
+
+// ============================================================================
 // === MEDIA BOOKMARKS ===
 // ============================================================================
 
@@ -223,13 +290,6 @@ namespace {
                        mark);
 }
 
-[[nodiscard]] auto VaapiConfig::GetZoomLevelOfStop(int stop) const -> int {
-    if (stop < 1 || stop > CONFIG_ZOOM_PRESET_COUNT) {
-        return 0;
-    }
-    return zoomLevel.at(static_cast<size_t>(stop - 1)).load(std::memory_order_relaxed);
-}
-
 namespace {
 
 /// Guards VaapiConfig::hyperionServer: the setup menu writes it on the main thread, the Hyperion client reads it.
@@ -240,69 +300,6 @@ namespace {
 
 } // namespace
 
-[[nodiscard]] auto ParseHyperionServer(std::string_view server) -> std::optional<HyperionServerAddress> {
-    // Host names as resolvers take them; "_" for local names that break the DNS rule. Also a scope's interface name.
-    constexpr std::string_view kNameChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
-    if (server.empty() || server.size() >= CONFIG_HYPERION_SERVER_CAPACITY) {
-        return std::nullopt;
-    }
-    HyperionServerAddress address{.host = server, .port = CONFIG_HYPERION_PORT_DEFAULT};
-    bool ipv6 = false;
-    if (server.starts_with('[')) {
-        const size_t close = server.find(']');
-        const std::string_view rest = close == std::string_view::npos ? "" : server.substr(close + 1);
-        if (close == std::string_view::npos || (!rest.empty() && !rest.starts_with(':'))) {
-            return std::nullopt;
-        }
-        address.host = server.substr(1, close - 1);
-        if (!rest.empty()) {
-            address.port = rest.substr(1);
-        }
-        ipv6 = true;
-    } else if (const size_t colon = server.find(':'); colon != std::string_view::npos) {
-        // One colon separates the port; more make a bare IPv6 address, which takes the default port.
-        ipv6 = server.rfind(':') != colon;
-        if (!ipv6) {
-            address.host = server.substr(0, colon);
-            address.port = server.substr(colon + 1);
-        }
-    }
-
-    unsigned port = 0;
-    const char *const portEnd = std::to_address(address.port.end());
-    if (const auto [end, error] = std::from_chars(std::to_address(address.port.begin()), portEnd, port);
-        error != std::errc{} || end != portEnd || port == 0 || port > 65535) {
-        return std::nullopt;
-    }
-    if (!ipv6) {
-        return !address.host.empty() && address.host.find_first_not_of(kNameChars) == std::string_view::npos
-                   ? std::optional{address}
-                   : std::nullopt;
-    }
-    // An IPv6 literal, with an optional "%interface" scope (fe80::1%eth0).
-    const size_t scope = address.host.find('%');
-    if (scope != std::string_view::npos &&
-        (scope + 1 == address.host.size() ||
-         address.host.substr(scope + 1).find_first_not_of(kNameChars) != std::string_view::npos)) {
-        return std::nullopt;
-    }
-    std::array<uint8_t, 16> bytes{};
-    const std::string literal{address.host.substr(0, scope)};
-    return inet_pton(AF_INET6, literal.c_str(), bytes.data()) == 1 ? std::optional{address} : std::nullopt;
-}
-
-[[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string {
-    switch (pick.mode) {
-        case AmbientMode::Video:
-            return "video";
-        case AmbientMode::Off:
-            return "off";
-        case AmbientMode::Effect:
-            break;
-    }
-    return "effect " + pick.effect;
-}
-
 [[nodiscard]] auto VaapiConfig::GetAmbient() const -> AmbientSetting {
     const cMutexLock lock(&HyperionMutex());
     return ambient;
@@ -311,6 +308,23 @@ namespace {
 [[nodiscard]] auto VaapiConfig::GetHyperionEffects() const -> std::vector<std::string> {
     const cMutexLock lock(&HyperionMutex());
     return hyperionEffects;
+}
+
+[[nodiscard]] auto VaapiConfig::GetHyperionServer() const -> std::string {
+    const cMutexLock lock(&HyperionMutex());
+    return hyperionServer.empty() ? std::string{CONFIG_HYPERION_SERVER_DEFAULT} : hyperionServer;
+}
+
+[[nodiscard]] auto VaapiConfig::GetHyperionStatus() const -> HyperionStatus {
+    const cMutexLock lock(&HyperionMutex());
+    return hyperionStatus;
+}
+
+[[nodiscard]] auto VaapiConfig::GetZoomLevelOfStop(int stop) const -> int {
+    if (stop < 1 || stop > CONFIG_ZOOM_PRESET_COUNT) {
+        return 0;
+    }
+    return zoomLevel.at(static_cast<size_t>(stop - 1)).load(std::memory_order_relaxed);
 }
 
 auto VaapiConfig::SetAmbient(AmbientMode mode, std::string_view effect) -> void {
@@ -331,24 +345,6 @@ auto VaapiConfig::SetHyperionEffects(std::vector<std::string> effects) -> void {
     hyperionEffectsGeneration.fetch_add(1, std::memory_order_release);
 }
 
-[[nodiscard]] auto VaapiConfig::GetHyperionServer() const -> std::string {
-    const cMutexLock lock(&HyperionMutex());
-    return hyperionServer.empty() ? std::string{CONFIG_HYPERION_SERVER_DEFAULT} : hyperionServer;
-}
-
-[[nodiscard]] auto VaapiConfig::GetHyperionStatus() const -> HyperionStatus {
-    const cMutexLock lock(&HyperionMutex());
-    return hyperionStatus;
-}
-
-auto VaapiConfig::SetHyperionStatus(HyperionStatus status) -> void {
-    const cMutexLock lock(&HyperionMutex());
-    if (status != hyperionStatus) {
-        hyperionStatus = std::move(status);
-        hyperionStatusGeneration.fetch_add(1, std::memory_order_release);
-    }
-}
-
 [[nodiscard]] auto VaapiConfig::SetHyperionServer(std::string_view server) -> bool {
     if (server == CONFIG_HYPERION_SERVER_DEFAULT) {
         server = {};
@@ -361,6 +357,14 @@ auto VaapiConfig::SetHyperionStatus(HyperionStatus status) -> void {
         hyperionServerGeneration.fetch_add(1, std::memory_order_release);
     }
     return true;
+}
+
+auto VaapiConfig::SetHyperionStatus(HyperionStatus status) -> void {
+    const cMutexLock lock(&HyperionMutex());
+    if (status != hyperionStatus) {
+        hyperionStatus = std::move(status);
+        hyperionStatusGeneration.fetch_add(1, std::memory_order_release);
+    }
 }
 
 namespace {
@@ -417,7 +421,7 @@ auto RejectValue(const char *key, const char *value, std::string_view why) -> vo
     if (!position || *position < 0 || !uri || uri->empty()) [[unlikely]] {
         return std::nullopt;
     }
-    return MediaBookmark{.uri = std::move(*uri), .positionMs = *position};
+    return MediaBookmark{.positionMs = *position, .uri = std::move(*uri)};
 }
 
 /// Only VDR's canonical 0/1 encoding: anything else is a corrupt line, not an implicit false.

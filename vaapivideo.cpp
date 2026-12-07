@@ -1381,7 +1381,7 @@ auto cVaapiVideoPlugin::SVDRPCommand(const char *command, const char *option, in
         }
 
         // StartPlayback() expands a .m3u itself and keeps the origin URI for the bookmark.
-        switch (StartPlayback(PlaylistEntry{.uri = std::string{option}, .title = std::string{option}})) {
+        switch (StartPlayback(PlaylistEntry{.title = std::string{option}, .uri = std::string{option}})) {
             case StartPlaybackResult::Started:
                 replyCode = 900;
                 return cString::sprintf("Playing %s", option);

@@ -44,14 +44,15 @@ struct VideoStreamInfo;
 /// Shared VAAPI hardware context passed to the decoder and display subsystems.
 /// @ref caps is filled once per attach by ProbeGpuCaps().
 struct VaapiContext {
-    AVBufferRef *hwDeviceRef{}; ///< VAAPI hardware device (owned, freed via av_buffer_unref())
-    int drmFd{-1};              ///< DRM file descriptor (borrowed -- owned by cVaapiDevice)
     GpuCaps caps{};             ///< GPU decode + VPP capability snapshot (see caps.h)
+    int drmFd{-1};              ///< DRM file descriptor (borrowed -- owned by cVaapiDevice)
+    AVBufferRef *hwDeviceRef{}; ///< VAAPI hardware device (owned, freed via av_buffer_unref())
 };
 
 // ============================================================================
 // === DISPLAY MODE MATCHING ===
 // ============================================================================
+
 // The device owns the connector's mode inventory and the policy (this section); the display applies the
 // winner (cVaapiDisplay::RequestDisplayMode). Off unless the operator enables it (DISPLAY MODE SWITCHING
 // in config.h).
@@ -60,31 +61,16 @@ struct VaapiContext {
 /// Built once per attach by BuildModeCandidates(); indices stay valid for cVaapiDevice::connectorModes.
 struct DisplayModeCandidate {
     uint32_t height{};         ///< vdisplay (px)
-    uint32_t refreshMilliHz{}; ///< Exact rate from ModeRefreshMilliHz(); never the truncated vrefresh
-    bool preferred{};          ///< Mode carries DRM_MODE_TYPE_PREFERRED (the sink's native timing)
     uint16_t index{};          ///< Index into cVaapiDevice::connectorModes
+    bool preferred{};          ///< Mode carries DRM_MODE_TYPE_PREFERRED (the sink's native timing)
+    uint32_t refreshMilliHz{}; ///< Exact rate from ModeRefreshMilliHz(); never the truncated vrefresh
     uint32_t width{};          ///< hdisplay (px)
 };
 
-/// What the stream currently playing wants from the output.
-struct StreamModeRequest {
-    uint32_t height{}; ///< Coded frame height (px)
-    /// VPP *output* rate: the field rate when the chain deinterlaces, so 1080i25 arrives as 50000 and lands
-    /// on 50 Hz.
-    uint32_t rateMilliHz{};
-    uint32_t width{}; ///< Coded frame width (px)
-
-    /// Field-wise equality; the stability gate uses it to recognize an unchanged request.
-    [[nodiscard]] auto operator==(const StreamModeRequest &other) const noexcept -> bool = default;
-    /// False while any field is unknown; an unmatchable rate is published as 0.
-    [[nodiscard]] auto IsValid() const noexcept -> bool { return width > 0 && height > 0 && rateMilliHz > 0; }
-};
-
-/// Playback path a request came from; selects which of the three scope switches gates it.
-enum class PlaybackSource : uint8_t {
-    LiveTv = 0,      ///< Transfer Mode (cTransferControl)
-    Replay = 1,      ///< Recording replay (cDvbPlayer)
-    MediaPlayer = 2, ///< The plugin's own mediaplayer
+/// Outcome of SelectDisplayMode(): an index into the candidate list plus a human rationale.
+struct DisplayModeMatch {
+    int index{-1};      ///< Candidate index; < 0 means "no usable candidate, keep the current mode"
+    std::string reason; ///< One-line explanation for the decision log / SVDRP MODE
 };
 
 /// Snapshot of the mode-switching policy, taken from vaapiConfig per evaluation so none sees a half-applied
@@ -99,10 +85,25 @@ struct DisplayModePolicy {
     uint32_t minHeight{};             ///< Floor for the resolution search
 };
 
-/// Outcome of SelectDisplayMode(): an index into the candidate list plus a human rationale.
-struct DisplayModeMatch {
-    int index{-1};      ///< Candidate index; < 0 means "no usable candidate, keep the current mode"
-    std::string reason; ///< One-line explanation for the decision log / SVDRP MODE
+/// Playback path a request came from; selects which of the three scope switches gates it.
+enum class PlaybackSource : uint8_t {
+    LiveTv = 0,      ///< Transfer Mode (cTransferControl)
+    Replay = 1,      ///< Recording replay (cDvbPlayer)
+    MediaPlayer = 2, ///< The plugin's own mediaplayer
+};
+
+/// What the stream currently playing wants from the output.
+struct StreamModeRequest {
+    uint32_t height{}; ///< Coded frame height (px)
+    /// VPP *output* rate: the field rate when the chain deinterlaces, so 1080i25 arrives as 50000 and lands
+    /// on 50 Hz.
+    uint32_t rateMilliHz{};
+    uint32_t width{}; ///< Coded frame width (px)
+
+    /// Field-wise equality; the stability gate uses it to recognize an unchanged request.
+    [[nodiscard]] auto operator==(const StreamModeRequest &other) const noexcept -> bool = default;
+    /// False while any field is unknown; an unmatchable rate is published as 0.
+    [[nodiscard]] auto IsValid() const noexcept -> bool { return width > 0 && height > 0 && rateMilliHz > 0; }
 };
 
 /// Digest a connector's raw mode list into the matchable subset.
@@ -494,123 +495,167 @@ class cVaapiDevice : public cDevice {
     auto DisarmStartTrace() noexcept -> void; ///< Drop pending milestones (pmNone, detach).
 
     // ========================================================================
-    // === STATE ===
+    // === SYNCHRONIZATION ===
+    // ========================================================================
+    // ========================================================================
+    cMutex audioVolumeMutex; ///< Orders SetVolumeDevice() against attach publication
+    /// Serializes the display-mode debounce state and the connector mode lists: EvaluateDisplayMode() is
+    /// reached from the decode, player and main threads, SVDRP MODE from its own.
+    mutable cMutex displayModeMutex;
+
+    // ========================================================================
+    // === HARDWARE ===
     // ========================================================================
     drmModeModeInfo activeMode{}; ///< Selected DRM display mode
-    /// Mode chosen at attach; the mode matcher's fallback and the target of ResetDisplayModeToDefault().
-    drmModeModeInfo defaultMode{};
+    uint32_t connectorId{};       ///< DRM connector ID
     /// Full mode list of the selected connector, captured by the attach scan and not re-enumerated while
     /// attached: a fresh drmModeGetConnector() forces DDC and costs 100-500 ms per port (seconds on a
     /// CEC-standby sink).
     std::vector<drmModeModeInfo> connectorModes;
-    std::vector<DisplayModeCandidate> modeCandidates;      ///< connectorModes digested for matching
-    std::atomic<AVCodecID> audioCodecId{AV_CODEC_ID_NONE}; ///< Active audio codec
-    std::string audioDevice;                               ///< ALSA device name
-    std::unique_ptr<cAudioProcessor> audioProcessor;       ///< Threaded ALSA renderer
-    cMutex audioVolumeMutex;                               ///< Orders SetVolumeDevice() against attach publication
-    /// Last SetVolumeDevice() value; outlives a DETA so the next attach's fresh renderer starts at it.
-    std::atomic<int> audioVolume{255};
-    uint32_t connectorId{};    ///< DRM connector ID
     std::string connectorName; ///< Selected connector: -c or auto-latched; empty = auto
     /// connectorName came from -c (sticky); an auto-latched name is cleared by DetachHardware() so the next
     /// attach re-selects.
     bool connectorUserSupplied{false};
-    uint32_t crtcId{};                      ///< DRM CRTC ID
-    std::unique_ptr<cVaapiDecoder> decoder; ///< Threaded VAAPI decoder
-    std::unique_ptr<cVaapiDisplay> display; ///< DRM page-flip display manager
-    int drmFd{-1};                          ///< DRM primary node fd
-    std::string drmPath;                    ///< DRM primary device path
-    /// Ambient-light sender (hyperion.h); reads the display, so DestroySubsystems() stops it first.
-    std::unique_ptr<cHyperionClient> hyperion;
-    std::atomic<int> initState{0}; ///< 0=detached, 1=pending, 2=ready
+    uint32_t crtcId{}; ///< DRM CRTC ID
+    /// Mode chosen at attach; the mode matcher's fallback and the target of ResetDisplayModeToDefault().
+    drmModeModeInfo defaultMode{};
+    int drmFd{-1};                                    ///< DRM primary node fd
+    std::string drmPath;                              ///< DRM primary device path
+    std::vector<DisplayModeCandidate> modeCandidates; ///< connectorModes digested for matching
+    VaapiContext vaapi{};                             ///< Shared VAAPI context
+
+    // ========================================================================
+    // === ATTACH STATE ===
+    // ========================================================================
     /// True from a hardware-releasing SetPlayMode(pmExtern) to the next SetPlayMode(), which then re-attaches.
     std::atomic<bool> externActive{false};
+    std::atomic<int> initState{0};            ///< 0=detached, 1=pending, 2=ready
     std::atomic<bool> startupComplete{false}; ///< Gates deferred-attach against --detached
-    std::atomic<bool> liveMode{false};        ///< True in Transfer Mode (live TV)
-    /// Turns HandleAudioTrackChange() off while the mediaplayer owns audio (its track switches go through
-    /// cVaapiPlayer::SetAudioTrack).
-    std::atomic<bool> mediaPlayerAudioActive{false};
+
+    // ========================================================================
+    // === OSD SIZE ===
+    // ========================================================================
     int osdHeight{}; ///< Cached display height (px)
-    int osdWidth{};  ///< Cached display width (px)
     /// Display mode generation of the osdWidth/osdHeight cache; a mismatch invalidates it, so VDR's 1 Hz
     /// UpdateOsdSize() poll sees the new size after a modeset.
     uint64_t osdModeGeneration{};
-    /// Attaches VDR's transfer player at the channel switch instead of on the next main-loop pass
-    /// (cVaapiSwitchAttacher in device.cpp). Created in the ctor, unregistered first thing in the dtor.
-    std::unique_ptr<cStatus> switchAttacher;
-    /// DVD subpicture decoder (subtitle.h); draws through the OSD provider like any OSD. Created in the ctor so
-    /// players on any thread share one instance without a creation race.
-    std::unique_ptr<cVaapiSpuDecoder> spuDecoder;
+    int osdWidth{}; ///< Cached display width (px)
 
-    // --- Display mode switching (plain members guarded by displayModeMutex) ---
-    /// Serializes the debounce state below (and the connector mode lists above): EvaluateDisplayMode() is
-    /// reached from the decode, player and main threads, SVDRP MODE from its own.
-    mutable cMutex displayModeMutex;
-    StreamModeRequest modeCandidate{}; ///< Format currently accumulating toward the stability gate
-    uint64_t modeCandidateSinceMs{};   ///< When modeCandidate was first observed (0 = none pending)
-    /// When modeCandidate is due (stability window end, or a throttled switch's cooldown boundary); 0 = nothing
-    /// armed. Atomic because PollPendingDisplayMode() runs every decode-loop iteration, and the common
-    /// no-candidate case must not cost a mutex acquisition.
-    std::atomic<uint64_t> modeCandidateDueMs{0};
-    /// Wall clock at which an idle output on a non-default mode is handed back to defaultMode; 0 = disarmed.
-    /// Covers playback ending into a source that decodes nothing (radio, scrambled, no free tuner), where no
-    /// format is published to drive the restore.
-    std::atomic<uint64_t> modeIdleRestoreDueMs{0};
-    uint64_t lastModeChangeMs{};     ///< Wall clock of the last applied change; enforces the minimum interval
-    StreamModeRequest lastRequest{}; ///< Most recently published format; replayed by ReevaluateDisplayMode()
-    PlaybackSource lastRequestSource{PlaybackSource::LiveTv}; ///< Source that published lastRequest
-    std::atomic<uint32_t> mediaStereo3d{0}; ///< 3D layout the open mediaplayer file declares (DRM_MODE_FLAG_3D_*)
-    std::atomic<AVCodecID> audioCodecCandidate{AV_CODEC_ID_NONE}; ///< Pending 2-of-2 audio codec confirm
-    std::atomic<int> audioCodecCandidateCount{0};                 ///< Confirmation count for audioCodecCandidate
-    /// AAC-LATM fallback window for DetectAudioCodec() (see DEVICE_AUDIO_DETECT_WINDOW_BYTES). Owned by the
-    /// PlayAudio feed thread; reset paths invalidate it through audioDetectGen instead of touching it.
-    std::vector<uint8_t> audioDetectBuffer;
-    /// The 1-of-2 candidate PES, held until its codec confirms and then fed ahead of the confirming PES, so
-    /// detection costs no audio. Feed-thread-owned; invalidated through audioDetectGen.
-    std::vector<uint8_t> audioHeldPayload;
-    int64_t audioHeldPts{AV_NOPTS_VALUE}; ///< PTS of audioHeldPayload
-    /// Detection runs against a FRESH stream: set by SetPlayMode(); cleared by the first codec confirm, an
-    /// in-session track change or Clear(), and a sink-forced re-detect. Nothing stale precedes a fresh stream's
-    /// first PES, so PlayAudio() may confirm a chained detection from one payload and hold the 1-of-2 candidate.
-    /// In-session the first PES may still be the OLD PID's: full 2-of-2 across payloads, candidate dropped.
-    std::atomic<bool> audioFreshStart{false};
-    /// This stream has delivered an audio PES. A track hook before it is the stream's initial track assignment
-    /// (the fresh-start fast paths survive); any later hook is an in-session switch, even one inside the
-    /// detection window, which a "codec already confirmed" test would miss.
-    std::atomic<bool> audioPesSeen{false};
+    // ========================================================================
+    // === AUDIO ===
+    // ========================================================================
+    std::atomic<AVCodecID> audioCodecId{AV_CODEC_ID_NONE}; ///< Active audio codec
+    std::string audioDevice;                               ///< ALSA device name
+    /// Last SetVolumeDevice() value; outlives a DETA so the next attach's fresh renderer starts at it.
+    std::atomic<int> audioVolume{255};
+    /// Turns HandleAudioTrackChange() off while the mediaplayer owns audio (its track switches go through
+    /// cVaapiPlayer::SetAudioTrack).
+    std::atomic<bool> mediaPlayerAudioActive{false};
+    /// What TogglePassthrough() turns back on: the mode it last left.
+    std::atomic<PassthroughMode> passthroughResumeMode{PassthroughMode::Auto};
+
+    // ========================================================================
+    // === AUDIO CODEC DETECTION ===
+    // ========================================================================
     /// Deadline (walltime ms, 0 = inactive) until which PlayAudio() drops non-private_stream_1 audio PES. Armed
     /// by the dolby-ENTRY hook, which VDR fires BEFORE assigning currentAudioTrack: until then PlayTs() still
     /// routes the OLD PID, whose decisive PES would win the codec vote for the codec being left. Cleared by the
     /// first private_stream_1 PES or the deadline, so an unusual mux costs a hiccup, not the audio.
     std::atomic<uint64_t> audioAwaitDolbyUntilMs{0};
-    uint32_t audioDetectGenSeen{}; ///< PlayAudio's last-seen audioDetectGen; a mismatch clears the window
+    std::atomic<AVCodecID> audioCodecCandidate{AV_CODEC_ID_NONE}; ///< Pending 2-of-2 audio codec confirm
+    std::atomic<int> audioCodecCandidateCount{0};                 ///< Confirmation count for audioCodecCandidate
+    /// AAC-LATM fallback window for DetectAudioCodec() (see DEVICE_AUDIO_DETECT_WINDOW_BYTES). Owned by the
+    /// PlayAudio feed thread; reset paths invalidate it through audioDetectGen instead of touching it.
+    std::vector<uint8_t> audioDetectBuffer;
     /// Bumped by ResetAudioCodecState() to invalidate the window across threads without racing the vector.
     std::atomic<uint32_t> audioDetectGen{0};
-    std::atomic<unsigned> clearsSinceLog{0};  ///< Clear()s coalesced since the last burst log
-    std::atomic<uint64_t> lastClearLogMs{0};  ///< Walltime of the last Clear() diagnostic log (rate-limit)
-    std::atomic<uint64_t> lastClearMs{0};     ///< Last Clear() timestamp (diagnostic)
-    eTrackType lastHandledAudioTrack{ttNone}; ///< Track of the last handled hook; dedups PMT-churn repeats
-    uint16_t lastHandledAudioPid{};           ///< PID of the last handled hook; dedups PMT-churn repeats
+    uint32_t audioDetectGenSeen{}; ///< PlayAudio's last-seen audioDetectGen; a mismatch clears the window
+    /// Detection runs against a FRESH stream: set by SetPlayMode(); cleared by the first codec confirm, an
+    /// in-session track change or Clear(), and a sink-forced re-detect. Nothing stale precedes a fresh stream's
+    /// first PES, so PlayAudio() may confirm a chained detection from one payload and hold the 1-of-2 candidate.
+    /// In-session the first PES may still be the OLD PID's: full 2-of-2 across payloads, candidate dropped.
+    std::atomic<bool> audioFreshStart{false};
+    /// The 1-of-2 candidate PES, held until its codec confirms and then fed ahead of the confirming PES, so
+    /// detection costs no audio. Feed-thread-owned; invalidated through audioDetectGen.
+    std::vector<uint8_t> audioHeldPayload;
+    int64_t audioHeldPts{AV_NOPTS_VALUE}; ///< PTS of audioHeldPayload
+    /// This stream has delivered an audio PES. A track hook before it is the stream's initial track assignment
+    /// (the fresh-start fast paths survive); any later hook is an in-session switch, even one inside the
+    /// detection window, which a "codec already confirmed" test would miss.
+    std::atomic<bool> audioPesSeen{false};
     bool dolbyEntryUnresolved{false};         ///< Last hook was a dolby entry that found no dolby track registered
-    std::atomic<bool> paused{false};          ///< True while frozen via Freeze()
-    /// What TogglePassthrough() turns back on: the mode it last left.
-    std::atomic<PassthroughMode> passthroughResumeMode{PassthroughMode::Auto};
+    uint16_t lastHandledAudioPid{};           ///< PID of the last handled hook; dedups PMT-churn repeats
+    eTrackType lastHandledAudioTrack{ttNone}; ///< Track of the last handled hook; dedups PMT-churn repeats
+    /// Last confirmed audio codec; survives Clear() so a same-codec re-detect after a scrub seek logs nothing
+    std::atomic<AVCodecID> previousAudioCodec{AV_CODEC_ID_NONE};
+
+    // ========================================================================
+    // === DISPLAY MODE SWITCHING ===
+    // ========================================================================
+    // The plain members are guarded by displayModeMutex.
+    uint64_t lastModeChangeMs{};     ///< Wall clock of the last applied change; enforces the minimum interval
+    StreamModeRequest lastRequest{}; ///< Most recently published format; replayed by ReevaluateDisplayMode()
+    PlaybackSource lastRequestSource{PlaybackSource::LiveTv}; ///< Source that published lastRequest
+    std::atomic<uint32_t> mediaStereo3d{0}; ///< 3D layout the open mediaplayer file declares (DRM_MODE_FLAG_3D_*)
+    StreamModeRequest modeCandidate{};      ///< Format currently accumulating toward the stability gate
+    /// When modeCandidate is due (stability window end, or a throttled switch's cooldown boundary); 0 = nothing
+    /// armed. Atomic because PollPendingDisplayMode() runs every decode-loop iteration, and the common
+    /// no-candidate case must not cost a mutex acquisition.
+    std::atomic<uint64_t> modeCandidateDueMs{0};
+    uint64_t modeCandidateSinceMs{}; ///< When modeCandidate was first observed (0 = none pending)
+    /// Wall clock at which an idle output on a non-default mode is handed back to defaultMode; 0 = disarmed.
+    /// Covers playback ending into a source that decodes nothing (radio, scrambled, no free tuner), where no
+    /// format is published to drive the restore.
+    std::atomic<uint64_t> modeIdleRestoreDueMs{0};
+
+    // ========================================================================
+    // === PLAYBACK ===
+    // ========================================================================
+    std::atomic<unsigned> clearsSinceLog{0}; ///< Clear()s coalesced since the last burst log
 #if APIVERSNUM >= 30014
     /// DrainDevice() cycle: 0 = none, DEVICE_EOS_DRAIN_REPORTED = requested and drained, else cTimeMs::Now() of
     /// the request. One RequestEosDrain() per cycle; Clear() and SetPlayMode() cancel it. One atomic, so no
     /// thread sees a torn request/start pair.
     std::atomic<uint64_t> eosDrainSinceMs{0};
 #endif
-    /// Last confirmed audio codec; survives Clear() so a same-codec re-detect after a scrub seek logs nothing
-    std::atomic<AVCodecID> previousAudioCodec{AV_CODEC_ID_NONE};
     /// One-shot (PlayVideo feed thread; reset on mode changes): a live stream's first keyframe AU is released as
     /// soon as its last PES chunk lands, instead of waiting for the next picture's start code. See PlayVideo().
     std::atomic<bool> firstAuReleasePending{false};
+    std::atomic<uint64_t> lastClearLogMs{0}; ///< Walltime of the last Clear() diagnostic log (rate-limit)
+    std::atomic<uint64_t> lastClearMs{0};    ///< Last Clear() timestamp (diagnostic)
+#if APIVERSNUM < 30014
+    /// PTS of the last replay audio PES queued, 90 kHz. At EOF cDvbPlayer re-pushes the last PES; decoding the
+    /// repeats keeps the DAC clock alive, so radio replay never hits VDR's StuckAtEof, while dropping an exact
+    /// repeat lets the clock stall. Reset via ResetReplayAudioEofBaseline() on every replay-audio timeline
+    /// break. From API 30014 on Drain() plays the tail out and nothing is re-pushed.
+    std::atomic<int64_t> lastReplayAudioPts{AV_NOPTS_VALUE};
+#endif
+    std::atomic<bool> liveMode{false}; ///< True in Transfer Mode (live TV)
+    std::atomic<bool> paused{false};   ///< True while frozen via Freeze()
+    /// PTS of the last step PlayTrickAudio() let through, 90 kHz; AV_NOPTS_VALUE = none. The audio-only replay's
+    /// trick STC (read only while trickSpeed != 0) and the pacing hold's previous-step reference. Reset by
+    /// Clear(), TrickSpeed(), SetPlayMode(pmNone) and DetachHardware().
+    std::atomic<int64_t> trickAudioPts{AV_NOPTS_VALUE};
+    std::atomic<int> trickSpeed{0};                        ///< VDR trick speed; 0 = normal
+    std::atomic<AVCodecID> videoCodecId{AV_CODEC_ID_NONE}; ///< Active video codec
+
+    // ========================================================================
+    // === STREAM-START TRACE ===
+    // ========================================================================
     /// Stream-start trace: device-side milestones; decoder / audio / display are armed with the same epoch.
     StreamStartTrace startTrace;
     /// Video PES since Arm: how deep into a GOP the switch landed (the first keyframe PES is the N-th).
     /// Counted only while that milestone is pending, so steady state pays nothing.
     std::atomic<uint32_t> traceVideoPesCount{0};
+
+    // ========================================================================
+    // === BLACK FRAMES AND NO-VIDEO SCREENS ===
+    // ========================================================================
+    /// Encrypted-notice grace deadline (cTimeMs::Now() clock; 0 = disarmed), armed by SetPlayMode(). ONE word on
+    /// purpose: the decoder tick outlives play modes, so it disarms/claims by CAS against the deadline it saw. A
+    /// concurrent re-arm stores a strictly later value an expired observation never matches, so a fresh arm is
+    /// never canceled (see PollEncryptedNotice()).
+    std::atomic<uint64_t> encryptedDeadlineMs{0};
     bool inStillPicture{false};                 ///< Re-entry guard for cDevice::StillPicture
     std::atomic<bool> radioBlackPending{false}; ///< Awaiting radio-only channel detection
     cTimeMs radioBlackTimer;                    ///< Radio-mode detection timeout
@@ -619,27 +664,23 @@ class cVaapiDevice : public cDevice {
     std::atomic<bool> radioSplashActive{false}; ///< A refreshable radio (no-video) splash is on screen
     /// EPG id last queued into the radio splash; top-of-range sentinels = empty/dirty
     std::atomic<uint32_t> radioSplashEventId{0};
-
     cTimeMs radioSplashPoll; ///< Next EPG re-check; touched only on the decoder tick thread (PollRadioSplash)
-    /// Encrypted-notice grace deadline (cTimeMs::Now() clock; 0 = disarmed), armed by SetPlayMode(). ONE word on
-    /// purpose: the decoder tick outlives play modes, so it disarms/claims by CAS against the deadline it saw. A
-    /// concurrent re-arm stores a strictly later value an expired observation never matches, so a fresh arm is
-    /// never canceled (see PollEncryptedNotice()).
-    std::atomic<uint64_t> encryptedDeadlineMs{0};
-#if APIVERSNUM < 30014
-    /// PTS of the last replay audio PES queued, 90 kHz. At EOF cDvbPlayer re-pushes the last PES; decoding the
-    /// repeats keeps the DAC clock alive, so radio replay never hits VDR's StuckAtEof, while dropping an exact
-    /// repeat lets the clock stall. Reset via ResetReplayAudioEofBaseline() on every replay-audio timeline
-    /// break. From API 30014 on Drain() plays the tail out and nothing is re-pushed.
-    std::atomic<int64_t> lastReplayAudioPts{AV_NOPTS_VALUE};
-#endif
-    /// PTS of the last step PlayTrickAudio() let through, 90 kHz; AV_NOPTS_VALUE = none. The audio-only replay's
-    /// trick STC (read only while trickSpeed != 0) and the pacing hold's previous-step reference. Reset by
-    /// Clear(), TrickSpeed(), SetPlayMode(pmNone) and DetachHardware().
-    std::atomic<int64_t> trickAudioPts{AV_NOPTS_VALUE};
-    std::atomic<int> trickSpeed{0};                        ///< VDR trick speed; 0 = normal
-    VaapiContext vaapi{};                                  ///< Shared VAAPI context
-    std::atomic<AVCodecID> videoCodecId{AV_CODEC_ID_NONE}; ///< Active video codec
+
+    // ========================================================================
+    // === SUBSYSTEMS ===
+    // ========================================================================
+    // Declared last, so the members they use outlive them.
+    std::unique_ptr<cAudioProcessor> audioProcessor; ///< Threaded ALSA renderer
+    std::unique_ptr<cVaapiDecoder> decoder;          ///< Threaded VAAPI decoder
+    std::unique_ptr<cVaapiDisplay> display;          ///< DRM page-flip display manager
+    /// Ambient-light sender (hyperion.h); reads the display, so DestroySubsystems() stops it first.
+    std::unique_ptr<cHyperionClient> hyperion;
+    /// DVD subpicture decoder (subtitle.h); draws through the OSD provider like any OSD. Created in the ctor so
+    /// players on any thread share one instance without a creation race.
+    std::unique_ptr<cVaapiSpuDecoder> spuDecoder;
+    /// Attaches VDR's transfer player at the channel switch instead of on the next main-loop pass
+    /// (cVaapiSwitchAttacher in device.cpp). Created in the ctor, unregistered first thing in the dtor.
+    std::unique_ptr<cStatus> switchAttacher;
 };
 
 #endif // VDR_VAAPIVIDEO_DEVICE_H

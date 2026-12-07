@@ -95,14 +95,14 @@ thread_local cVaapiDisplay *dispatchDisplay{};
 constexpr size_t DISPLAY_PRERENDER_CAPACITY = 8;
 
 // --- Page flip ---
-/// BeginStreamSwitch()'s flip wait: tolerates one missed flip. In VSyncs, as one flip takes 41.7 ms at 23.976 Hz.
-constexpr uint32_t DISPLAY_PAGE_FLIP_TIMEOUT_VSYNCS = 2;
-/// Stuck-flip watchdog: force-clear isFlipPending if the kernel swallows the page-flip event.
-constexpr uint64_t DISPLAY_PAGE_FLIP_STUCK_MS = 200;
-constexpr int DISPLAY_DRAIN_ITERATION_LIMIT = 10; ///< Bound on the residual DRM event drain in Shutdown()
+constexpr int DISPLAY_ATOMIC_FAILURE_LOG_INTERVAL_MS = 1000; ///< Commit-failure log rate limit (retry path ~200 Hz)
+constexpr int DISPLAY_DRAIN_ITERATION_LIMIT = 10;            ///< Bound on the residual DRM event drain in Shutdown()
 /// Every page-flip commit: nonblocking, with the event the display thread waits for.
 constexpr uint32_t DISPLAY_PAGE_FLIP_COMMIT_FLAGS = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
-constexpr int DISPLAY_ATOMIC_FAILURE_LOG_INTERVAL_MS = 1000; ///< Commit-failure log rate limit (retry path ~200 Hz)
+/// Stuck-flip watchdog: force-clear isFlipPending if the kernel swallows the page-flip event.
+constexpr uint64_t DISPLAY_PAGE_FLIP_STUCK_MS = 200;
+/// BeginStreamSwitch()'s flip wait: tolerates one missed flip. In VSyncs, as one flip takes 41.7 ms at 23.976 Hz.
+constexpr uint32_t DISPLAY_PAGE_FLIP_TIMEOUT_VSYNCS = 2;
 
 // --- Runtime mode change ---
 /// Watchdog on awaitingResizedFb: past it the video plane shows again even without an fb of the new size,
@@ -1309,7 +1309,7 @@ namespace {
                     const char *enumName = prop->enums[e].name;
                     if (std::strcmp(enumName, "ITU-R BT.709 YCbCr") == 0) {
                         tempProps.colorEncodingBt709 = prop->enums[e].value;
-                        tempProps.colorEncodingValid = true;
+                        tempProps.colorEncodingBt709Valid = true;
                     } else if (std::strcmp(enumName, "ITU-R BT.2020 YCbCr") == 0) {
                         tempProps.colorEncodingBt2020 = prop->enums[e].value;
                         tempProps.colorEncodingBt2020Valid = true;
@@ -1317,7 +1317,7 @@ namespace {
                 }
                 dsyslog("vaapivideo/display: plane %u COLOR_ENCODING prop=%u bt709=%lu(%s) bt2020=%lu(%s)",
                         plane->plane_id, tempProps.colorEncoding, (unsigned long)tempProps.colorEncodingBt709,
-                        tempProps.colorEncodingValid ? "yes" : "no", (unsigned long)tempProps.colorEncodingBt2020,
+                        tempProps.colorEncodingBt709Valid ? "yes" : "no", (unsigned long)tempProps.colorEncodingBt2020,
                         tempProps.colorEncodingBt2020Valid ? "yes" : "no");
             } else if (std::strcmp(name, "COLOR_RANGE") == 0) {
                 tempProps.colorRange = prop->prop_id;
@@ -1354,7 +1354,7 @@ namespace {
 
         if (preferHdrCapable) {
             const bool hdrCapable =
-                tempProps.supportsP010 && tempProps.colorEncodingValid && tempProps.colorEncodingBt2020Valid;
+                tempProps.supportsP010 && tempProps.colorEncodingBt709Valid && tempProps.colorEncodingBt2020Valid;
             if (!hdrCapable) {
                 if (fallbackPlaneId == 0) {
                     fallbackPlaneId = plane->plane_id;
@@ -1387,7 +1387,7 @@ namespace {
                 "colorRange=%u(limitedFound=%d) supportsP010=%d",
                 planeId, props.fbId, props.crtcId, props.srcX, props.srcY, props.srcW, props.srcH, props.crtcX,
                 props.crtcY, props.crtcW, props.crtcH, props.zpos, props.pixelBlendMode, props.colorEncoding,
-                props.colorEncodingValid ? 1 : 0, props.colorEncodingBt2020Valid ? 1 : 0, props.colorRange,
+                props.colorEncodingBt709Valid ? 1 : 0, props.colorEncodingBt2020Valid ? 1 : 0, props.colorRange,
                 props.colorRangeValid ? 1 : 0, props.supportsP010 ? 1 : 0);
         return true;
     }
@@ -1524,7 +1524,7 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     }
     // P010 and COLOR_ENCODING flags come from BindDrmPlane(NV12).
     displayCaps.planeSupportsP010 = (videoPlaneId != 0) && videoProps.supportsP010;
-    displayCaps.planeColorEncodingValid = videoProps.colorEncodingValid;
+    displayCaps.planeColorEncodingBt709 = videoProps.colorEncodingBt709Valid;
     displayCaps.planeColorEncodingBt2020 = videoProps.colorEncodingBt2020Valid;
     displayCaps.hasHdrOutputMetadata = (hdrProps.hdrOutputMetadata != 0);
     displayCaps.hasColorspaceEnum = hdrProps.colorspaceValid;
@@ -2343,7 +2343,7 @@ namespace {
     const uint64_t stagedSrcW = static_cast<uint64_t>(planeW) << 16;
     const uint64_t stagedSrcH = static_cast<uint64_t>(planeH) << 16;
     if (!hidden) [[likely]] {
-        if (videoProps.colorEncodingValid && stagedColorEncoding != lastVideoColorEncoding) {
+        if (videoProps.colorEncodingBt709Valid && stagedColorEncoding != lastVideoColorEncoding) {
             req.AddProperty(videoPlaneId, videoProps.colorEncoding, stagedColorEncoding);
         }
         if (videoProps.colorRangeValid && videoProps.colorRangeLimited != lastVideoColorRange) {

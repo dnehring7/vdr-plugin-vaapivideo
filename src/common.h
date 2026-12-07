@@ -14,6 +14,7 @@
 // ============================================================================
 // === C++ STANDARD LIBRARY ===
 // ============================================================================
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -25,6 +26,7 @@
 // ============================================================================
 // === DRM/KMS ===
 // ============================================================================
+
 #include <libdrm/drm_mode.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -136,11 +138,11 @@ enum class StreamHdrKind : uint8_t {
 /// `mastering*` / `contentLight*` fields are meaningless. Missing metadata (common for HLG) is fine: the
 /// infoframe then carries zeros, which HDMI 2.1 section 7.6.1 defines as "unknown".
 struct HdrStreamInfo {
-    StreamHdrKind kind{StreamHdrKind::Sdr}; ///< Classification result
-    bool hasMasteringDisplay{};             ///< True iff AV_FRAME_DATA_MASTERING_DISPLAY_METADATA was present
-    bool hasContentLight{};                 ///< True iff AV_FRAME_DATA_CONTENT_LIGHT_LEVEL was present
-    AVMasteringDisplayMetadata mastering{}; ///< Display primaries + luminance; valid iff hasMasteringDisplay
     AVContentLightMetadata contentLight{};  ///< MaxCLL / MaxFALL; valid iff hasContentLight
+    bool hasContentLight{};                 ///< True iff AV_FRAME_DATA_CONTENT_LIGHT_LEVEL was present
+    bool hasMasteringDisplay{};             ///< True iff AV_FRAME_DATA_MASTERING_DISPLAY_METADATA was present
+    StreamHdrKind kind{StreamHdrKind::Sdr}; ///< Classification result
+    AVMasteringDisplayMetadata mastering{}; ///< Display primaries + luminance; valid iff hasMasteringDisplay
 };
 
 /// Log name for a StreamHdrKind.
@@ -353,6 +355,7 @@ struct AspectRatio {
 // ============================================================================
 // === FFMPEG UTILITIES ===
 // ============================================================================
+
 /// Convert an FFmpeg AVERROR code to a human-readable error string. The returned temporary's .data() lives
 /// to the end of the full expression: esyslog("failed: %s", AvErr(ret).data());
 [[nodiscard]] inline auto AvErr(int errnum) noexcept -> std::array<char, AV_ERROR_MAX_STRING_SIZE> {
@@ -360,11 +363,13 @@ struct AspectRatio {
     av_make_error_string(buf.data(), buf.size(), errnum);
     return buf;
 }
+
 /// The AVHWFramesContext a hw_frames_ctx carries. The one home of FFmpeg's documented cast of AVBufferRef::data.
 [[nodiscard]] inline auto HwFramesContextOf(const AVBufferRef *ref) noexcept -> AVHWFramesContext * {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) -- FFmpeg ABI
     return reinterpret_cast<AVHWFramesContext *>(ref->data);
 }
+
 /// Copy @p data into @p staging followed by AV_INPUT_BUFFER_PADDING_SIZE zero bytes, as av_parser_parse2()
 /// requires. A parser reads past the end of its input (ff_combine_frame() copies a frame's end plus the padding),
 /// and a PES payload may end where the player's heap block ends: the dvd plugin allocates each PES separately.
@@ -376,6 +381,7 @@ struct AspectRatio {
     std::ranges::fill(std::span{staging}.subspan(data.size()), uint8_t{0});
     return std::span{staging}.first(data.size());
 }
+
 /// Deinterlace verdict for a decoded frame; single source of truth.
 ///
 /// @p streamInterlaced is a positive sequence/container hint (MPEG-2 progressive_sequence, or the container

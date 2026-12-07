@@ -88,52 +88,43 @@ namespace {
 /// ALSA ring size, a floor (ALSA may negotiate slightly larger). An upper bound, not the running level: a 1x feed
 /// keeps the ring at AUDIO_ALSA_START_MS (AVSYNC.md "Ring cushion").
 constexpr int AUDIO_ALSA_BUFFER_MS = 800;
-
+/// Consecutive full-ring waits (about 2 s of slices) before -EAGAIN falls into the write-error recovery tiers. A
+/// running DAC frees ring space every slice, so only a sink that stopped draining without erroring reaches this.
+constexpr int AUDIO_ALSA_EAGAIN_WAIT_LIMIT = 400;
+constexpr int AUDIO_ALSA_EAGAIN_WAIT_MS = 5; ///< snd_pcm_wait() slice taken while the ring has no room
+constexpr int AUDIO_ALSA_ERROR_LIMIT = 5;    ///< Consecutive snd_pcm_writei failures before device reopen
+/// Sample format of every ALSA open; WriteToAlsa() reinterprets the bytes as int16_t.
+constexpr snd_pcm_format_t AUDIO_ALSA_FORMAT = SND_PCM_FORMAT_S16_LE;
 /// Ring fill the DAC starts at = the cushion the stream keeps for good (the 1x feed never grows it back). It must
 /// clear one audio PES period plus arrival jitter -- DVB packs up to 192 ms of MP2 or 160 ms of AC-3 per PES -- or
 /// the level grazes zero every PES cycle and any late payload is an audible xrun. 300 ms leaves ~100 ms margin at
 /// ~150 ms more audible-start and A/V-lock latency (AVSYNC.md "Ring cushion").
 constexpr int AUDIO_ALSA_START_MS = 300;
 static_assert(AUDIO_ALSA_START_MS < AUDIO_ALSA_BUFFER_MS, "the ring must hold the start cushion plus write headroom");
-
-constexpr int AUDIO_ALSA_ERROR_LIMIT = 5; ///< Consecutive snd_pcm_writei failures before device reopen
-
-constexpr int AUDIO_ALSA_EAGAIN_WAIT_MS = 5; ///< snd_pcm_wait() slice taken while the ring has no room
-/// Consecutive full-ring waits (about 2 s of slices) before -EAGAIN falls into the write-error recovery tiers. A
-/// running DAC frees ring space every slice, so only a sink that stopped draining without erroring reaches this.
-constexpr int AUDIO_ALSA_EAGAIN_WAIT_LIMIT = 400;
-
-/// After this age GetClock() returns AV_NOPTS_VALUE to force video freerun instead of drifting against a frozen
-/// audio clock (channel switch, dead ALSA device).
-constexpr uint64_t AUDIO_CLOCK_STALE_MS = 1000;
-
-constexpr int AUDIO_DECODER_DRAIN_TIMEOUT_MS =
-    200; ///< CloseDecoder() spin-wait ceiling for in-flight DecodeToPcm() callers (ms)
-constexpr int AUDIO_DECODER_ERROR_LIMIT = 50; ///< Consecutive avcodec_send_packet failures before flush + parser reset
-
 /// Recovery cascades tolerated with no decoded frame before the sink asks the PES feed to re-detect. Each cascade is
 /// AUDIO_DECODER_ERROR_LIMIT failures, so >= 150 packets yielding nothing: a mismatched codec, not a transient
 /// discontinuity (any decoded frame resets the count).
 constexpr int AUDIO_CASCADE_RECOVERY_LIMIT = 3;
-constexpr int AUDIO_DECODER_GRACE_PACKETS =
-    3; ///< Error logs suppressed after a decoder (re)init or flush; absorbs parser priming garbage on the first frames
-constexpr int AUDIO_ERROR_LOG_INTERVAL_MS = 2000; ///< Minimum interval between repeated decode-error log messages (ms)
-
-/// The audio.h queue limits count ~32 ms AC-3 packets; a TrueHD access unit lasts 1/1200 s.
-constexpr size_t AUDIO_QUEUE_TRUEHD_SCALE = 38;
-
-/// Carrier frames of one TrueHD access unit (1/1200 s) on either HBR carrier (192 or 176.4 kHz).
-constexpr int64_t AUDIO_TRUEHD_UNIT_FRAMES = 160;
-
+/// After this age GetClock() returns AV_NOPTS_VALUE to force video freerun instead of drifting against a frozen
+/// audio clock (channel switch, dead ALSA device).
+constexpr uint64_t AUDIO_CLOCK_STALE_MS = 1000;
+/// CloseDecoder() spin-wait ceiling for in-flight DecodeToPcm() callers.
+constexpr int AUDIO_DECODER_DRAIN_TIMEOUT_MS = 200;
+constexpr int AUDIO_DECODER_ERROR_LIMIT = 50; ///< Consecutive avcodec_send_packet failures before flush + parser reset
+/// Minimum interval between repeated decode-error log messages.
+constexpr int AUDIO_DECODER_ERROR_LOG_INTERVAL_MS = 2000;
+/// Error logs suppressed after a decoder (re)init or flush; absorbs parser priming garbage on the first frames.
+constexpr int AUDIO_DECODER_GRACE_PACKETS = 3;
 /// Consecutive coreless DTS-HD units before passthrough gives up: one is the stray extension a seek can leave.
 constexpr int AUDIO_DTS_CORELESS_LIMIT = 2;
+/// The audio.h queue limits count ~32 ms AC-3 packets; a TrueHD access unit lasts 1/1200 s.
+constexpr size_t AUDIO_QUEUE_TRUEHD_SCALE = 38;
+/// Carrier frames of one TrueHD access unit (1/1200 s) on either HBR carrier (192 or 176.4 kHz).
+constexpr int64_t AUDIO_TRUEHD_UNIT_FRAMES = 160;
 
 // --- Stream-start trace milestones (cAudioProcessor::startTrace; see StreamStartTrace in common.h) ---
 constexpr uint32_t TRACE_FIRST_WRITE = 1U << 0; ///< First ALSA write after the switch: the master clock anchors here
 constexpr uint32_t TRACE_DAC_RUNNING = 1U << 1; ///< Ring crossed the start threshold; the DAC is audibly playing
-
-/// Sample format of every ALSA open; WriteToAlsa() reinterprets the bytes as int16_t.
-constexpr snd_pcm_format_t AUDIO_ALSA_FORMAT = SND_PCM_FORMAT_S16_LE;
 
 /// Raw PCM carries neither layout nor rate in-band: its decoder has only the stream parameters (OpenDecoder()).
 [[nodiscard]] constexpr auto IsRawPcm(AVCodecID codecId) noexcept -> bool {
@@ -970,14 +961,12 @@ auto cAudioProcessor::AdoptStreamParams(const AudioStreamParams &params) -> void
 
 namespace {
 
-/// The element name every ALSA driver agrees on for the consumer channel-status word.
-constexpr const char *AUDIO_IEC958_CTL_NAME = "IEC958 Playback Default";
-
-/// Control-index sweep bound; no consumer card comes near 16 digital converters.
-constexpr unsigned AUDIO_IEC958_CTL_SCAN_LIMIT = 16;
-
 /// ELD index sweep bound: multi-port HDMI cards expose one ELD per physical port.
 constexpr unsigned AUDIO_ELD_SCAN_LIMIT = 8;
+/// The element name every ALSA driver agrees on for the consumer channel-status word.
+constexpr const char *AUDIO_IEC958_CTL_NAME = "IEC958 Playback Default";
+/// Control-index sweep bound; no consumer card comes near 16 digital converters.
+constexpr unsigned AUDIO_IEC958_CTL_SCAN_LIMIT = 16;
 
 /// True if the card has control @p name at @p device / @p index; queried via its info, never opened.
 [[nodiscard]] auto HasCtlElem(snd_ctl_t *ctl, snd_ctl_elem_iface_t iface, const char *name, unsigned device,
@@ -1104,29 +1093,6 @@ auto cAudioProcessor::FillIec958CtlId(snd_ctl_elem_id_t *id) const noexcept -> v
     snd_ctl_elem_id_set_name(id, AUDIO_IEC958_CTL_NAME);
     snd_ctl_elem_id_set_device(id, alsaIec958CtlDevice);
     snd_ctl_elem_id_set_index(id, alsaIec958CtlIndex);
-}
-
-[[nodiscard]] auto ResolveHdmiAlsaCard(std::string_view alsaDevice) -> int {
-    const std::string name{alsaDevice};
-    snd_pcm_t *pcmRaw = nullptr;
-    if (const int err = snd_pcm_open(&pcmRaw, name.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK); err < 0) {
-        dsyslog("vaapivideo/audio: cannot open '%s' to resolve its card: %s", name.c_str(), snd_strerror(err));
-        return -1;
-    }
-    const std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm{pcmRaw, snd_pcm_close};
-
-    snd_pcm_info_t *info = nullptr;
-    snd_pcm_info_alloca(&info);
-    if (const int err = snd_pcm_info(pcm.get(), info); err < 0) {
-        dsyslog("vaapivideo/audio: snd_pcm_info for '%s' failed: %s", name.c_str(), snd_strerror(err));
-        return -1;
-    }
-    // HDA names its display-audio PCMs "HDMI <n>", DisplayPort ones included.
-    const char *pcmId = snd_pcm_info_get_id(info);
-    if (pcmId == nullptr || std::strstr(pcmId, "HDMI") == nullptr) {
-        return -1;
-    }
-    return snd_pcm_info_get_card(info);
 }
 
 auto cAudioProcessor::ProbeSinkCaps() -> void {
@@ -1926,7 +1892,7 @@ auto cAudioProcessor::CloseDecoder() -> void {
     if (sendRet < 0 && sendRet != AVERROR(EAGAIN)) [[unlikely]] {
         if (decoderGracePackets > 0) {
             --decoderGracePackets;
-        } else if (lastDecodeErrorLog.Elapsed() > AUDIO_ERROR_LOG_INTERVAL_MS) {
+        } else if (lastDecodeErrorLog.Elapsed() > AUDIO_DECODER_ERROR_LOG_INTERVAL_MS) {
             dsyslog("vaapivideo/audio: avcodec_send_packet failed: %s (consecutive=%d)", AvErr(sendRet).data(),
                     consecutiveDecodeErrors);
             lastDecodeErrorLog.Set();
@@ -2779,4 +2745,31 @@ auto cAudioProcessor::PerformDrain(uint32_t generation, bool passthrough) -> voi
     clockPaused.store(false, std::memory_order_relaxed);
     clockSequence.fetch_add(1, std::memory_order_release);
     return delayFrames;
+}
+
+// ============================================================================
+// === HDMI CARD LOOKUP ===
+// ============================================================================
+
+[[nodiscard]] auto ResolveHdmiAlsaCard(std::string_view alsaDevice) -> int {
+    const std::string name{alsaDevice};
+    snd_pcm_t *pcmRaw = nullptr;
+    if (const int err = snd_pcm_open(&pcmRaw, name.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK); err < 0) {
+        dsyslog("vaapivideo/audio: cannot open '%s' to resolve its card: %s", name.c_str(), snd_strerror(err));
+        return -1;
+    }
+    const std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm{pcmRaw, snd_pcm_close};
+
+    snd_pcm_info_t *info = nullptr;
+    snd_pcm_info_alloca(&info);
+    if (const int err = snd_pcm_info(pcm.get(), info); err < 0) {
+        dsyslog("vaapivideo/audio: snd_pcm_info for '%s' failed: %s", name.c_str(), snd_strerror(err));
+        return -1;
+    }
+    // HDA names its display-audio PCMs "HDMI <n>", DisplayPort ones included.
+    const char *pcmId = snd_pcm_info_get_id(info);
+    if (pcmId == nullptr || std::strstr(pcmId, "HDMI") == nullptr) {
+        return -1;
+    }
+    return snd_pcm_info_get_card(info);
 }

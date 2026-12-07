@@ -42,31 +42,37 @@
 /// VAAPI decode + VPP capabilities probed once from the render node. Kept apart from FFmpeg's
 /// device handle (VaapiContext::hwDeviceRef), which the probe must not touch.
 struct GpuCaps {
+    // ========================================================================
     // === DECODE (codec x profile x bit-depth) ===
+    // ========================================================================
     // Each flag: the driver advertises the VLD entrypoint AND the profile's RT format. VLD alone
     // may decode into a surface class the filter chain cannot take.
-    bool hwMpeg2{};       ///< VAProfileMPEG2Simple or Main, VLD + YUV420
+    bool hwAv1{};         ///< VAProfileAV1Profile0, VLD + YUV420 (8-bit)
+    bool hwAv1Main10{};   ///< VAProfileAV1Profile0, VLD + YUV420_10 (10-bit)
     bool hwH264{};        ///< VAProfileH264ConstrainedBaseline/Main/High/High10, VLD + YUV420 (8-bit)
     bool hwH264High10{};  ///< VAProfileH264High10, VLD + YUV420_10 (10-bit)
     bool hwHevc{};        ///< VAProfileHEVCMain or Main10, VLD + YUV420 (8-bit)
     bool hwHevcMain10{};  ///< VAProfileHEVCMain10, VLD + YUV420_10 (10-bit / HDR prerequisite)
-    bool hwAv1{};         ///< VAProfileAV1Profile0, VLD + YUV420 (8-bit)
-    bool hwAv1Main10{};   ///< VAProfileAV1Profile0, VLD + YUV420_10 (10-bit)
+    bool hwMpeg2{};       ///< VAProfileMPEG2Simple or Main, VLD + YUV420
     bool hwVp9{};         ///< VAProfileVP9Profile0, VLD + YUV420 (8-bit)
     bool hwVp9Profile2{}; ///< VAProfileVP9Profile2, VLD + YUV420_10 (10-bit)
     bool hwVvc{};         ///< VAProfileVVCMain10, VLD + YUV420 (8-bit)
     bool hwVvcMain10{};   ///< VAProfileVVCMain10, VLD + YUV420_10 (10-bit)
 
+    // ========================================================================
     // === VPP FILTERS ===
-    bool vppP010{};              ///< Driver allocates P010 (YUV420_10) surfaces; HDR passthrough prerequisite
-    bool vppDenoise{};           ///< VAProcFilterNoiseReduction and FFmpeg's denoise_vaapi available
-    bool vppSharpness{};         ///< VAProcFilterSharpening and FFmpeg's sharpness_vaapi available
+    // ========================================================================
     std::string deinterlaceMode; ///< Best VAProcDeinterlacing mode name for deinterlace_vaapi; "" = none
     /// Bit (1u<<VppDeintMode) per advertised mode, so ClampDeinterlaceMode picks only modes the driver has
     /// (a GPU may expose just one).
     unsigned deinterlaceModeMask{};
+    bool vppDenoise{};   ///< VAProcFilterNoiseReduction and FFmpeg's denoise_vaapi available
+    bool vppP010{};      ///< Driver allocates P010 (YUV420_10) surfaces; HDR passthrough prerequisite
+    bool vppSharpness{}; ///< VAProcFilterSharpening and FFmpeg's sharpness_vaapi available
 
+    // ========================================================================
     // === DIAGNOSTICS ===
+    // ========================================================================
     std::string vendorName; ///< vaQueryVendorString output; logged at startup only
 };
 
@@ -86,25 +92,36 @@ struct GpuCaps {
 /// connector properties and the CTA-861 EDID data blocks. No DRM property IDs: those live in
 /// cVaapiDisplay.
 struct DisplayCaps {
+    // ========================================================================
     // === DRM PLANE ===
-    bool planeSupportsP010{};        ///< DRM_FORMAT_P010 in video plane IN_FORMATS blob
-    bool planeColorEncodingValid{};  ///< COLOR_ENCODING enum contains BT.709 (SDR baseline; required even for HDR)
+    // ========================================================================
     bool planeColorEncodingBt2020{}; ///< COLOR_ENCODING enum contains BT.2020 (HDR flip target)
+    bool planeColorEncodingBt709{};  ///< COLOR_ENCODING enum contains BT.709 (SDR baseline; required even for HDR)
+    bool planeSupportsP010{};        ///< DRM_FORMAT_P010 in video plane IN_FORMATS blob
 
+    // ========================================================================
     // === CONNECTOR PROPERTIES (presence) ===
-    bool hasHdrOutputMetadata{}; ///< HDR_OUTPUT_METADATA blob property exists on connector
+    // ========================================================================
     bool hasColorspaceEnum{};    ///< Colorspace enum property exists on connector
+    bool hasHdrOutputMetadata{}; ///< HDR_OUTPUT_METADATA blob property exists on connector
     bool hasMaxBpc{};            ///< "max bpc" range property exists and has >= 2 values
     uint8_t maxBpcSupported{8};  ///< Max value accepted by "max bpc"; clamped to [8, 16] at probe time
 
+    // ========================================================================
     // === CONNECTOR COLORSPACE ENUM ===
+    // ========================================================================
     bool colorspaceBt2020Ycc{}; ///< BT2020_YCC enum value exists and differs from Default
 
+    // ========================================================================
     // === EDID CTA-861 SINK FLAGS ===
+    // ========================================================================
+    bool sinkBt2020Ycc{}; ///< Colorimetry Data Block advertises BT.2020 Y'CbCr
     bool sinkHdr10Pq{};   ///< HDR Static Metadata block advertises EOTF SMPTE ST 2084 (HDR10)
     bool sinkHlg{};       ///< HDR Static Metadata block advertises EOTF ARIB STD-B67 (HLG)
-    bool sinkBt2020Ycc{}; ///< Colorimetry Data Block advertises BT.2020 Y'CbCr
 
+    // ========================================================================
+    // === QUERIES ===
+    // ========================================================================
     /// True iff every KMS prerequisite for an HDR atomic commit is present. Ignores the sink EDID
     /// flags on purpose: HdrMode::On bypasses the sink check.
     [[nodiscard]] auto CanDriveHdrPlane() const noexcept -> bool;
@@ -130,25 +147,32 @@ auto ParseEdidHdrCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcept
 struct AudioSinkCaps {
     bool hasEld{false}; ///< True when cAudioProcessor::ProbeSinkCaps() read a valid ELD (ParseEldSinkCaps())
 
+    // ========================================================================
     // === PCM BASELINE ===
-    std::vector<int> pcmRates; ///< Supported LPCM sample rates (Hz), ascending, no duplicates; empty = {48000}
+    // ========================================================================
     uint8_t pcmMaxChannels{2}; ///< Max linear-PCM channel count from the LPCM SADs; range 2..8
+    std::vector<int> pcmRates; ///< Supported LPCM sample rates (Hz), ascending, no duplicates; empty = {48000}
     /// CEA-861 Speaker Allocation mask (ELD byte 7, bits 6:0), 0 when absent: bit0 FL/FR, bit1 LFE, bit2 FC,
     /// bit3 RL/RR, bit4 RC, bit5 FLC/FRC, bit6 RLC/RRC. Diagnostics only; pcmMaxChannels drives the PCM cap.
     uint8_t speakerAlloc{0};
 
+    // ========================================================================
     // === IEC61937 PASSTHROUGH FORMATS ===
-    bool ac3{};    ///< Dolby Digital (AC-3)
-    bool eac3{};   ///< Dolby Digital Plus (E-AC-3)
-    bool dts{};    ///< DTS core
-    bool dtshd{};  ///< DTS-HD: DTS core passthrough too, and the HD carrier for DTS-HD MA / HRA streams
-    bool truehd{}; ///< Dolby TrueHD
-    bool ac4{};    ///< AC-4
-    bool mpegh{};  ///< MPEG-H 3D Audio
+    // ========================================================================
     /// Sink advertises AAC (base AFC 0x06 or an AAC-family EAFC). Diagnostics only: AAC and AAC-LATM (DVB
     /// LOAS/LATM) stay on the PCM path, so Supports() ignores it.
     bool aac{};
+    bool ac3{};    ///< Dolby Digital (AC-3)
+    bool ac4{};    ///< AC-4
+    bool dts{};    ///< DTS core
+    bool dtshd{};  ///< DTS-HD: DTS core passthrough too, and the HD carrier for DTS-HD MA / HRA streams
+    bool eac3{};   ///< Dolby Digital Plus (E-AC-3)
+    bool mpegh{};  ///< MPEG-H 3D Audio
+    bool truehd{}; ///< Dolby TrueHD
 
+    // ========================================================================
+    // === QUERIES ===
+    // ========================================================================
     /// True iff the sink advertises IEC61937 passthrough for @p codec. False for every codec not
     /// listed above (PCM, MP2, ...), which the PCM decode path handles, and for AAC/AAC-LATM.
     [[nodiscard]] auto Supports(AVCodecID codec) const noexcept -> bool;

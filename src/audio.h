@@ -48,10 +48,9 @@ struct SwrContext;
 // gate the PES feed honors (dvbplayer PlayAudio/Poll); CAPACITY is the heap backstop should that gate be bypassed.
 // HIGHWATER stays shallow so a tail-drop can't open a PTS gap; end-to-end resilience is HIGHWATER x packet duration
 // plus the ALSA ring's running level (~620 ms).
-inline constexpr size_t AUDIO_QUEUE_HIGHWATER = 10; ///< ~320 ms at AC-3 32 ms framing.
 inline constexpr size_t AUDIO_QUEUE_CAPACITY = 100; ///< ~3.2 s; absorbs the channel-switch + codec-prime burst.
+inline constexpr size_t AUDIO_QUEUE_HIGHWATER = 10; ///< ~320 ms at AC-3 32 ms framing.
 static_assert(AUDIO_QUEUE_HIGHWATER < AUDIO_QUEUE_CAPACITY, "the active gate must trip before the backstop");
-
 /// Mediaplayer-only audio packet highwater (~1 s at AC-3 32 ms framing). The mediaplayer demux is a single cursor:
 /// a full audio queue stops it reading video too, so the audio depth bounds the decoded video reserve. The shared
 /// 10-packet gate (~320 ms, 16 frames at 50 fps) is too shallow for the decode bursts of deinterlaced 4K, which
@@ -330,22 +329,38 @@ class cAudioProcessor : public cThread {
                                                     ///< (0 = nothing to start). Caller holds mutex.
 
     // ========================================================================
+    // === SYNCHRONIZATION ===
+    // ========================================================================
+    mutable std::unique_ptr<cMutex> mutex;      ///< Serializes ALSA handle, decoder state, and seqlock writes
+    mutable std::unique_ptr<cMutex> queueMutex; ///< Guards packetQueue + packetCondition and the queue-side flags,
+                                                ///< apart from `mutex` so the producer (EnqueuePacket(), on the
+                                                ///< mediaplayer demux cursor) never blocks behind the mutex-held
+                                                ///< ALSA write. Lock order: mutex -> queueMutex, never the reverse.
+    cCondVar packetCondition;                   ///< Wakes Action() on enqueue
+
+    // ========================================================================
     // === ALSA DEVICE ===
     // ========================================================================
+    std::atomic<snd_pcm_uframes_t> alsaBufferFrames{0}; ///< Negotiated ring size in frames
+    bool alsaCanPause{false};                           ///< snd_pcm_pause supported (hw params; under mutex)
     int alsaCardId{-1};                                 ///< ALSA card number; cached by ProbeSinkCaps()
     std::atomic<unsigned> alsaChannels{0};              ///< Negotiated channel count
     std::string alsaDeviceName;                         ///< ALSA PCM device name, such as "plughw:0,3"
     std::atomic<int> alsaErrorCount{0};                 ///< Consecutive snd_pcm_writei failures
-    std::atomic<snd_pcm_uframes_t> alsaBufferFrames{0}; ///< Negotiated ring size in frames
-    bool alsaCanPause{false};                           ///< snd_pcm_pause supported (hw params; under mutex)
     std::atomic<size_t> alsaFrameBytes{0};              ///< Bytes per interleaved frame
     snd_pcm_t *alsaHandle{nullptr};                     ///< Open PCM device handle; nullptr when closed
-    unsigned alsaIec958CtlDevice{0};                ///< Device field of the resolved IEC958 control (0 on iface=MIXER)
-    unsigned alsaIec958CtlIndex{UINT_MAX};          ///< "IEC958 Playback Default" control index; UINT_MAX = unresolved
-    bool alsaIec958CtlMatched{false};               ///< The control is this output's, not just the card's only one
-    bool alsaIec958CtlMixer{false};                 ///< Resolved control sits on iface=MIXER (HDA) instead of PCM
-    std::atomic<bool> alsaPassthroughActive{false}; ///< True in IEC61937 passthrough mode
-    std::atomic<unsigned> alsaSampleRate{0};        ///< Negotiated sample rate (Hz)
+    std::atomic<bool> alsaPassthroughActive{false};     ///< True in IEC61937 passthrough mode
+    std::atomic<unsigned> alsaSampleRate{0};            ///< Negotiated sample rate (Hz)
+    std::atomic<int> volume{255}; ///< Volume applied in WriteToAlsa(); 255 = unity, 0 = mute (zero-filled output on
+                                  ///< both PCM and passthrough), intermediate values scale PCM samples only
+
+    // --- IEC958 status control ---
+    unsigned alsaIec958CtlDevice{0};       ///< Device field of the resolved IEC958 control (0 on iface=MIXER)
+    unsigned alsaIec958CtlIndex{UINT_MAX}; ///< "IEC958 Playback Default" control index; UINT_MAX = unresolved
+    bool alsaIec958CtlMatched{false};      ///< The control is this output's, not just the card's only one
+    bool alsaIec958CtlMixer{false};        ///< Resolved control sits on iface=MIXER (HDA) instead of PCM
+
+    // --- Channel layout and output reconfiguration ---
     std::atomic<uint64_t> channelReorder{0}; ///< Packed swr->device channel permutation (ProbeDeviceChannelOrder):
                                              ///< nibble 0 = channel count (0 = identity/no reorder), nibbles 1..N =
                                              ///< the swr-order source index for each device slot. Lock-free: written
@@ -383,57 +398,58 @@ class cAudioProcessor : public cThread {
     std::atomic<int> decoderRefCount{0};                         ///< In-flight DecodeToPcm() callers
     /// Set by Clear() and passthrough-to-PCM switches; DecodeToPcm() consumes it and flushes the codec.
     std::atomic<bool> needsFlush{false};
+    std::unique_ptr<AVCodecParserContext, FreeAVCodecParserContext> parserCtx; ///< AU-framing parser
+    std::vector<uint8_t> parserInput; ///< EnqueueData() input + padding (mutex)
     /// Action() flags an INVALIDDATA cascade; EnqueueData() recreates parserCtx under `mutex`, which Action() must not
     /// take while holding the decoder reference (CloseDecoder() waits for it under `mutex`).
     std::atomic<bool> parserNeedsReset{false};
-    std::unique_ptr<AVCodecParserContext, FreeAVCodecParserContext> parserCtx; ///< AU-framing parser
-    std::vector<uint8_t> parserInput;             ///< EnqueueData() input + padding (mutex)
+
+    // --- Resampler ---
     int swrChannels{};                            ///< swrCtx input channel count
+    SwrContext *swrCtx{nullptr};                  ///< Conversion context to S16LE
+    AVSampleFormat swrFormat{AV_SAMPLE_FMT_NONE}; ///< swrCtx sample format
     int swrInRate{};                              ///< swrCtx input sample rate (Hz)
     int swrOutChannels{};                         ///< swrCtx output channel count
     int swrOutRate{};                             ///< swrCtx output sample rate (= device rate)
-    SwrContext *swrCtx{nullptr};                  ///< Conversion context to S16LE
-    AVSampleFormat swrFormat{AV_SAMPLE_FMT_NONE}; ///< swrCtx sample format
 
     // ========================================================================
     // === PACKET QUEUE ===
     // ========================================================================
     std::atomic<size_t> approxQueueSize{0};  ///< packetQueue.size() mirror, stored under queueMutex at every push/pop,
                                              ///< read lock-free by GetQueueSizeRelaxed() (present-thread diagnostic).
-    cCondVar packetCondition;                ///< Wakes Action() on enqueue
     bool drainRequested{false};              ///< RequestDrain() pending (queueMutex); consumed after the last packet
     std::atomic<bool> packetInFlight{false}; ///< Action() popped a packet but hasn't finished handing it to ALSA.
                                              ///< Closes the EOS-drain false-zero gap between pop and ALSA write.
     std::queue<AVPacket *> packetQueue;      ///< Compressed packets awaiting decode
-    size_t queueLimitScale{1};               ///< Packets per AC-3-sized queue slot: 38 for TrueHD (queueMutex)
     std::atomic<bool> queuedSinceClear{false}; ///< A packet was queued since the last Clear() (queueMutex writes)
+    size_t queueLimitScale{1};                 ///< Packets per AC-3-sized queue slot: 38 for TrueHD (queueMutex)
 
     // ========================================================================
     // === PCM CLOCK ===
     // ========================================================================
     std::atomic<uint32_t> clearGeneration{0};          ///< Bumped on Clear(), drops and codec swaps; tags packet era
+    std::atomic<bool> clockPaused{false};              ///< Pause pin: set by ApplyOutputPause(), cleared by every
+                                                       ///< other clock publish. While set, GetClock() returns
+                                                       ///< playbackPts verbatim instead of extrapolating through
+                                                       ///< the pause. Written under the clockSequence seqlock.
     std::atomic<uint32_t> clockSequence{0};            ///< Seqlock for (playbackPts, lastClockUpdateMs, clockPaused)
-    std::atomic<uint64_t> lastClockUpdateMs{0};        ///< cTimeMs::Now() at last publish; 0 = never written
-    std::atomic<int64_t> pcmNextPts{AV_NOPTS_VALUE};   ///< DVB-anchored 90 kHz PTS for next ALSA write
-    std::atomic<int64_t> playbackPts{AV_NOPTS_VALUE};  ///< Estimated PTS at DAC output
-    std::atomic<bool> outputDropped{false};            ///< snd_pcm_drop emptied ALSA but pcmNextPts/playbackPts were
-                                                       ///< kept (mute, trick, pause without hardware pause), so
-                                                       ///< GetPendingWorkSize() must not read them as a phantom tail.
-                                                       ///< Cleared by ResetPlaybackClock() / next WritePcmToAlsa().
     mutable std::atomic<bool> clockStaleLogged{false}; ///< Edge trigger for the GetClock() stale-age log: set on the
                                                        ///< first stale NOPTS, cleared by the next valid read, so
                                                        ///< 50 Hz polling logs a stall once.
     std::atomic<bool> eosClockHold{false};             ///< Set once the EOS drain ran: GetClock() keeps extrapolating
                                                        ///< past AUDIO_CLOCK_STALE_MS so the video tail after the last
                                                        ///< sample stays paced. Cleared by the next write / reset.
-    std::atomic<bool> clockPaused{false};              ///< Pause pin: set by ApplyOutputPause(), cleared by every
-                                                       ///< other clock publish. While set, GetClock() returns
-                                                       ///< playbackPts verbatim instead of extrapolating through
-                                                       ///< the pause. Written under the clockSequence seqlock.
+    std::atomic<uint64_t> lastClockUpdateMs{0};        ///< cTimeMs::Now() at last publish; 0 = never written
+    std::atomic<bool> outputDropped{false};            ///< snd_pcm_drop emptied ALSA but pcmNextPts/playbackPts were
+                                                       ///< kept (mute, trick, pause without hardware pause), so
+                                                       ///< GetPendingWorkSize() must not read them as a phantom tail.
+                                                       ///< Cleared by ResetPlaybackClock() / next WritePcmToAlsa().
     std::atomic<bool> outputHeld{false};               ///< PauseOutput() .. ResumeOutput() / DropOutput() / Clear():
                                                        ///< the worker pops nothing, so the queue survives the pause
                                                        ///< (under queueMutex, like packetInFlight's clear, so
                                                        ///< PauseOutput() and FinishPacket() agree who applies it).
+    std::atomic<int64_t> pcmNextPts{AV_NOPTS_VALUE};   ///< DVB-anchored 90 kHz PTS for next ALSA write
+    std::atomic<int64_t> playbackPts{AV_NOPTS_VALUE};  ///< Estimated PTS at DAC output
     StreamStartTrace startTrace;                       ///< Stream-start milestones (first write / DAC running)
 
     // ========================================================================
@@ -449,35 +465,32 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === STREAM ===
     // ========================================================================
-    AudioStreamParams streamParams;       ///< Active codec and format; a non-null extradata points into
-                                          ///< storedExtradata, never at caller memory (AdoptStreamParams())
     std::vector<uint8_t> storedExtradata; ///< Owning copy of the active stream's extradata: AudioStreamInfo::extradata
                                           ///< is non-owning, and the caller may free its buffer between calls.
+    AudioStreamParams streamParams;       ///< Active codec and format; a non-null extradata points into
+                                          ///< storedExtradata, never at caller memory (AdoptStreamParams())
 
     // ========================================================================
     // === THREAD CONTROL ===
     // ========================================================================
-    std::atomic<bool> hasExited{false};    ///< Set by Action() just before it returns; Shutdown() polls this
-    std::atomic<bool> initialized{false};  ///< True after Initialize() succeeds and before Shutdown()/CloseDevice()
-    mutable std::unique_ptr<cMutex> mutex; ///< Serializes ALSA handle, decoder state, and seqlock writes
-    mutable std::unique_ptr<cMutex> queueMutex; ///< Guards packetQueue + packetCondition and the queue-side flags,
-                                                ///< apart from `mutex` so the producer (EnqueuePacket(), on the
-                                                ///< mediaplayer demux cursor) never blocks behind the mutex-held
-                                                ///< ALSA write. Lock order: mutex -> queueMutex, never the reverse.
+    std::atomic<bool> hasExited{false};   ///< Set by Action() just before it returns; Shutdown() polls this
+    std::atomic<bool> initialized{false}; ///< True after Initialize() succeeds and before Shutdown()/CloseDevice()
     /// Signals Action() to exit; also set on fatal ALSA error to mark processor unusable
     std::atomic<bool> stopping{false};
-    std::atomic<int> volume{255}; ///< Volume applied in WriteToAlsa(); 255 = unity, 0 = mute (zero-filled output on
-                                  ///< both PCM and passthrough), intermediate values scale PCM samples only
 
     // ========================================================================
     // === TIMING ===
     // ========================================================================
     unsigned alsaXrunsSinceLog{}; ///< xruns recovered since the last report (audio thread only)
-    cTimeMs lastDecodeErrorLog;   ///< Rate-limits decode-error syslog to once per AUDIO_ERROR_LOG_INTERVAL_MS
+    cTimeMs lastDecodeErrorLog;   ///< Rate-limits decode-error syslog to once per AUDIO_DECODER_ERROR_LOG_INTERVAL_MS
     cTimeMs lastQueueWarn;        ///< Rate-limits "queue full" syslog to once per 500 ms
     cTimeMs lastReopenAttempt;    ///< Rate-limits ALSA device-reopen attempts to once per 1000 ms
     cTimeMs lastXrunLog;          ///< Rate-limits the xrun report to once per 5 s
 };
+
+// ============================================================================
+// === HDMI CARD LOOKUP ===
+// ============================================================================
 
 /// The ALSA card number behind @p alsaDevice when that is an HDMI/DisplayPort output, else -1 (another output, a
 /// sound server, or not openable). Opens the PCM briefly, so call it only while nothing else holds the device.

@@ -141,7 +141,7 @@ enum class Corroboration : uint8_t {
 
 /// Builds the DetectAudioCodec() verdict for a corroborated hit.
 [[nodiscard]] constexpr auto BuildDetection(AVCodecID codecId, Corroboration hit) noexcept -> AudioDetection {
-    return {.codecId = codecId, .chained = hit == Corroboration::Chained};
+    return {.chained = hit == Corroboration::Chained, .codecId = codecId};
 }
 
 /// Corroborate a sync candidate at @p pos declaring @p frameLen bytes. A lone short-sync hit

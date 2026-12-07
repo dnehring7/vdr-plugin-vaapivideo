@@ -38,10 +38,12 @@ class cVaapiDisplay;
 
 /// 25 images per second: Hyperion's smoothing updates the LEDs at 25 Hz by default, so more are never shown.
 inline constexpr int HYPERION_FRAME_INTERVAL_MS = 40;
+///@{
 /// Image sent to Hyperion, 16:9. Hyperion snaps LED areas and the black border to whole pixels: 128x72 put the edge
 /// LEDs of a letterboxed film up to two rows off, and more than 256x144 only costs Hyperion CPU and bandwidth.
+inline constexpr int HYPERION_IMAGE_HEIGHT = 144;
 inline constexpr int HYPERION_IMAGE_WIDTH = 256;
-inline constexpr int HYPERION_IMAGE_HEIGHT = 144; ///< See HYPERION_IMAGE_WIDTH.
+///@}
 
 // ============================================================================
 // === TEST PATTERNS ===
