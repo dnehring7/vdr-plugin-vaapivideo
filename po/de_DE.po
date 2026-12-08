@@ -137,8 +137,8 @@ msgstr "Verzögerung: Schwarz und Weiß"
 msgid "LEDs ahead of the screen: raise Hyperion's smoothing delay"
 msgstr "LEDs vor dem Bild: Glättungsverzögerung in Hyperion erhöhen"
 
-msgid "Up/Down: next pattern, Left/Right: step, Back: end"
-msgstr "Auf/Ab: nächstes Muster, Links/Rechts: Schritt, Zurück: Ende"
+msgid "Up/Down: pattern, Left/Right: step, OK/Back: end"
+msgstr "Auf/Ab: Muster, Links/Rechts: Schritt, OK/Zurück: Ende"
 
 msgid "Test pattern"
 msgstr "Testbild"

@@ -41,8 +41,8 @@ class cVaapiOsd;
 /// provider while cVaapiOsd objects may still live, so the mutex must not die with it.
 struct cVaapiOsdProviderState {
     std::vector<cVaapiOsd *> activeOsds; ///< Live OSDs holding DRM resources; guarded by mutex
-    /// Serializes activeOsds, provider_ writes, display swaps and all dumb-buffer pixel access (VDR main
-    /// thread against SVDRP grab/detach and provider teardown).
+    /// Serializes activeOsds, provider_ writes, display swaps and all dumb-buffer pixel access (the OSD owner
+    /// threads against each other, SVDRP grab/detach and provider teardown).
     cMutex mutex;
 };
 
@@ -55,11 +55,15 @@ class cVaapiOsdProvider : public cOsdProvider {
   public:
     /// The cOsdProvider base ctor installs it as VDR's OSD provider; @p display is borrowed, null while detached.
     explicit cVaapiOsdProvider(cVaapiDisplay *display);
+    /// Frees every live OSD buffer while a display is reachable, then orphans those OSDs.
     ~cVaapiOsdProvider() noexcept override;
+    ///@{
+    /// VDR's single OSD provider, held by pointer: no copies, no moves.
     cVaapiOsdProvider(const cVaapiOsdProvider &) = delete;
     cVaapiOsdProvider(cVaapiOsdProvider &&) noexcept = delete;
     auto operator=(const cVaapiOsdProvider &) -> cVaapiOsdProvider & = delete;
     auto operator=(cVaapiOsdProvider &&) noexcept -> cVaapiOsdProvider & = delete;
+    ///@}
 
     // ========================================================================
     // === REGISTRATION ===
@@ -127,11 +131,14 @@ class cVaapiOsd : public cOsd {
     /// Geometry and the borrowed fd only: the buffer follows in Allocate(), because a constructor
     /// cannot report the allocation failing.
     cVaapiOsd(int posX, int posY, uint lvl, int fd, int fbWidth, int fbHeight, cVaapiOsdProvider *provider);
-    ~cVaapiOsd() noexcept override;
+    ~cVaapiOsd() noexcept override; ///< Hides the buffer and waits for the commit before freeing it.
+    ///@{
+    /// Owns a framebuffer KMS may be scanning: no copies, no moves.
     cVaapiOsd(const cVaapiOsd &) = delete;
     cVaapiOsd(cVaapiOsd &&) noexcept = delete;
     auto operator=(const cVaapiOsd &) -> cVaapiOsd & = delete;
     auto operator=(cVaapiOsd &&) noexcept -> cVaapiOsd & = delete;
+    ///@}
 
     // ========================================================================
     // === cOsd OVERRIDES ===
@@ -140,6 +147,11 @@ class cVaapiOsd : public cOsd {
     /// cOsd's structural validation (count, overlap, dimensions) can reject.
     [[nodiscard]] auto CanHandleAreas(const tArea *areas, int numAreas) -> eOsdError override;
     auto Flush() -> void override; ///< Write dirty pixmaps/bitmaps into the dumb buffer, then signal display
+
+  protected:
+    /// Only the active OSD of VDR's stack owns the plane. Re-activated (menu closed over subtitles), it puts
+    /// its buffer back, kept current by Flush(), else the subtitle stays dark until the next cue.
+    auto SetActive(bool on) -> void override;
 
   private:
     friend class cVaapiOsdProvider; ///< Calls Allocate()/DestroyDumbBuffer(); reads FB id, geometry and pixels

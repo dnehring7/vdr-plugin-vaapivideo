@@ -248,8 +248,8 @@ Bracketed nodes are conditional. In the GPU VPP domain the chain forks again on
 decode path (`isSoftwareDecode`): a SW-decoded frame is uploaded mid-chain
 (`format=nv12|p010le`, `p010le` under HDR, then `hwupload`), while a HW-decoded
 frame deinterlaces and scales natively. The deinterlacer runs on interlaced
-input at field rate; trick mode swaps in a spatial one at frame rate (`yadif`,
-or `deinterlace_vaapi` bob), and a still picture skips it, since a temporal
+input at field rate; trick mode swaps in one at frame rate (`yadif`, or
+`deinterlace_vaapi` bob), and a still picture skips it, since a temporal
 deinterlacer would hold the lone frame back. `[hqdn3d]` / `[unsharp]` run only
 for a `sw-*` preset and `[denoise_vaapi]` / `[sharpness_vaapi]` only for a
 hardware strength — nothing denoises or sharpens by default, because removing
@@ -556,7 +556,8 @@ The due check is bypassed for:
 - **Trick frames and still pictures** — `SubmitTrickFrame()` paces the former,
   the latter is shown unsynced.
 
-`DropStaleJitterFrames()` runs at the top of every drain pass and bulk-drops
+`DropStaleJitterFrames()` runs at the top of every drain pass outside pause and
+trick play, and bulk-drops
 heads more than `HARD_THRESHOLD` (200 ms) behind the clock — cheaper than routing
 each through catch-up.
 
@@ -940,11 +941,12 @@ sync d=+15.2ms avg=+15.1ms av=+812ms lat=20ms buf=40 aq=0 miss=0 drop=0 skip=0
 | `skip` | Render delays (video ahead) since last log — soft sleep + hard-ahead combined |
 
 `d ≈ avg` in steady state means the EMA has converged on current reality. The line
-is suppressed during warmup and reissued immediately on warmup completion.
+is suppressed during warmup; a request pending from before fires on the first
+post-warmup frame.
 Emission is event-driven: a 2 s timer only *evaluates*; a line is emitted when
 a counter ticked (`miss`/`drop`/`skip`), when `avg` drifted ≥ 1 ms from the last
-emitted line, on a forced request (warmup completion, `Clear()`, trick
-transitions), or on the 30 s heartbeat (matching the systemd watchdog
+emitted line, on a forced request (`Clear()`, trick transitions, audio change,
+a catch-up wait), or on the 30 s heartbeat (matching the systemd watchdog
 cadence) — a stable
 stream logs two lines a minute instead of thirty. Skipped evaluations keep
 accumulating, so `d` still means "mean since

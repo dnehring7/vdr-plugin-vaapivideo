@@ -137,8 +137,8 @@ msgstr "Vertraging: zwart en wit"
 msgid "LEDs ahead of the screen: raise Hyperion's smoothing delay"
 msgstr "LED's lopen voor op het beeld: verhoog de smoothing-vertraging in Hyperion"
 
-msgid "Up/Down: next pattern, Left/Right: step, Back: end"
-msgstr "Omhoog/Omlaag: volgend patroon, Links/Rechts: stap, Terug: einde"
+msgid "Up/Down: pattern, Left/Right: step, OK/Back: end"
+msgstr "Omhoog/Omlaag: patroon, Links/Rechts: stap, OK/Terug: einde"
 
 msgid "Test pattern"
 msgstr "Testbeeld"

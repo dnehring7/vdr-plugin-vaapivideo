@@ -36,12 +36,15 @@ struct VaapiFrame;
 /// RAII wrapper around a DRM atomic request: accumulates (object, property, value) triples for one commit.
 class AtomicRequest {
   public:
-    AtomicRequest();
-    ~AtomicRequest() noexcept;
+    AtomicRequest();           ///< Allocates; if that fails, AddProperty() sets HasFailed().
+    ~AtomicRequest() noexcept; ///< Frees the request.
+    ///@{
+    /// Owns the libdrm request: no copies, no moves.
     AtomicRequest(const AtomicRequest &) = delete;
     AtomicRequest(AtomicRequest &&) noexcept = delete;
     auto operator=(const AtomicRequest &) -> AtomicRequest & = delete;
     auto operator=(AtomicRequest &&) noexcept -> AtomicRequest & = delete;
+    ///@}
 
     // ========================================================================
     // === STAGING ===
@@ -93,12 +96,15 @@ struct VideoPlacement {
 /// modeRequestMutex, which are never nested with each other. See display.cpp.
 class cVaapiDisplay : public cThread {
   public:
-    cVaapiDisplay();
-    ~cVaapiDisplay() noexcept override;
+    cVaapiDisplay();                    ///< No DRM and no thread until Initialize().
+    ~cVaapiDisplay() noexcept override; ///< Calls Shutdown().
+    ///@{
+    /// Owns the KMS state and the page-flip thread: no copies, no moves.
     cVaapiDisplay(const cVaapiDisplay &) = delete;
     cVaapiDisplay(cVaapiDisplay &&) noexcept = delete;
     auto operator=(const cVaapiDisplay &) -> cVaapiDisplay & = delete;
     auto operator=(cVaapiDisplay &&) noexcept -> cVaapiDisplay & = delete;
+    ///@}
 
     // ========================================================================
     // === NESTED TYPES ===
@@ -307,11 +313,11 @@ class cVaapiDisplay : public cThread {
     /// Destructor release order: AVFrame -> FB -> GEM (reversing this is a kernel use-after-free),
     /// then graphToken with the rest of the members (a VA-driver use-after-free if reversed).
     struct DrmFramebuffer {
-        DrmFramebuffer() = default;
-        ~DrmFramebuffer() noexcept;
-        DrmFramebuffer(const DrmFramebuffer &) = delete;
+        DrmFramebuffer() = default;                      ///< Empty; owns nothing.
+        ~DrmFramebuffer() noexcept;                      ///< Releases in the order above.
+        DrmFramebuffer(const DrmFramebuffer &) = delete; ///< Single owner: move only.
         DrmFramebuffer(DrmFramebuffer &&other) noexcept; ///< Steals fb/GEM ownership; @p other is left invalid
-        auto operator=(const DrmFramebuffer &) -> DrmFramebuffer & = delete;
+        auto operator=(const DrmFramebuffer &) -> DrmFramebuffer & = delete; ///< Single owner: move only.
         /// Releases our own fb in destructor order first, then steals @p other's.
         auto operator=(DrmFramebuffer &&other) noexcept -> DrmFramebuffer &;
 
@@ -389,7 +395,7 @@ class cVaapiDisplay : public cThread {
     // === DRM SETUP ===
     // ========================================================================
     /// Find the planeIndex-th plane supporting @p format on the active CRTC; cache its property IDs.
-    /// Prefers HDR-capable planes (P010 + COLOR_ENCODING BT.2020) for the NV12 video slot.
+    /// Prefers HDR-capable planes (P010 + both BT.709 and BT.2020 COLOR_ENCODING) for the NV12 video slot.
     [[nodiscard]] auto BindDrmPlane(int planeIndex, uint32_t format) -> bool;
     /// Opt in to UNIVERSAL_PLANES + ATOMIC client caps, then cache CRTC and connector prop IDs.
     [[nodiscard]] auto LoadDrmProperties() -> bool;

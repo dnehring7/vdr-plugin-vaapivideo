@@ -10,17 +10,17 @@
  * Probed codecs:
  *   MPEG-2  (Simple, Main)                          -- SD broadcast
  *   H.264   (Constrained Baseline, Main, High, High 10) -- HD broadcast
- *   HEVC    (Main 8-bit, Main10 10-bit)             -- UHD + HDR
+ *   HEVC    (Main 8-bit, Main10 10-bit, Main 12 informational) -- UHD + HDR
  *   AV1     (Profile 0, 8-bit + 10-bit)             -- streaming / mediaplayer
  *   VP9     (Profile 0, Profile 2)                  -- streaming / mediaplayer
  *   VVC     (H.266 Main 10, 8-bit + 10-bit)         -- next-gen broadcast
  *
- * Each profile is tested against the surface format it requires (YUV420 for 8-bit, YUV420_10 for 10-bit), and one
- * P010 -> NV12 VPP job runs, as an allocation alone does not prove the conversion. VPP filters, HDR tone mapping
- * (HDR->SDR and the H2H path that re-masters HLG to HDR10) and deinterlacers are reported too. Per connector, the
- * sink EDID is parsed for HDR10 (PQ) / HLG / BT.2020 / HDR10+ and the Dolby Vision VSVDB -- the display half of the
- * HDR decision (DV for information only; VAAPI cannot decode it) -- and for its VRR ranges (HDMI 2.1 game-VRR, AMD
- * FreeSync, VESA range limits), next to the kernel's vrr_capable / VRR_ENABLED properties.
+ * Each profile is tested against the surface format it requires (YUV420 for 8-bit, YUV420_10 for 10-bit, YUV420_12 for
+ * Main 12), and one P010 -> NV12 VPP job runs, as an allocation alone does not prove the conversion. VPP filters, HDR
+ * tone mapping (HDR->SDR and the H2H path that re-masters HLG to HDR10) and deinterlacers are reported too. Per
+ * connector, the sink EDID is parsed for HDR10 (PQ) / HLG / BT.2020 / HDR10+ and the Dolby Vision VSVDB -- the display
+ * half of the HDR decision (DV for information only; VAAPI cannot decode it) -- and for its VRR ranges (HDMI 2.1
+ * game-VRR, AMD FreeSync, VESA range limits), next to the kernel's vrr_capable / VRR_ENABLED properties.
  *
  * Usage:   ./vaapivideo-probe [DRM node]   (default: the card the plugin picks; a render node: VAAPI only)
  * Build:   make probe (make lint covers it too); standalone:

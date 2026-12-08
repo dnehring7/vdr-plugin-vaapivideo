@@ -117,9 +117,9 @@ constexpr int AUDIO_DECODER_ERROR_LOG_INTERVAL_MS = 2000;
 constexpr int AUDIO_DECODER_GRACE_PACKETS = 3;
 /// Consecutive coreless DTS-HD units before passthrough gives up: one is the stray extension a seek can leave.
 constexpr int AUDIO_DTS_CORELESS_LIMIT = 2;
-/// The audio.h queue limits count ~32 ms AC-3 packets; a TrueHD access unit lasts 1/1200 s.
+/// The audio.h queue limits count ~32 ms AC-3 packets; a TrueHD access unit is 40 samples (1/1200 s at 48 kHz).
 constexpr size_t AUDIO_QUEUE_TRUEHD_SCALE = 38;
-/// Carrier frames of one TrueHD access unit (1/1200 s) on either HBR carrier (192 or 176.4 kHz).
+/// Carrier frames of one TrueHD access unit (40 samples, 4 carrier frames each) on either HBR carrier.
 constexpr int64_t AUDIO_TRUEHD_UNIT_FRAMES = 160;
 
 // --- Stream-start trace milestones (cAudioProcessor::startTrace; see StreamStartTrace in common.h) ---

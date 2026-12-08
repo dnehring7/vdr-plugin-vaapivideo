@@ -57,12 +57,15 @@ inline constexpr size_t DECODER_TRICK_QUEUE_CAPACITY = 1;
 /// Decoded output frame. Owns the AVFrame reference that keeps the VAAPI surface alive.
 /// The display thread releases it after the DRM pageflip retires the surface.
 struct VaapiFrame {
-    VaapiFrame() = default;
-    ~VaapiFrame() noexcept;
+    VaapiFrame() = default; ///< Empty; the decoder fills it.
+    ~VaapiFrame() noexcept; ///< Drops the surface reference (if owned) before graphToken.
+    ///@{
+    /// Owns a surface reference and travels by unique_ptr: no copies, no moves.
     VaapiFrame(const VaapiFrame &) = delete;
     VaapiFrame(VaapiFrame &&) noexcept = delete;
     auto operator=(const VaapiFrame &) -> VaapiFrame & = delete;
     auto operator=(VaapiFrame &&) noexcept -> VaapiFrame & = delete;
+    ///@}
 
     // ========================================================================
     // === DATA ===
@@ -95,11 +98,14 @@ class cVaapiDecoder : public cThread {
   public:
     /// Both pointers are borrowed and must outlive the decoder; neither thread is started until Initialize().
     cVaapiDecoder(cVaapiDisplay *display, VaapiContext *vaapiCtx);
-    ~cVaapiDecoder() noexcept override;
+    ~cVaapiDecoder() noexcept override; ///< Calls Shutdown().
+    ///@{
+    /// Its two threads point back at it: no copies, no moves.
     cVaapiDecoder(const cVaapiDecoder &) = delete;
     cVaapiDecoder(cVaapiDecoder &&) noexcept = delete;
     auto operator=(const cVaapiDecoder &) -> cVaapiDecoder & = delete;
     auto operator=(cVaapiDecoder &&) noexcept -> cVaapiDecoder & = delete;
+    ///@}
 
     // ========================================================================
     // === LIFECYCLE ===
@@ -111,10 +117,10 @@ class cVaapiDecoder : public cThread {
     /// Hook called once per decode-loop iteration, including the ~100 ms idle ticks, so the device gets a tick even
     /// while a scrambled channel delivers no PES. Set before Initialize() starts the thread.
     auto SetLoopTickCallback(std::function<void()> callback) -> void;
-    /// Hook the decode thread calls after a filter-graph build on the packet path: coded size plus the chain's
-    /// pre-fps-filter rate (field rate when deinterlacing: 1080i25 reports 50000 mHz), for the device's display-mode
-    /// policy on live TV and recordings, whose rate is unknown until FFmpeg has parsed the VUI. Set before
-    /// Initialize().
+    /// Hook the decode thread calls after a filter-graph build on the packet path: width, shown height (2x a field's)
+    /// plus the chain's pre-fps-filter rate (field rate when deinterlacing: 1080i25 reports 50000 mHz), for the
+    /// device's display-mode policy on live TV and recordings, whose rate is unknown until FFmpeg has parsed the VUI.
+    /// Set before Initialize().
     auto SetStreamFormatCallback(std::function<void(uint32_t width, uint32_t height, uint32_t rateMilliHz)> callback)
         -> void;
     auto Shutdown() -> void; ///< Stop both threads and release all resources. Idempotent via the stopping flag.
@@ -208,7 +214,7 @@ class cVaapiDecoder : public cThread {
     /// trick generation change. Feeds the device STC.
     [[nodiscard]] auto GetLastPts() const noexcept -> int64_t;
     [[nodiscard]] auto GetStreamAspect() const -> double; ///< Stream DAR (width x SAR / height), or 0.0 when closed.
-    [[nodiscard]] auto GetStreamHeight() const -> int;    ///< Coded stream height, or 0 when closed.
+    [[nodiscard]] auto GetStreamHeight() const -> int;    ///< Shown height (2x a field's), or 0 when closed.
     [[nodiscard]] auto GetStreamWidth() const -> int;     ///< Coded stream width, or 0 when closed.
 
     // ========================================================================
@@ -238,11 +244,14 @@ class cVaapiDecoder : public cThread {
       public:
         /// @p owner must outlive the thread; cVaapiDecoder::Shutdown() joins before tearing down members.
         explicit cPresenter(cVaapiDecoder *owner) noexcept : cThread("vaapivideo/present"), owner_(owner) {}
-        ~cPresenter() noexcept override = default;
+        ~cPresenter() noexcept override = default; ///< Already joined by cVaapiDecoder::Shutdown().
+        ///@{
+        /// A thread bound to its owner: no copies, no moves.
         cPresenter(const cPresenter &) = delete;
         cPresenter(cPresenter &&) noexcept = delete;
         auto operator=(const cPresenter &) -> cPresenter & = delete;
         auto operator=(cPresenter &&) noexcept -> cPresenter & = delete;
+        ///@}
 
         /// Public join wrapper (cThread::Cancel is protected).
         auto Stop(int waitSeconds) -> void { Cancel(waitSeconds); }
@@ -313,6 +322,8 @@ class cVaapiDecoder : public cThread {
     auto DrainCodecAtEos(std::vector<std::unique_ptr<VaapiFrame>> &outFrames) -> void;
     /// Label a NOPTS decoded frame from lastDecodedPts before it enters the chain. Caller holds codecMutex.
     auto FillMissingFramePts(AVFrame *frame) noexcept -> void;
+    /// Field geometry and colorimetry for decodedFrame; returns the shown height. Caller holds codecMutex.
+    [[nodiscard]] auto PrepareDecodedFrame() noexcept -> int;
     /// avcodec_flush_buffers() + drop the staging frames; the NOPTS label chain restarts. Caller holds codecMutex and
     /// vaDriverMutex.
     auto FlushCodecAndFrames() -> void;
@@ -425,8 +436,8 @@ class cVaapiDecoder : public cThread {
     // codecMutex and parserMutex are separate so the PES feed (EnqueueData()) parses while the decode thread is busy
     // in VAAPI; a shared mutex serializes the two, which in UHD-upscale replay costs enough GPU submission time to
     // show as sustained negative drift. av_parser_parse2() reads only immutable codecCtx fields (codec_id); whoever
-    // reopens, flushes or recreates codec or parser state (OpenCodecWithInfo(), FlushPipeline(), the trick
-    // transitions) takes both, in order.
+    // reopens or flushes codec state (OpenCodecWithInfo(), FlushPipeline(), the trick transitions) takes both, in
+    // order; a parser-only flush or recreate (FlushParser(), the PES feed) takes parserMutex alone.
     mutable cMutex codecMutex;  ///< Guards codec context + filter graph (decode thread vs reopen/clear).
     mutable cMutex parserMutex; ///< Guards parser context (EnqueueData vs reopen/clear).
     mutable cMutex packetMutex; ///< Guards packetQueue; also the mutex of packetCondition.
@@ -461,7 +472,8 @@ class cVaapiDecoder : public cThread {
     AVCodecID currentCodecId{AV_CODEC_ID_NONE}; ///< Codec ID currently open; used for reuse check and parser recreate.
     /// Staging for avcodec_receive_frame(); unref'd each iteration.
     std::unique_ptr<AVFrame, FreeAVFrame> decodedFrame;
-    bool forceCodecReopen{}; ///< Set by RequestCodecReopen(); cleared by OpenCodecWithInfo().
+    bool fieldPictures{false}; ///< Last frame was a field picture, shown at 2x height (codecMutex).
+    bool forceCodecReopen{};   ///< Set by RequestCodecReopen(); cleared by OpenCodecWithInfo().
     /// PTS of the last frame fed to the chain (codecMutex); plus one frame period, it labels a NOPTS frame. NOPTS
     /// after every codec flush.
     int64_t lastDecodedPts{AV_NOPTS_VALUE};

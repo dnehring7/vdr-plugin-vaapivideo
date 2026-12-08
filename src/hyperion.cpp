@@ -77,7 +77,7 @@ extern "C" {
 namespace {
 
 // --- Sender thread ---
-constexpr int HYPERION_AMBIENT_POLL_MS = 200; ///< Pace of the client while it sends no video
+constexpr int HYPERION_AMBIENT_POLL_MS = 200; ///< Pace of the client while nothing or an effect is picked
 constexpr int HYPERION_IDLE_POLL_MS = 1000;   ///< How often a switched-off client looks at the setting
 /// Shutdown() logs once when the thread takes this long to end (a DNS lookup or a VA call holds it).
 constexpr uint64_t HYPERION_SLOW_STOP_MS = 1000;
@@ -175,12 +175,13 @@ auto cHyperionClient::Shutdown() -> void {
     }
     wakeup.Signal();
     // No Cancel(): it kills the thread without joining, possibly inside a VA call that still uses what is released
-    // below. Action() sees `stopping` within HYPERION_STOP_POLL_MS; only a DNS lookup or a VA call takes longer.
+    // below. Action() sees `stopping` within HYPERION_STOP_POLL_MS (HYPERION_EFFECT_SETTLE_MS while an effect stops);
+    // only a DNS lookup or a VA call takes longer.
     const cTimeMs slowStop(static_cast<int>(HYPERION_SLOW_STOP_MS));
     bool slowLogged = false;
     while (!hasExited.load(std::memory_order_acquire)) {
         if (!slowLogged && slowStop.TimedOut()) {
-            isyslog("vaapivideo/hyperion: waiting for the sender thread (a DNS lookup or a VA call)");
+            isyslog("vaapivideo/hyperion: waiting for the sender thread (a DNS lookup, a VA call or an effect stop)");
             slowLogged = true;
         }
         cCondWait::SleepMs(10);

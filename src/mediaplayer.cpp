@@ -629,11 +629,12 @@ extern "C" auto InterruptOnStop(void *opaque) -> int {
     return (source != nullptr && source->IsIoInterrupted()) ? 1 : 0;
 }
 
-/// Subtitle codecs the converter can render: text codecs plus DVB bitmap. Other bitmap codecs (hdmv_pgs,
-/// xsub) are excluded as untested, although the render path is generic.
+/// Subtitle codecs the converter can render: text, DVB, PGS and VobSub. xsub is left out: only AVI carries
+/// it, with timing inside the bitmap packet.
 [[nodiscard]] auto IsSupportedSubtitleCodec(AVCodecID codec) noexcept -> bool {
     const bool knownCodec = codec == AV_CODEC_ID_SUBRIP || codec == AV_CODEC_ID_TEXT || codec == AV_CODEC_ID_MOV_TEXT ||
-                            codec == AV_CODEC_ID_ASS || codec == AV_CODEC_ID_SSA || codec == AV_CODEC_ID_DVB_SUBTITLE;
+                            codec == AV_CODEC_ID_ASS || codec == AV_CODEC_ID_SSA || codec == AV_CODEC_ID_DVB_SUBTITLE ||
+                            codec == AV_CODEC_ID_HDMV_PGS_SUBTITLE || codec == AV_CODEC_ID_DVD_SUBTITLE;
     // Don't advertise a track Open() would reject: this FFmpeg build may lack the decoder.
     return knownCodec && avcodec_find_decoder(codec) != nullptr;
 }
@@ -1247,7 +1248,7 @@ auto cVaapiMediaSource::PopulateStreamInfo() -> void {
         ptsOrigin90k = ContainerStart90k(formatCtx.get());
     }
 
-    // Supported subtitle streams only (hdmv_pgs, xsub are skipped), counted first to reserve once.
+    // Supported subtitle streams only, counted first to reserve once.
     unsigned subtitleCount = 0;
     for (unsigned i = 0; i < formatCtx->nb_streams; ++i) {
         if (IsSupportedSubtitleStream(formatCtx->streams[i])) {
@@ -1337,13 +1338,19 @@ namespace {
     return cString::sprintf("%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60);
 }
 
-/// Short codec label for the UI: "SRT"/"DVB" read better than FFmpeg's "subrip"/"dvb_subtitle".
+/// Short UI label: "PGS" reads better than FFmpeg's "hdmv_pgs_subtitle".
 [[nodiscard]] auto SubtitleCodecName(AVCodecID codecId) noexcept -> const char * {
-    if (codecId == AV_CODEC_ID_SUBRIP) {
-        return "SRT";
-    }
-    if (codecId == AV_CODEC_ID_DVB_SUBTITLE) {
-        return "DVB";
+    switch (codecId) {
+        case AV_CODEC_ID_SUBRIP:
+            return "SRT";
+        case AV_CODEC_ID_DVB_SUBTITLE:
+            return "DVB";
+        case AV_CODEC_ID_HDMV_PGS_SUBTITLE:
+            return "PGS";
+        case AV_CODEC_ID_DVD_SUBTITLE:
+            return "VobSub";
+        default:
+            break;
     }
     return avcodec_get_name(codecId);
 }
@@ -2413,9 +2420,8 @@ auto cVaapiPlayer::PerformTrickTransition(TrickCommand cmd) -> void {
     // reserve (clearEpoch bump in SetTrickSpeed), leaving the demux cursor that far ahead; the pre-trick
     // audio queue must never play into a trick; and the replay bar's position fallback needs re-arming.
     if (!SeekToMs(posMs)) {
-        // Fail closed on entry: without the re-anchor, trick mode would run the wrong timeline (and
-        // reverse would retry a seek that cannot work). A failed Exit re-anchor continues unmoved from
-        // the demux cursor, the least-surprise fallback.
+        // Fast and reverse entries fail closed: their purge leaves no timeline to run on (and reverse would
+        // retry a seek that cannot work). Slow entry and exits continue unmoved, the least-surprise fallback.
         if (cmd == TrickCommand::EnterForward || cmd == TrickCommand::EnterReverse) {
             AbortTrick("trick entry re-anchor seek failed");
         }
@@ -2660,7 +2666,7 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
     //   Play / Up       resume normal playback (from pause or any trick mode)
     //   Pause / Down    toggle pause; exits a trick mode into pause
     //   FastFwd/FastRew trick play (dvbplayer-style): fast fwd/rew from play, slow motion from
-    //                   pause; repeated presses cycle the speed notches (Setup.MultiSpeedMode)
+    //                   pause; repeated presses step up the speed notches (Setup.MultiSpeedMode)
     //   Left  / Right   short seek (-/+ 10 s); exits a trick mode first
     //   Green / Yellow  long  seek (-/+ 60 s); exits a trick mode first
     //   Blue            cycle manual zoom (Off -> 1 -> .. -> N -> Off)
@@ -3028,11 +3034,14 @@ class cTreeRemover final : public cThread {
         : cThread("vaapivideo/folder delete", true), fullPath(std::move(logPath)), name(std::move(entryName)) {
         (void)parent.Open(parentFd);
     }
-    ~cTreeRemover() noexcept override { Shutdown(); }
+    ~cTreeRemover() noexcept override { Shutdown(); } ///< Stops the delete between entries and joins.
+    ///@{
+    /// A running thread: no copies, no moves.
     cTreeRemover(const cTreeRemover &) = delete;
     cTreeRemover(cTreeRemover &&) = delete;
     auto operator=(const cTreeRemover &) -> cTreeRemover & = delete;
     auto operator=(cTreeRemover &&) -> cTreeRemover & = delete;
+    ///@}
 
     /// Action() is done: dropping the object no longer waits.
     [[nodiscard]] auto HasExited() const noexcept -> bool { return hasExited.load(std::memory_order_acquire); }

@@ -22,7 +22,7 @@ the plugin refuses to start without it.
 | Audio       | PCM decode/downmix with sink-driven multichannel output; IEC61937 passthrough (AC-3, E-AC-3, DTS, DTS-HD, TrueHD) |
 | Display     | DRM atomic mode-setting, double-buffered page-flip, BT.709 SDR + BT.2020 HDR10/HLG passthrough, optional runtime resolution / refresh-rate matching |
 | OSD         | True-color hardware overlay on a dedicated DRM plane, alpha-blended over the video plane           |
-| Mediaplayer | Local files (MP4, MKV, TS, WebM, …), http(s)/ftp URLs, m3u/m3u8 playlists, trick play (fast/slow, forward/backward), audio-track switching, text and DVB subtitles, resume bookmarks — see [Mediaplayer](#mediaplayer) |
+| Mediaplayer | Local files (MP4, MKV, TS, WebM, …), http(s)/ftp URLs, m3u/m3u8 playlists, trick play (fast/slow, forward/backward), audio-track switching, text and bitmap (DVB, PGS, VobSub) subtitles, resume bookmarks — see [Mediaplayer](#mediaplayer) |
 | DVD         | Output for the dvd plugin: menus, still frames, DVD subtitles, AC-3/DTS/LPCM/MPEG audio — see [DVD plugin](#dvd-plugin) |
 | Ambient light | The video on screen, scaled down on the GPU, sent to a Hyperion.ng server, or one of Hyperion's effects picked by remote — see [Ambient light](#ambient-light) |
 | A/V sync    | Audio-mastered, EMA-smoothed, proportional with hard-transient bypass — see [AVSYNC.md](AVSYNC.md) |
@@ -442,7 +442,8 @@ filter graph is rebuilt in place, no channel switch needed.
 By default the plugin programs the `--resolution` mode once at startup and
 never changes it. **All five switches in this group are off by default**: two
 policies decide *what* is tracked, three source switches decide *when* a change
-is allowed, and nothing happens until at least one of each is enabled.
+is allowed, and nothing happens until at least one of each is enabled (except
+the HDMI 3D variant for a declared-3D file; see [3D](#3d)).
 
 - **Match refresh rate** — picks the highest exact integer multiple of the
   source frame rate at or below `Maximum refresh rate` (default 60 Hz; the
@@ -574,15 +575,15 @@ deinterlacing, and IEC61937 audio passthrough work identically.
 | `Back` / `Stop`            | Return to the file browser                         |
 
 Rapid seek presses sum (`Right` three times = +30 s), also after a jump
-(`Prev`, `Right` = 0:10). Seeking lands on the keyframe at or before the
-requested position, so the resume point may be a second or two early. `Next`
+(`Prev`, `Right` = 0:10). Seeking plays from the requested position: the
+stretch from the preceding keyframe is decoded but not shown. `Next`
 lands a second before the end, so the file plays out into the next entry.
 
 ### Trick play
 
 `FastFwd` / `FastRew` follow VDR's dvbplayer semantics. From normal play they
 enter fast forward/rewind, stepping through keyframes at ×2/×4/×8 (repeated
-presses cycle the speed, shown in the replay bar as `1>>` … `3>>` / `<<1` …
+presses step the speed up, shown in the replay bar as `1>>` … `3>>` / `<<1` …
 `<<3`); from pause they enter slow motion (`1|>` / `<|1`, audio muted) at
 ½/¼/⅛ of real time in either direction, which resumes at the shown position.
 Slow rewind shows keyframes only, so at ⅛ each picture stays for seconds.
@@ -603,11 +604,10 @@ The initial track follows the VDR audio-language preference; compressed
 formats still pass through as IEC61937 when selected. If an audio codec cannot
 be opened, playback degrades to video-only instead of refusing the file.
 
-Embedded text subtitles (SubRip, ASS/SSA, mov_text) and DVB bitmap subtitles
-are selected with the **Subtitles** key via VDR's standard track chooser and
-rendered on the OSD, following VDR's subtitle transparency and offset
-settings. PGS and other bitmap formats are not rendered on the mediaplayer
-path.
+Embedded text subtitles (SubRip, ASS/SSA, mov_text) and bitmap subtitles
+(DVB, Blu-ray PGS, DVD VobSub) are selected with the **Subtitles** key via
+VDR's standard track chooser and rendered on the OSD, following VDR's subtitle
+transparency and offset settings.
 
 ### Playlists and resume
 
@@ -1055,7 +1055,7 @@ threading, buffering, correction regimes, diagnostics — is documented in
 | `src/hyperion.cpp`    | Ambient light: displayed surface → VPP 512×288 → 2×2 average → RGB24 → Hyperion.ng FlatBuffers; effects over JSON-RPC |
 | `src/osd.cpp`         | DRM dumb-buffer OSD overlay (ARGB8888 plane)                                          |
 | `src/mediaplayer.cpp` | libavformat demux, file browser, cControl with OSD replay bar                         |
-| `src/subtitle.cpp`    | Mediaplayer subtitle decode (SubRip/ASS/mov_text, DVB) + OSD rendering; DVD subpicture timing |
+| `src/subtitle.cpp`    | Mediaplayer subtitle decode (SubRip/ASS/mov_text, DVB/PGS/VobSub) + OSD rendering; DVD subpicture timing |
 | `src/stream.cpp`      | Codec detection, shared codec/profile data model, H.264/HEVC SPS probe                |
 | `src/pes.cpp`         | PES header parsing                                                                    |
 | `src/caps.cpp`        | GPU / display / audio-sink capability probing (VAAPI, EDID, ELD)                      |

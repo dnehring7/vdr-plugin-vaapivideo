@@ -153,7 +153,8 @@ inline constexpr int CONFIG_HDR_MODE_COUNT = static_cast<int>(HdrMode::Off) + 1;
 
 // The hardware (deinterlace_vaapi) modes, distinct from the user-facing DeinterlaceMode below: caps.cpp probes
 // which ones the driver advertises, and filter.cpp's ClampDeinterlaceMode() maps the user's Hw* choice onto the
-// best advertised one. Human labels live in DeinterlaceModeName(), never here.
+// best advertised one no better than it (Auto: the best advertised). Human labels live in DeinterlaceModeName(), never
+// here.
 
 /// VAAPI VPP deinterlace modes, numbered by descending quality so the numeric value IS the rank
 /// (lower = better). Quality order matches the caps probe.

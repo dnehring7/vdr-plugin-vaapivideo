@@ -20,7 +20,7 @@
  * Invariants: DisplayCaps carries capability bits only; the DRM property IDs for atomic commits
  * (DrmPlaneProps, HdrConnectorProps, ModesetProps) are mutable runtime state inside
  * cVaapiDisplay. AudioSinkCaps is the single source for passthrough eligibility and the PCM
- * fallback (rates, channel count), GpuCaps for the hardware codec/VPP flags.
+ * channel cap, GpuCaps for the hardware codec/VPP flags.
  */
 
 #ifndef VDR_VAAPIVIDEO_CAPS_H
@@ -151,7 +151,7 @@ struct AudioSinkCaps {
     // === PCM BASELINE ===
     // ========================================================================
     uint8_t pcmMaxChannels{2}; ///< Max linear-PCM channel count from the LPCM SADs; range 2..8
-    std::vector<int> pcmRates; ///< Supported LPCM sample rates (Hz), ascending, no duplicates; empty = {48000}
+    std::vector<int> pcmRates; ///< LPCM sample rates (Hz), ascending, unique; empty = {48000}. Diagnostics only
     /// CEA-861 Speaker Allocation mask (ELD byte 7, bits 6:0), 0 when absent: bit0 FL/FR, bit1 LFE, bit2 FC,
     /// bit3 RL/RR, bit4 RC, bit5 FLC/FRC, bit6 RLC/RRC. Diagnostics only; pcmMaxChannels drives the PCM cap.
     uint8_t speakerAlloc{0};

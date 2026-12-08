@@ -146,12 +146,15 @@ struct StreamModeRequest {
 /// Range-for iterable.
 class DrmDevices {
   public:
-    DrmDevices() = default;
-    ~DrmDevices() noexcept;
+    DrmDevices() = default; ///< Empty until Enumerate().
+    ~DrmDevices() noexcept; ///< Frees the libdrm device list.
+    ///@{
+    /// Owns the libdrm device list: no copies, no moves.
     DrmDevices(const DrmDevices &) = delete;
     DrmDevices(DrmDevices &&) noexcept = delete;
     auto operator=(const DrmDevices &) -> DrmDevices & = delete;
     auto operator=(DrmDevices &&) noexcept -> DrmDevices & = delete;
+    ///@}
 
     // ========================================================================
     // === ENUMERATION ===
@@ -177,12 +180,17 @@ class DrmDevices {
 /// primary promotion or Attach(); Detach() and pmExtern release it again.
 class cVaapiDevice : public cDevice {
   public:
-    cVaapiDevice();
+    cVaapiDevice(); ///< No hardware yet: Initialize() opens it (--detached: primary promotion or Attach()).
+    /// Unhooks the switch attacher, then demotes itself so VDR routes nothing into a half-destroyed device; then frees
+    /// subsystems and hardware.
     ~cVaapiDevice() noexcept override;
+    ///@{
+    /// VDR's device registry owns it by address: no copies, no moves.
     cVaapiDevice(const cVaapiDevice &) = delete;
     cVaapiDevice(cVaapiDevice &&) noexcept = delete;
     auto operator=(const cVaapiDevice &) -> cVaapiDevice & = delete;
     auto operator=(cVaapiDevice &&) noexcept -> cVaapiDevice & = delete;
+    ///@}
 
     // ========================================================================
     // === cDevice OVERRIDES (public in cDevice) ===
@@ -233,7 +241,7 @@ class cVaapiDevice : public cDevice {
     /// after a detached startup, or a resume after Detach().
     [[nodiscard]] auto Attach() -> bool;
     /// Stop all threads and release DRM/VAAPI hardware; Attach() resumes. False when yielding VDR's VT to the
-    /// text console failed: the hardware IS released, but the user must press `Alt+F<n>` (or add
+    /// text console failed: the hardware IS released, but the user must press `Ctrl+Alt+F<n>` (or add
     /// CAP_SYS_TTY_CONFIG to the systemd drop-in; see README).
     auto Detach() -> bool;
     /// Latch the device arguments and, unless @p deferred, attach the hardware now. Deferred, the device stays

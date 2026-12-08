@@ -549,11 +549,14 @@ class cVaapiSwitchAttacher : public cStatus {
   public:
     /// Registers with VDR's cStatus list; reacts to switches of @p ownerDevice only.
     explicit cVaapiSwitchAttacher(const cVaapiDevice *ownerDevice) : owner(ownerDevice) {}
-    ~cVaapiSwitchAttacher() noexcept override = default;
+    ~cVaapiSwitchAttacher() noexcept override = default; ///< cStatus unregisters it.
+    ///@{
+    /// VDR lists it by address in cStatus: no copies, no moves.
     cVaapiSwitchAttacher(const cVaapiSwitchAttacher &) = delete;
     cVaapiSwitchAttacher(cVaapiSwitchAttacher &&) noexcept = delete;
     auto operator=(const cVaapiSwitchAttacher &) -> cVaapiSwitchAttacher & = delete;
     auto operator=(cVaapiSwitchAttacher &&) noexcept -> cVaapiSwitchAttacher & = delete;
+    ///@}
 
   protected:
     /// Attaches the transfer player launched by a live switch on our primary device, if it is one.
@@ -1831,7 +1834,8 @@ namespace {
 }
 
 auto cVaapiDevice::DisarmModeCandidate() -> void {
-    // Lock-free fast path: a candidate is armed for ~1.5 s at most, so most calls have nothing to drop.
+    // Lock-free fast path: a candidate is armed for 1.5 s (a throttled one up to 3 s), so most calls have nothing
+    // to drop.
     if (modeCandidateDueMs.load(std::memory_order_acquire) == 0) {
         return;
     }

@@ -65,6 +65,7 @@ class ProbeVaDisplay {
   public:
     /// Takes over @p display and its render node @p fd.
     ProbeVaDisplay(VADisplay display, int fd) noexcept : display_{display}, fd_{fd} {}
+    /// vaTerminate() first: the display still uses the fd.
     ~ProbeVaDisplay() noexcept {
         if (display_) {
             vaTerminate(display_);
@@ -73,10 +74,13 @@ class ProbeVaDisplay {
             close(fd_);
         }
     }
+    ///@{
+    /// Sole owner of the display and its fd: no copies, no moves.
     ProbeVaDisplay(const ProbeVaDisplay &) = delete;
     ProbeVaDisplay(ProbeVaDisplay &&) = delete;
     auto operator=(const ProbeVaDisplay &) -> ProbeVaDisplay & = delete;
     auto operator=(ProbeVaDisplay &&) -> ProbeVaDisplay & = delete;
+    ///@}
 
   private:
     VADisplay display_; ///< Terminated first

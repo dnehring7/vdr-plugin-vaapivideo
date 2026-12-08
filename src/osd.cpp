@@ -8,10 +8,9 @@
  * rendered ARGB8888 into the mmap'd buffer, and the display thread picks up the framebuffer id and
  * geometry (cVaapiDisplay::SetOsd()) on its next atomic commit.
  *
- * Threading: Flush() renders under VDR's LOCK_PIXMAPS on the main thread and calls UpdateOsd()
- * only after releasing it, so the global pixmap lock never waits on the display. KMS scans the
- * dumb buffer directly, so a buffer must outlive every commit that referenced its fbId (see
- * ~cVaapiOsd).
+ * Threading: Flush() renders under VDR's LOCK_PIXMAPS on the OSD owner's thread (main, subtitle or dvd
+ * player) and calls UpdateOsd() only after releasing it, so the global pixmap lock never waits on the display. KMS
+ * scans the dumb buffer directly, so a buffer must outlive every commit that referenced its fbId (see ~cVaapiOsd).
  */
 
 #include "osd.h"
@@ -335,8 +334,8 @@ cVaapiOsd::~cVaapiOsd() noexcept {
 auto cVaapiOsd::Flush() -> void {
     // The state mutex spans every pixel write: ReleaseAllOsdResources() (SVDRP DETA thread) unmaps
     // the buffer and ~cVaapiOsdProvider orphans this OSD, both under it, so pixels_/provider_ stay
-    // valid for the whole flush. Cheap across UpdateOsd(): only the rare SVDRP grab/detach contends
-    // it, never the display thread.
+    // valid for the whole flush. Cheap across UpdateOsd(): only other OSD owners and the rare SVDRP
+    // grab/detach contend it, never the display thread.
     const cMutexLock bufferLock(&providerState_->mutex);
     const auto *const provider = provider_.load(std::memory_order_acquire);
     if (!provider || !pixels_) [[unlikely]] {
@@ -379,13 +378,12 @@ auto cVaapiOsd::Flush() -> void {
 
     // Outside LOCK_PIXMAPS: UpdateOsd() takes the display's osdMutex, which the display thread also
     // takes on every commit, and VDR's global pixmap lock must not wait on that. Only fbId and
-    // geometry go over; KMS scans the dumb buffer directly.
-    if (rendered) {
-        provider->UpdateOsd(*this);
-        return;
-    }
-
-    if (IsTrueColor()) {
+    // geometry go over; KMS scans the dumb buffer directly. An inactive OSD (subtitles under a menu) still
+    // renders into its own buffer but leaves the plane to the active one; SetActive(true) publishes it.
+    if (rendered || IsTrueColor()) {
+        if (rendered && Active()) {
+            provider->UpdateOsd(*this);
+        }
         return;
     }
 
@@ -423,8 +421,25 @@ auto cVaapiOsd::Flush() -> void {
         bitmap->Clean();
     }
 
-    if (anyDirty) {
+    if (anyDirty && Active()) {
         provider->UpdateOsd(*this);
+    }
+}
+
+auto cVaapiOsd::SetActive(const bool on) -> void {
+    // VDR calls this from whichever thread opens or closes another OSD. Under Flush()'s mutex, a flush
+    // never publishes after the switch, and the owner's thread alone touches the pixmaps.
+    const cMutexLock lock(&providerState_->mutex);
+    if (on == Active()) {
+        return;
+    }
+    cOsd::SetActive(on);
+    if (auto *provider = provider_.load(std::memory_order_acquire); provider && framebufferId_ != 0) {
+        if (on) {
+            provider->UpdateOsd(*this);
+        } else {
+            provider->HideOsd(framebufferId_);
+        }
     }
 }
 

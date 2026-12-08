@@ -137,8 +137,8 @@ msgstr "Viive: musta ja valkoinen"
 msgid "LEDs ahead of the screen: raise Hyperion's smoothing delay"
 msgstr "LEDit kuvaa edellä: kasvata Hyperionin pehmennyksen viivettä"
 
-msgid "Up/Down: next pattern, Left/Right: step, Back: end"
-msgstr "Ylös/Alas: seuraava kuvio, Vasen/Oikea: askel, Takaisin: lopeta"
+msgid "Up/Down: pattern, Left/Right: step, OK/Back: end"
+msgstr "Ylös/Alas: kuvio, Vasen/Oikea: askel, OK/Takaisin: lopeta"
 
 msgid "Test pattern"
 msgstr "Testikuva"

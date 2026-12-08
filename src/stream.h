@@ -29,7 +29,7 @@
 /// field order.
 struct AudioStreamInfo {
     uint64_t channelMask{0};             ///< Container's native speaker mask, read for raw PCM only; 0 = unknown
-    int channels{0};                     ///< Decoded output channel count
+    int channels{0};                     ///< Source channel count: raw PCM's input layout, else a hint
     AVCodecID codecId{AV_CODEC_ID_NONE}; ///< FFmpeg codec identifier
     const uint8_t *extradata{nullptr};   ///< Non-owning; caller owns the buffer lifetime
     int extradataSize{0};                ///< Byte length of @c extradata
@@ -219,12 +219,15 @@ enum class MediaPacketStream : uint8_t { Video, Audio, Subtitle };
 ///  - Callers serialize access; implementations need not be thread-safe.
 class IMediaSource {
   public:
-    IMediaSource() = default;
-    virtual ~IMediaSource() noexcept = default;
+    IMediaSource() = default;                   ///< Interface: no state.
+    virtual ~IMediaSource() noexcept = default; ///< Virtual: callers delete through the interface.
+    ///@{
+    /// Implementations own I/O state: no copies, no moves.
     IMediaSource(const IMediaSource &) = delete;
     IMediaSource(IMediaSource &&) noexcept = delete;
     auto operator=(const IMediaSource &) -> IMediaSource & = delete;
     auto operator=(IMediaSource &&) noexcept -> IMediaSource & = delete;
+    ///@}
 
     // ========================================================================
     // === PACKET INPUT ===

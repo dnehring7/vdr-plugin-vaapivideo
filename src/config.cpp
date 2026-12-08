@@ -292,7 +292,8 @@ namespace {
 
 namespace {
 
-/// Guards VaapiConfig::hyperionServer: the setup menu writes it on the main thread, the Hyperion client reads it.
+/// Guards the Hyperion members of VaapiConfig (ambient, effects, server, status): the main thread and the
+/// Hyperion client share them.
 [[nodiscard]] auto HyperionMutex() -> cMutex & {
     static cMutex mutex;
     return mutex;

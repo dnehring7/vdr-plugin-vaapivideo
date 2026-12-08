@@ -211,11 +211,14 @@ class cHyperionClient : public cThread {
   public:
     /// @p display must outlive this object; @p hwDevice is referenced.
     cHyperionClient(cVaapiDisplay *display, AVBufferRef *hwDevice);
-    ~cHyperionClient() noexcept override;
+    ~cHyperionClient() noexcept override; ///< Calls Shutdown() unless done.
+    ///@{
+    /// Owns a thread, its connection and VA state: no copies, no moves.
     cHyperionClient(const cHyperionClient &) = delete;
     cHyperionClient(cHyperionClient &&) noexcept = delete;
     auto operator=(const cHyperionClient &) -> cHyperionClient & = delete;
     auto operator=(cHyperionClient &&) noexcept -> cHyperionClient & = delete;
+    ///@}
 
     // ========================================================================
     // === LIFECYCLE ===
@@ -269,7 +272,8 @@ class cHyperionClient : public cThread {
     auto ReportJsonFailure(std::string_view failure) -> void;
     /// Start the effect @p name, or check that it still runs.
     auto RunEffect(const std::string &name, uint64_t now) -> void;
-    /// Stop the effect we started, if any; false with the reason in @p failure. Waits watch @p abort.
+    /// Stop the effect we started, if any; false with the reason in @p failure. Socket waits watch @p abort, the
+    /// HYPERION_EFFECT_SETTLE_MS pauses between end checks do not.
     [[nodiscard]] auto StopEffect(const std::atomic<bool> &abort, std::string &failure) -> bool;
 
     // ========================================================================
@@ -317,7 +321,7 @@ class cHyperionClient : public cThread {
     std::string appliedEffect;    ///< Effect we started at our priority and have not cleared since; empty = none
     bool effectLost{};            ///< appliedEffect may be gone (Hyperion left, or does not list it): start it again
     std::string effectRefused;    ///< Effect Hyperion refused (logged): not asked for again until the pick changes
-    bool effectsListed{};         ///< vaapiConfig has Hyperion's effect names from this server
+    bool effectsListed{};         ///< Effect names asked of this server; again only when a menu or AMBI wants them
     uint64_t effectStartDueMs{};  ///< No effect start before this: Hyperion first drops the video priority we left
     int effectStarts{};           ///< Starts of the asked effect that did not stay on; stops retrying at a limit
     uint64_t effectVerifyDueMs{}; ///< When to check that appliedEffect really runs; 0 = checked

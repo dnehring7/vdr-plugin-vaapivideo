@@ -4,7 +4,7 @@
  * @file subtitle.cpp
  * @brief cSubtitleConverter: decode subtitle cues and pace them onto the OSD.
  *
- * See subtitle.h for the threading model and the rendering path. DVB palette bitmaps are rebuilt
+ * See subtitle.h for the threading model and the rendering path. Palette bitmaps are rebuilt
  * as VDR cBitmaps and scaled onto the OSD.
  */
 
@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -42,6 +43,7 @@ extern "C" {
 #include <libavcodec/codec_par.h>
 #include <libavcodec/packet.h>
 #include <libavutil/avutil.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/rational.h>
 }
 #pragma GCC diagnostic pop
@@ -70,7 +72,7 @@ constexpr int64_t SUBTITLE_CUE_DURATION_MAX_90K = 90000LL * 3600;
 /// ascending-start order.
 constexpr uint32_t SUBTITLE_CUE_START_DELAY_MAX_MS = 60000;
 ///@{
-/// SD PAL canvas for a DVB stream without a DDS.
+/// SD PAL canvas for a bitmap stream that declares none (DVB without a DDS).
 constexpr int SUBTITLE_DVB_CANVAS_HEIGHT = 576;
 constexpr int SUBTITLE_DVB_CANVAS_WIDTH = 720;
 ///@}
@@ -405,9 +407,9 @@ auto AppendAssLines(const char *ass, std::vector<cSubtitleConverter::Line> &out)
     AppendLinesFromMarkup(commas == 8 ? s.substr(pos) : s, out);
 }
 
-// --- Bitmap (DVB) decode ---
+// --- Bitmap (DVB, PGS, VobSub) decode ---
 
-/// Build a VDR indexed bitmap from one decoded DVB region. FFmpeg's palette (data[1]) is already
+/// Build a VDR indexed bitmap from one decoded bitmap region. FFmpeg's palette (data[1]) is already
 /// VDR's 0xAARRGGBB tColor layout; pixels (data[0]) are one index per byte, rows padded to linesize[0].
 /// Alpha is rescaled by subtitle transparency, mirroring cDvbSubtitleConverter (index 0 = background).
 [[nodiscard]] auto BuildRegionBitmap(const AVSubtitleRect *rect) -> std::shared_ptr<const cBitmap> {
@@ -464,7 +466,10 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
     }
     // DTS fallback: subtitles have no frame reorder, so DTS == PTS.
     const int64_t packetPts90k = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
-    if (packetPts90k == AV_NOPTS_VALUE) {
+    // PGS from TS/m2ts comes one segment per packet and completes at the END segment, whose timestamp (if
+    // any) is not the presentation time; the decoder stamps sub.pts from the presentation segment instead.
+    const bool isPgs = codecCtx_->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE;
+    if (packetPts90k == AV_NOPTS_VALUE && !isPgs) {
         return; // an untimestamped cue cannot be placed: drop it rather than guess
     }
 
@@ -480,35 +485,44 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
         avsubtitle_free(&sub);
         return;
     }
+    int64_t cuePts90k = packetPts90k;
+    if (isPgs && sub.pts != AV_NOPTS_VALUE) {
+        constexpr AVRational kAvTimeBase{.num = 1, .den = AV_TIME_BASE};
+        constexpr AVRational k90kHz{.num = 1, .den = 90000};
+        cuePts90k = av_rescale_q(sub.pts, kAvTimeBase, k90kHz);
+    }
 
-    // start_display_time is an offset from the packet pts, almost always 0. A corrupt huge one (an
-    // all-ones sentinel too) would break the ascending-start order and park Action()'s scan behind it.
-    if (sub.start_display_time > SUBTITLE_CUE_START_DELAY_MAX_MS) [[unlikely]] {
+    // start_display_time delays the cue from its pts (VobSub's SPU start command), almost always 0. A
+    // corrupt huge one (an all-ones sentinel too) would hold a queue slot for a cue that never comes.
+    if (cuePts90k == AV_NOPTS_VALUE || sub.start_display_time > SUBTITLE_CUE_START_DELAY_MAX_MS) [[unlikely]] {
         avsubtitle_free(&sub);
         return;
     }
     // All window arithmetic is checked, not saturated: a saturated INT64_MAX would pose as a real
     // (unprunable) timestamp. The display-time products cannot overflow (uint32 ms * 90 < 2^39).
-    const auto startOpt = CheckedAdd90k(packetPts90k, static_cast<int64_t>(sub.start_display_time) * PTS_TICKS_PER_MS);
-    const auto defaultEndOpt = CheckedAdd90k(packetPts90k, SUBTITLE_CUE_DURATION_DEFAULT_90K);
+    const auto startOpt = CheckedAdd90k(cuePts90k, static_cast<int64_t>(sub.start_display_time) * PTS_TICKS_PER_MS);
+    const auto defaultEndOpt = CheckedAdd90k(cuePts90k, SUBTITLE_CUE_DURATION_DEFAULT_90K);
     if (!startOpt || !defaultEndOpt) [[unlikely]] {
         avsubtitle_free(&sub);
         return;
     }
     const int64_t start90k = *startOpt;
-    // DVB trusts the decoder's page timeout (sub.end_display_time, like VDR core) over a possibly wrong
-    // container duration; text trusts the packet duration first (muxers set it to the cue length). Each
-    // falls back to the other, then to the default; an absent or overflowing source stays nullopt.
-    const bool preferDecoderTiming = codecCtx_->codec_id == AV_CODEC_ID_DVB_SUBTITLE;
+    // DVB and VobSub trust the decoder end (page timeout, SPU stop command): MP4 and mkvmerge may stretch
+    // the packet duration to the next cue. Text trusts the packet duration (muxers set the cue length).
+    // Each falls back to the other, then to the default; an absent or overflowing source stays nullopt.
+    const bool preferDecoderTiming =
+        codecCtx_->codec_id == AV_CODEC_ID_DVB_SUBTITLE || codecCtx_->codec_id == AV_CODEC_ID_DVD_SUBTITLE;
     std::optional<int64_t> durationEnd;
     if (packet->duration > 0) {
-        durationEnd = CheckedAdd90k(packetPts90k, packet->duration);
+        durationEnd = CheckedAdd90k(cuePts90k, packet->duration);
     }
     std::optional<int64_t> decoderEnd;
     if (sub.end_display_time != 0 && sub.end_display_time != UINT32_MAX) {
-        decoderEnd = CheckedAdd90k(packetPts90k, static_cast<int64_t>(sub.end_display_time) * PTS_TICKS_PER_MS);
+        decoderEnd = CheckedAdd90k(cuePts90k, static_cast<int64_t>(sub.end_display_time) * PTS_TICKS_PER_MS);
     }
-    int64_t end90k = *defaultEndOpt; // neither source carries usable timing
+    // Neither source has timing. PGS (UINT32_MAX) has no end: the page holds until the next display set,
+    // bounded by the cap below.
+    int64_t end90k = sub.end_display_time == UINT32_MAX ? std::numeric_limits<int64_t>::max() : *defaultEndOpt;
     if (preferDecoderTiming) {
         if (decoderEnd) {
             end90k = *decoderEnd;
@@ -553,29 +567,32 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
             }
         }
     }
-    // Canvas = the DVB display definition segment, which the decoder reports on the codec context; SD
-    // PAL when the stream has no DDS.
+    // Canvas = what the decoder reports on the codec context (DVB display definition, PGS presentation
+    // segment, VobSub "size:" line); SD PAL when the stream declares none.
     if (!cue.regions.empty()) {
         cue.canvasW = codecCtx_->width > 0 ? codecCtx_->width : SUBTITLE_DVB_CANVAS_WIDTH;
         cue.canvasH = codecCtx_->height > 0 ? codecCtx_->height : SUBTITLE_DVB_CANVAS_HEIGHT;
     }
     avsubtitle_free(&sub);
 
-    // Demux delivers packets in ascending start order, so push_back keeps cues_ sorted, which Action()'s
-    // front pruning and scan rely on.
+    // Insert in start order, which Action()'s front pruning and scan rely on: a start delay can make a cue
+    // start after one from a later packet.
     const cMutexLock lock(&cueMutex_);
-    const bool priorIsBitmap = !cues_.empty() && !cues_.back().regions.empty();
-    if (cue.lines.empty() && cue.regions.empty()) {
-        // Empty decode = DVB clear (end-of-display-set): end the on-screen page now, don't queue a blank.
-        if (priorIsBitmap && cues_.back().end90k > start90k) {
-            cues_.back().end90k = start90k;
+    const auto next = std::ranges::upper_bound(cues_, start90k, {}, &Cue::start90k);
+    const bool isClear = cue.lines.empty() && cue.regions.empty();
+    // A bitmap page or an empty decode (DVB end of display set, empty PGS display set) ends the page before
+    // it; a bitmap page also ends where the next one starts. Cap BEFORE the capacity check: even when the
+    // new page is dropped, the old one must stop on time.
+    if ((isClear || !cue.regions.empty()) && next != cues_.begin()) {
+        if (Cue &prior = *std::prev(next); !prior.regions.empty()) {
+            prior.end90k = std::min(prior.end90k, start90k);
         }
-        return;
     }
-    // A new DVB page supersedes the prior one before its timeout. Cap BEFORE the capacity check: even
-    // when the new page is dropped, the old one must stop on time.
-    if (!cue.regions.empty() && priorIsBitmap && cues_.back().end90k > start90k) {
-        cues_.back().end90k = start90k;
+    if (isClear) {
+        return; // nothing to queue
+    }
+    if (!cue.regions.empty() && next != cues_.end()) {
+        cue.end90k = std::min(cue.end90k, next->start90k);
     }
     if (cues_.size() >= SUBTITLE_QUEUE_CAPACITY) {
         return; // a front-loaded / malformed stream could queue cues faster than the clock prunes them
@@ -584,7 +601,7 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
     if (nextCueSerial_ == 0) {
         nextCueSerial_ = 1; // skip the reserved 0 on (64-bit, so theoretical) wrap
     }
-    cues_.push_back(std::move(cue));
+    cues_.insert(next, std::move(cue));
 }
 
 // ============================================================================
@@ -609,33 +626,34 @@ auto cSubtitleConverter::Action() -> void {
         }
         if (clock90k >= 0) {
             Cue activeCue;
-            uint64_t activeSerial = 0;
-            bool haveActive = false;
+            uint64_t activeSerial = 0; // 0 = no cue holds the clock (serials start at 1)
             {
                 const cMutexLock lock(&cueMutex_);
                 // Drop ended cues; the queue is in ascending start order.
                 while (!cues_.empty() && cues_.front().end90k <= clock90k) {
                     cues_.pop_front();
                 }
+                const Cue *latest = nullptr; // latest cue whose window holds the clock
                 for (const Cue &cue : cues_) {
                     if (cue.start90k > clock90k) {
                         break; // future cue: nothing later can match
                     }
                     if (clock90k < cue.end90k) {
-                        // Latest cue whose window holds the clock. Copy it only if not yet shown, so
-                        // the steady-state tick copies nothing.
-                        activeSerial = cue.serial;
-                        if (cue.serial != shownCueSerial_) {
-                            activeCue = cue;
-                        }
-                        haveActive = true;
+                        latest = &cue;
+                    }
+                }
+                // Copy only a cue not yet shown, so the steady-state tick copies nothing.
+                if (latest != nullptr) {
+                    activeSerial = latest->serial;
+                    if (activeSerial != shownCueSerial_) {
+                        activeCue = *latest;
                     }
                 }
             }
 
-            if (haveActive) {
+            if (activeSerial != 0) {
                 // Latch the serial only on a successful draw, so a transient OSD failure retries next
-                // tick. A track is purely text or purely DVB bitmap.
+                // tick. A track is purely text or purely bitmap.
                 if (activeSerial != shownCueSerial_) {
                     const bool shown = activeCue.regions.empty() ? ShowTextCue(activeCue) : ShowBitmapCue(activeCue);
                     if (shown) {
@@ -692,8 +710,8 @@ auto cSubtitleConverter::ShowBitmapCue(const Cue &cue) -> bool {
     }
     int osdWidth = 0;
     int osdHeight = 0;
-    double aspect = 1.0;
-    device_->GetOsdSize(osdWidth, osdHeight, aspect);
+    double outputPixelAspect = 1.0;
+    device_->GetOsdSize(osdWidth, osdHeight, outputPixelAspect);
     if (osdWidth <= 0 || osdHeight <= 0) {
         return false;
     }
@@ -731,15 +749,29 @@ auto cSubtitleConverter::ShowBitmapCue(const Cue &cue) -> bool {
     const int bboxW = x2 - x1;
     const int bboxH = y2 - y1;
 
-    // Aspect-preserving fit, like cDvbSubtitleConverter::SetOsdData; honor the offset, stay on screen.
-    const double factor = std::min(static_cast<double>(osdWidth) / canvasW, static_cast<double>(osdHeight) / canvasH);
-    const double deltaX = (osdWidth - (canvasW * factor)) / 2.0;
-    const double deltaY = (osdHeight - (canvasH * factor)) / 2.0;
-    const int areaW = std::max(1, static_cast<int>(std::lround(bboxW * factor)));
-    const int areaH = std::max(1, static_cast<int>(std::lround(bboxH * factor)));
+    // A canvas of the video's size uses its pixels, so it takes the video's display aspect (16:9 DVD: 720 px
+    // stored, 1024 shown). Others keep square pixels, like cDvbSubtitleConverter::SetOsdData. Fit, center,
+    // honor the offset, stay on screen.
+    int videoW = 0;
+    int videoH = 0;
+    double videoAspect = 0.0;
+    device_->GetVideoSize(videoW, videoH, videoAspect);
+    const double canvasAspect = videoW == canvasW && videoH == canvasH && videoAspect > 0.0
+                                    ? videoAspect
+                                    : static_cast<double>(canvasW) / canvasH;
+    // In OSD raster pixels the shape divides by the output pixel aspect, as the video fit does (64:45 on
+    // anamorphic SD timings, else 1).
+    const double rasterAspect = canvasAspect / (outputPixelAspect > 0.0 ? outputPixelAspect : 1.0);
+    const double factorY =
+        std::min(static_cast<double>(osdHeight) / canvasH, static_cast<double>(osdWidth) / (canvasH * rasterAspect));
+    const double factorX = factorY * rasterAspect * canvasH / canvasW;
+    const double deltaX = (osdWidth - (canvasW * factorX)) / 2.0;
+    const double deltaY = (osdHeight - (canvasH * factorY)) / 2.0;
+    const int areaW = std::max(1, static_cast<int>(std::lround(bboxW * factorX)));
+    const int areaH = std::max(1, static_cast<int>(std::lround(bboxH * factorY)));
     const int left =
-        std::clamp(static_cast<int>(std::lround(deltaX + (factor * x1))), 0, std::max(0, osdWidth - areaW));
-    const int top = std::clamp(static_cast<int>(std::lround(deltaY + (factor * y1))) + Setup.SubtitleOffset, 0,
+        std::clamp(static_cast<int>(std::lround(deltaX + (factorX * x1))), 0, std::max(0, osdWidth - areaW));
+    const int top = std::clamp(static_cast<int>(std::lround(deltaY + (factorY * y1))) + Setup.SubtitleOffset, 0,
                                std::max(0, osdHeight - areaH));
 
     const bool reuse =
@@ -765,9 +797,12 @@ auto cSubtitleConverter::ShowBitmapCue(const Cue &cue) -> bool {
 
     // OSD origin = the bbox top-left.
     for (const BitmapRegion &region : cue.regions) {
-        const int rx = static_cast<int>(std::lround(factor * (region.x - x1)));
-        const int ry = static_cast<int>(std::lround(factor * (region.y - y1)));
-        osd_->DrawScaledBitmap(rx, ry, *region.bitmap, factor, factor, Setup.AntiAlias != 0);
+        const int rx = static_cast<int>(std::lround(factorX * (region.x - x1)));
+        const int ry = static_cast<int>(std::lround(factorY * (region.y - y1)));
+        // VDR's antialiased upscaler reads a 2x2 neighborhood: a one-pixel-wide or -high region would
+        // read before its bitmap.
+        const bool antiAlias = Setup.AntiAlias != 0 && region.bitmap->Width() > 1 && region.bitmap->Height() > 1;
+        osd_->DrawScaledBitmap(rx, ry, *region.bitmap, factorX, factorY, antiAlias);
     }
     osd_->Flush();
     return true;

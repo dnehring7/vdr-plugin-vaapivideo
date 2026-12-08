@@ -122,11 +122,14 @@ class cVaapiMediaSource final : public IMediaSource {
     /// @p interrupt once an aborted read has consumed it.
     explicit cVaapiMediaSource(std::atomic<bool> *stop = nullptr, std::atomic<bool> *interrupt = nullptr) noexcept
         : interruptFlag(interrupt), stopFlag(stop) {}
-    ~cVaapiMediaSource() noexcept override;
+    ~cVaapiMediaSource() noexcept override; ///< Calls Close().
+    ///@{
+    /// Owns the demuxer: no copies, no moves.
     cVaapiMediaSource(const cVaapiMediaSource &) = delete;
     cVaapiMediaSource(cVaapiMediaSource &&) noexcept = delete;
     auto operator=(const cVaapiMediaSource &) -> cVaapiMediaSource & = delete;
     auto operator=(cVaapiMediaSource &&) noexcept -> cVaapiMediaSource & = delete;
+    ///@}
 
     // ========================================================================
     // === NESTED TYPES ===
@@ -142,11 +145,11 @@ class cVaapiMediaSource final : public IMediaSource {
         AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base (drives Rebase90k)
     };
 
-    /// One supported subtitle stream (text or DVB bitmap). @c codecpar borrows formatCtx's AVStream, so it
+    /// One supported subtitle stream (text or bitmap). @c codecpar borrows formatCtx's AVStream, so it
     /// is valid only while the source is open; the converter copies what it needs when opening its decoder.
     struct SubtitleTrackDesc {
         int avStreamIndex{-1};                       ///< Index into formatCtx->streams
-        AVCodecID codecId{AV_CODEC_ID_NONE};         ///< Subtitle codec (text or dvb_subtitle)
+        AVCodecID codecId{AV_CODEC_ID_NONE};         ///< Subtitle codec (text or bitmap)
         const AVCodecParameters *codecpar{nullptr};  ///< Borrowed; used to open the converter's decoder
         std::string language;                        ///< ISO-639 from the "language" metadata tag; "" if absent
         AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base (drives Rebase90k)
@@ -184,7 +187,7 @@ class cVaapiMediaSource final : public IMediaSource {
     // === STREAM INFO ===
     // ========================================================================
     [[nodiscard]] auto GetDurationMs() const noexcept -> int; ///< Length from the timeline origin; 0 = unknown (live)
-    /// Coded (width, height) of the video stream in px; {0, 0} for audio-only input.
+    /// Coded (width, height) of the video stream in px; {0, 0} before Open().
     [[nodiscard]] auto GetVideoCodedSize() const noexcept -> std::pair<int, int> {
         return {videoInfo.codedWidth, videoInfo.codedHeight};
     }
@@ -207,7 +210,7 @@ class cVaapiMediaSource final : public IMediaSource {
     // ========================================================================
     /// Index into GetSubtitleTracks() of the routed stream; -1 = subtitles off (the default).
     [[nodiscard]] auto GetCurrentSubtitleTrack() const noexcept -> int { return currentSubtitleTrack; }
-    /// Selectable subtitle streams (text + DVB bitmap only); the index doubles as the chooser menu index.
+    /// Selectable subtitle streams (text + DVB/PGS/VobSub bitmap); the index doubles as the chooser menu index.
     [[nodiscard]] auto GetSubtitleTracks() const noexcept -> const std::vector<SubtitleTrackDesc> & {
         return subtitleTracks;
     }
@@ -294,11 +297,15 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// @p uri is what the user selected (media file, .m3u path or URL), the bookmark identity; @p startMs
     /// is the absolute resume position of the FIRST entry (0 = start).
     explicit cVaapiPlayer(std::string uri, std::vector<PlaylistEntry> entries, int startMs);
+    /// Full teardown here: ~cPlayer's Detach() reaches only the empty base Activate(), never ours.
     ~cVaapiPlayer() noexcept override;
+    ///@{
+    /// Owns threads that point back at it: no copies, no moves.
     cVaapiPlayer(const cVaapiPlayer &) = delete;
     cVaapiPlayer(cVaapiPlayer &&) noexcept = delete;
     auto operator=(const cVaapiPlayer &) -> cVaapiPlayer & = delete;
     auto operator=(cVaapiPlayer &&) noexcept -> cVaapiPlayer & = delete;
+    ///@}
 
     // ========================================================================
     // === NESTED TYPES ===
@@ -448,8 +455,8 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// Absolute seek + re-anchor; sourceMutex held. Shared by PerformSeek(), the audio-track switch (whose
     /// delta-0 re-anchor RequestSeek() would skip) and the trick transitions. False when nothing was
     /// flushed (no source or device, or the container seek failed and playback goes on at the old
-    /// position). Trick transitions MUST check it and fail closed; jump and track-switch callers ignore
-    /// it on purpose (continuing unmoved is the right fallback).
+    /// position). Fast and reverse trick entries fail closed on it; every other caller goes on unmoved, the
+    /// right fallback.
     [[nodiscard]] auto SeekToMs(int64_t targetMs) -> bool;
 
     // ========================================================================
@@ -600,11 +607,14 @@ class cVaapiControl final : public cControl {
     /// control to cControl::Launch().
     cVaapiControl(std::string originUri, std::vector<PlaylistEntry> entries, int startPositionMs)
         : cVaapiControl(new cVaapiPlayer(std::move(originUri), std::move(entries), startPositionMs)) {}
-    ~cVaapiControl() noexcept override;
+    ~cVaapiControl() noexcept override; ///< Saves the bookmark while the player lives, then deletes it.
+    ///@{
+    /// VDR holds the control by pointer: no copies, no moves.
     cVaapiControl(const cVaapiControl &) = delete;
     cVaapiControl(cVaapiControl &&) noexcept = delete;
     auto operator=(const cVaapiControl &) -> cVaapiControl & = delete;
     auto operator=(cVaapiControl &&) noexcept -> cVaapiControl & = delete;
+    ///@}
 
     // ========================================================================
     // === cControl OVERRIDES ===
@@ -661,11 +671,14 @@ class cVaapiFileBrowser final : public cOsdMenu {
     /// @p startDir is the root and fallback (--media-dir). Drops the bookmarks of deleted files, then opens
     /// on the latest bookmark if it is a reachable local file (its folder, cursor on it), else on @p startDir.
     explicit cVaapiFileBrowser(std::string startDir);
-    ~cVaapiFileBrowser() noexcept override = default;
+    ~cVaapiFileBrowser() noexcept override = default; ///< cOsdMenu frees the items.
+    ///@{
+    /// VDR holds the menu by pointer: no copies, no moves.
     cVaapiFileBrowser(const cVaapiFileBrowser &) = delete;
     cVaapiFileBrowser(cVaapiFileBrowser &&) noexcept = delete;
     auto operator=(const cVaapiFileBrowser &) -> cVaapiFileBrowser & = delete;
     auto operator=(cVaapiFileBrowser &&) noexcept -> cVaapiFileBrowser & = delete;
+    ///@}
 
     // ========================================================================
     // === cOsdMenu OVERRIDES ===

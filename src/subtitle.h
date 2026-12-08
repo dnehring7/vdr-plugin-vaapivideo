@@ -5,9 +5,9 @@
  * @brief Subtitles: the mediaplayer's converter and the DVD subpicture decoder.
  *
  * cSubtitleConverter (mediaplayer): FFmpeg turns SubRip/ASS/mov_text into plain text (VDR core has no
- * text-subtitle decoder) and dvb_subtitle into palette bitmaps; a pacing thread then drives each cue onto
- * the OSD against the playback clock, like core's cDvbSubtitleConverter (whose PES/STC pipeline this
- * self-demuxing libav player cannot reuse).
+ * text-subtitle decoder) and DVB, PGS and VobSub into palette bitmaps; a pacing thread then drives each
+ * cue onto the OSD against the playback clock, like core's cDvbSubtitleConverter (whose PES/STC pipeline
+ * this self-demuxing libav player cannot reuse).
  *
  * A separate thread because a cue must show/hide on the clock, not on packet arrival: Convert() only
  * decodes and queues, Action() owns all display timing. It draws on the core OSD
@@ -54,19 +54,21 @@ class cVaapiDevice;
 // === SUBTITLE CONVERTER CLASS ===
 // ============================================================================
 
-/// Threaded subtitle converter: decodes text (SubRip/ASS/mov_text) and DVB bitmap cues and paces them
-/// onto the OSD. One instance per player. The public API is demux-thread only and Action() solely owns
-/// the cOsd (see the file header).
+/// Threaded subtitle converter: decodes text (SubRip/ASS/mov_text) and bitmap (DVB/PGS/VobSub) cues and
+/// paces them onto the OSD. One instance per player. The public API is demux-thread only and Action()
+/// solely owns the cOsd (see the file header).
 class cSubtitleConverter final : public cThread {
   public:
-    // Non-copyable/movable: owns a thread and an OSD.
     /// Starts the pacing thread immediately (see the note above the definition); @p device is borrowed.
     explicit cSubtitleConverter(cVaapiDevice *device);
-    ~cSubtitleConverter() noexcept override;
+    ~cSubtitleConverter() noexcept override; ///< Calls Shutdown().
+    ///@{
+    /// Owns a thread and an OSD: no copies, no moves.
     cSubtitleConverter(const cSubtitleConverter &) = delete;
     cSubtitleConverter(cSubtitleConverter &&) noexcept = delete;
     auto operator=(const cSubtitleConverter &) -> cSubtitleConverter & = delete;
     auto operator=(cSubtitleConverter &&) noexcept -> cSubtitleConverter & = delete;
+    ///@}
 
     // ========================================================================
     // === NESTED TYPES ===
@@ -112,7 +114,7 @@ class cSubtitleConverter final : public cThread {
     // ========================================================================
     // === INTERNAL TYPES ===
     // ========================================================================
-    /// One DVB region: a palette bitmap at a fixed spot on the canvas. shared_ptr so Action()'s Cue
+    /// One bitmap region: a palette bitmap at a fixed spot on the canvas. shared_ptr so Action()'s Cue
     /// copy does not deep-copy the pixel buffer.
     struct BitmapRegion {
         std::shared_ptr<const cBitmap> bitmap; ///< VDR indexed bitmap (palette + pixels); read-only after decode
@@ -121,13 +123,13 @@ class cSubtitleConverter final : public cThread {
     };
 
     /// A cue is either text (lines) or bitmap (regions) -- never both: a track is purely text or
-    /// purely DVB bitmap, so Action() picks the renderer by which vector is non-empty.
+    /// purely bitmap, so Action() picks the renderer by which vector is non-empty.
     struct Cue {
         int canvasH{};                     ///< subtitle display height (bitmap cues), for OSD scaling
         int canvasW{};                     ///< subtitle display width (bitmap cues), for OSD scaling
         int64_t end90k{};                  ///< 90 kHz window end
         std::vector<Line> lines;           ///< text path: the cue's text, one entry per source line
-        std::vector<BitmapRegion> regions; ///< bitmap path: DVB regions, empty for text cues
+        std::vector<BitmapRegion> regions; ///< bitmap path: regions, empty for text cues
         uint64_t serial{};                 ///< monotonic queue id; dedups redraws even when two pages share a PTS
         int64_t start90k{};                ///< 90 kHz window start; Action() shows while start <= clock < end
     };
@@ -136,7 +138,7 @@ class cSubtitleConverter final : public cThread {
     // === CUE RENDERING (Action thread) ===
     // ========================================================================
     auto HideCue() -> void; ///< Drop the OSD, releasing the shared plane for menus / the replay bar.
-    /// Draw DVB bitmap @p cue: scale the subtitle canvas to the OSD and blit each region via
+    /// Draw bitmap @p cue: scale the subtitle canvas to the OSD and blit each region via
     /// cOsd::DrawScaledBitmap (the core DVB path). Reuses the live OSD for a same-geometry page.
     /// Returns false on draw failure, like ShowTextCue.
     [[nodiscard]] auto ShowBitmapCue(const Cue &cue) -> bool;
@@ -153,7 +155,7 @@ class cSubtitleConverter final : public cThread {
     // === INPUT (demux thread) ===
     // ========================================================================
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> codecCtx_; ///< decoder; demux-thread only, hence unlocked
-    std::deque<Cue> cues_;      ///< pending cues, kept in demux (ascending start) order for Action()'s scan
+    std::deque<Cue> cues_;      ///< pending cues in ascending start order, for Action()'s scan
     cVaapiDevice *device_;      ///< borrowed (player outlives us): clock + OSD-size source
     uint64_t nextCueSerial_{1}; ///< next serial to hand out (never 0, which means "nothing shown"); demux-thread only
 
@@ -195,11 +197,14 @@ class cVaapiSpuDecoder final : public cDvbSpuDecoder {
   public:
     /// @p device is borrowed: it owns this decoder.
     explicit cVaapiSpuDecoder(cVaapiDevice &device) : device_(device) {}
-    ~cVaapiSpuDecoder() noexcept override = default;
+    ~cVaapiSpuDecoder() noexcept override = default; ///< Nothing of its own to free.
+    ///@{
+    /// The device owns it and is referenced back: no copies, no moves.
     cVaapiSpuDecoder(const cVaapiSpuDecoder &) = delete;
     cVaapiSpuDecoder(cVaapiSpuDecoder &&) noexcept = delete;
     auto operator=(const cVaapiSpuDecoder &) -> cVaapiSpuDecoder & = delete;
     auto operator=(cVaapiSpuDecoder &&) noexcept -> cVaapiSpuDecoder & = delete;
+    ///@}
 
     // ========================================================================
     // === cDvbSpuDecoder OVERRIDES ===

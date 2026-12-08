@@ -137,8 +137,8 @@ msgstr "Retardo: negro y blanco"
 msgid "LEDs ahead of the screen: raise Hyperion's smoothing delay"
 msgstr "LED adelantados a la pantalla: aumente el retardo de suavizado de Hyperion"
 
-msgid "Up/Down: next pattern, Left/Right: step, Back: end"
-msgstr "Arriba/Abajo: siguiente patrón, Izquierda/Derecha: paso, Atrás: salir"
+msgid "Up/Down: pattern, Left/Right: step, OK/Back: end"
+msgstr "Arriba/Abajo: patrón, Izquierda/Derecha: paso, OK/Atrás: salir"
 
 msgid "Test pattern"
 msgstr "Patrón de prueba"

@@ -96,12 +96,15 @@ struct FreeFilterGraphLocked {
 /// Whichever thread drops the last token frees the graph, serialized by FreeFilterGraphLocked.
 class cVideoFilterChain {
   public:
-    cVideoFilterChain() = default;
-    ~cVideoFilterChain() noexcept = default;
+    cVideoFilterChain() = default;           ///< No graph until Build().
+    ~cVideoFilterChain() noexcept = default; ///< Drops its token; frames in flight keep the graph alive.
+    ///@{
+    /// Frames hold tokens to its graph: no copies, no moves.
     cVideoFilterChain(const cVideoFilterChain &) = delete;
     cVideoFilterChain(cVideoFilterChain &&) noexcept = delete;
     auto operator=(const cVideoFilterChain &) -> cVideoFilterChain & = delete;
     auto operator=(cVideoFilterChain &&) noexcept -> cVideoFilterChain & = delete;
+    ///@}
 
     // ========================================================================
     // === NESTED TYPES ===
@@ -109,8 +112,8 @@ class cVideoFilterChain {
     /// All inputs Build() needs, filled per call. Build() keeps only its own buffer refs and vaDriverMutex.
     struct BuildParams {
         // --- Source stream ---
-        int fpsDen{1};                     ///< codecCtx->framerate.den
-        int fpsNum{0};                     ///< codecCtx->framerate.num; 0 = unknown (defaults to 50)
+        int fpsDen{1};                     ///< GetStreamFrameRate().den: the codec's rate, else the container's
+        int fpsNum{0};                     ///< GetStreamFrameRate().num; 0 = unknown (defaults to 50)
         AVBufferRef *hwDeviceRef{nullptr}; ///< VAAPI device (required, borrowed -- Build() refs internally)
         AVBufferRef *hwFramesCtx{nullptr}; ///< codecCtx->hw_frames_ctx; nullptr for SW decode
         bool streamInterlaced{false};      ///< Positive sequence/container hint; forces deinterlace when set
@@ -156,7 +159,7 @@ class cVideoFilterChain {
         // --- Playback mode flags ---
         bool compactLog{false};   ///< Resize/mode/trick/seek rebuild: one dsyslog line, not the full diagnostic
         bool stillPicture{false}; ///< Single I-frame: no deinterlacer (a temporal one would never flush)
-        bool trickMode{false};    ///< Trick speed: minimal chain + 1x deinterlace (no priming delay)
+        bool trickMode{false};    ///< Trick speed: minimal chain + 1x deinterlace (yadif holds one frame)
     };
 
     // ========================================================================

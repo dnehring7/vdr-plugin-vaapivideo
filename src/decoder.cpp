@@ -22,13 +22,14 @@
  *               warmup raw, < -2xCORRIDOR)
  *   hard     -- |raw| > HARD_THRESHOLD                   -> replay: block ahead / drop behind
  *                                                           live: one big sleep ahead / drop behind
- *   soft     -- |EMA| > CORRIDOR, cooldown OK            -> round(EMA/frameDur) drops or one
+ *   soft     -- |EMA| > CORRIDOR, cooldown OK            -> correctMs = min(|raw|, CORRECTION_MAX):
+ *                                                           round(correctMs/frameDur) drops or one
  *                                                           sleep of (correctMs + frameDur);
  *                                                           EMA adjusted by measured effect
  *
  * Threading (lock order and the handoffMutex rules: decoder.h, SYNCHRONIZATION):
  *   codecMutex guards codec context + filter graph, parserMutex the AVCodecParserContext, packetMutex
- *   packetQueue (and its condvar). Codec/parser state changes take codecMutex -> parserMutex; the decode
+ *   packetQueue (and its condvar). Codec state changes take codecMutex -> parserMutex; the decode
  *   thread never takes parserMutex and EnqueueData() never takes codecMutex, so the feed never waits
  *   behind VAAPI. handoffMutex guards handoffQueue. jitterBuf and the sync controller belong to the
  *   present thread; other threads reach them through atomics applied at the top of PresentAction().
@@ -476,6 +477,7 @@ namespace {
         // A reused context spans an MPEG-2 -> MPEG-2 switch: refresh the hint, which the graph the preceding Clear()
         // reset rebuilds with.
         streamInterlaced = info.streamInterlaced;
+        fieldPictures = false;
         // VP9/AV1 carry no extradata, so two different files share this context: refresh the hints, or the rebuilt
         // graph and HDR_OUTPUT_METADATA keep the old file's mastering data and fps. codecCtx->color_* too: FFmpeg
         // stamps them onto frames whose bitstream leaves them UNSPECIFIED, which ApplyContainerColorHints() then
@@ -512,6 +514,7 @@ namespace {
     currentCodecId = AV_CODEC_ID_NONE;
     mpeg2DisplaySizeTaken = false; // a fresh context has no display size
     streamInterlaced = false;
+    fieldPictures = false;
     hasLoggedFirstFrame.store(false, std::memory_order_relaxed);
     // Reset so the 3 s and 15 s starvation tiers fire at most once per codec open.
     starvationWarned.store(false, std::memory_order_relaxed);
@@ -869,13 +872,14 @@ auto cVaapiDecoder::RequestTrickExit() -> void {
 namespace {
 
 /// Slowdown of a slow REVERSE speed: 24/48/63 -> 2/4/8. The /8 level reaches us clamped to 63, which a plain
-/// division would read as /5, so the clamp maps to the table's slowest entry.
+/// division would read as /5, so the clamp maps to the slowest notch, the one next to normal speed.
 [[nodiscard]] constexpr auto SlowReverseSlowdown(int speed) noexcept -> uint64_t {
     if (speed >= VDR_MAX_VIDEO_SLOWMOTION) {
-        return static_cast<uint64_t>(-VDR_SPEEDS.at(VDR_NORMAL_SPEED - VDR_MAX_SPEEDS));
+        return static_cast<uint64_t>(-VDR_SPEEDS.at(VDR_NORMAL_SPEED - 1));
     }
     return std::max<uint64_t>(1, static_cast<uint64_t>(std::max(0, speed)) / VDR_SPEED_MULT);
 }
+static_assert(SlowReverseSlowdown(24) == 2 && SlowReverseSlowdown(48) == 4 && SlowReverseSlowdown(63) == 8);
 
 } // namespace
 
@@ -1032,12 +1036,16 @@ auto cVaapiDecoder::SetTrickSpeed(int speed, bool forward, bool fast) -> void {
     }
     const int sarNum = codecCtx->sample_aspect_ratio.num > 0 ? codecCtx->sample_aspect_ratio.num : 1;
     const int sarDen = codecCtx->sample_aspect_ratio.den > 0 ? codecCtx->sample_aspect_ratio.den : 1;
-    return (static_cast<double>(codecCtx->width) * sarNum) / (static_cast<double>(codecCtx->height) * sarDen);
+    const int height = codecCtx->height * (fieldPictures ? 2 : 1);
+    return (static_cast<double>(codecCtx->width) * sarNum) / (static_cast<double>(height) * sarDen);
 }
 
 [[nodiscard]] auto cVaapiDecoder::GetStreamHeight() const -> int {
     const cMutexLock lock(&codecMutex);
-    return codecCtx ? codecCtx->height : 0;
+    if (!codecCtx) {
+        return 0;
+    }
+    return codecCtx->height * (fieldPictures ? 2 : 1);
 }
 
 [[nodiscard]] auto cVaapiDecoder::GetStreamWidth() const -> int {
@@ -1934,13 +1942,29 @@ namespace {
 /// color_description, and an untagged buffersrc leaves scale_vaapi's BT.709/tv conversion driver-dependent
 /// (desaturated color, washed-out levels). SD (<= 576 lines) is BT.601 (BT.470BG, DVB convention), HD/UHD BT.709,
 /// limited range either way. Only UNSPECIFIED fields are filled, so explicit bitstream/container values win.
-auto ApplyColorDefaults(AVFrame *frame) noexcept -> void {
+/// @p pictureHeight is the shown height (twice a field's).
+auto ApplyColorDefaults(AVFrame *frame, int pictureHeight) noexcept -> void {
     if (frame->colorspace == AVCOL_SPC_UNSPECIFIED) {
-        frame->colorspace = frame->height > 576 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG;
+        frame->colorspace = pictureHeight > 576 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG;
     }
     if (frame->color_range == AVCOL_RANGE_UNSPECIFIED) {
         frame->color_range = AVCOL_RANGE_MPEG;
     }
+}
+
+/// Shows an HEVC/VVC field picture (FFmpeg returns each field alone, at half height, flagged interlaced) as a
+/// progressive frame: one instant needs no deinterlacer, and the halved SAR (broadcast as the frame's) makes the
+/// fit scale it to full height. False, frame untouched, for anything else.
+[[nodiscard]] auto ShowFieldAsFrame(AVCodecID codecId, AVFrame *frame) noexcept -> bool {
+    if ((codecId != AV_CODEC_ID_HEVC && codecId != AV_CODEC_ID_VVC) || (frame->flags & AV_FRAME_FLAG_INTERLACED) == 0) {
+        return false;
+    }
+    frame->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
+    const AVRational sar = frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0
+                               ? frame->sample_aspect_ratio
+                               : AVRational{.num = 1, .den = 1};
+    frame->sample_aspect_ratio = av_mul_q(sar, AVRational{.num = 1, .den = 2});
+    return true;
 }
 
 /// Normal play and slow forward keep the chain's own stamps: a temporal deinterlacer emits frame N only once
@@ -2009,9 +2033,8 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
                 continue; // re-check the receive queue for the next (hopefully clean) frame
             }
 
-            // Before the log + filter/HDR build below, so all of them see the corrected colorimetry.
-            ApplyContainerColorHints(decodedFrame.get());
-            ApplyColorDefaults(decodedFrame.get());
+            // Before the log + filter/HDR build below, so all of them see the shown geometry and colorimetry.
+            const int pictureHeight = PrepareDecodedFrame();
 
             // The packet count exposes the reorder delay (an IDR leaves the DPB only after has_b_frames
             // later pictures); the filter build is the other decode-side cost before presentation.
@@ -2037,7 +2060,9 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
                 isyslog("vaapivideo/decoder: first frame %dx%d %s (sw=%s, profile=%s)%s", decodedFrame->width,
                         decodedFrame->height, fmtName ? fmtName : "unknown", swFmtName ? swFmtName : "unknown",
                         profileName ? profileName : "unknown",
-                        ShouldDeinterlaceFrame(decodedFrame.get(), streamInterlaced) ? " interlaced" : "");
+                        fieldPictures                                                  ? " field-coded"
+                        : ShouldDeinterlaceFrame(decodedFrame.get(), streamInterlaced) ? " interlaced"
+                                                                                       : "");
                 isyslog("vaapivideo/decoder: colorimetry -- primaries=%d trc=%d space=%d range=%d kind=%s",
                         static_cast<int>(decodedFrame->color_primaries), static_cast<int>(decodedFrame->color_trc),
                         static_cast<int>(decodedFrame->colorspace), static_cast<int>(decodedFrame->color_range),
@@ -2112,8 +2137,7 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
             // mode now instead of keeping the previous stream's until the idle watchdog notices. Not for a graph the
             // first pull already retired: Reset() cleared its rate, and the rebuild publishes the real one.
             if (filterRebuilt && filterChain.IsBuilt() && streamFormatCallback) {
-                streamFormatCallback(static_cast<uint32_t>(decodedFrame->width),
-                                     static_cast<uint32_t>(decodedFrame->height),
+                streamFormatCallback(static_cast<uint32_t>(decodedFrame->width), static_cast<uint32_t>(pictureHeight),
                                      filterChain.GetNaturalOutputRateMilliHz());
             }
 
@@ -2123,8 +2147,8 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
             StampFilterOutputs(outFrames, prevOutCount, sourcePts, seekingTrick,
                                static_cast<int64_t>(outputFrameDurationMs.load(std::memory_order_relaxed)));
 
-            // Trick mode: bwdif rate=field's first output blends temporally distant fields
-            // (visible green ghosting on FF/REW); drop it and keep only the clean second field.
+            // A 2x deinterlacer's first output blends temporally distant fields (green ghosting on FF/REW): drop it,
+            // keep the clean second field. FF and reverse build a 1x chain, so this guards a 2x graph left in place.
             if (seekingTrick && newOutCount > 1 && outFrames.at(prevOutCount)->pts == sourcePts) {
                 outFrames.erase(outFrames.begin() + static_cast<std::ptrdiff_t>(prevOutCount));
             }
@@ -2214,6 +2238,18 @@ auto cVaapiDecoder::FillMissingFramePts(AVFrame *frame) noexcept -> void {
     if (frame->pts != AV_NOPTS_VALUE) {
         lastDecodedPts = frame->pts;
     }
+}
+
+[[nodiscard]] auto cVaapiDecoder::PrepareDecodedFrame() noexcept -> int {
+    // A container field_order hint describes frames; it must not deinterlace a field.
+    fieldPictures = ShowFieldAsFrame(codecCtx->codec_id, decodedFrame.get());
+    if (fieldPictures) {
+        streamInterlaced = false;
+    }
+    const int pictureHeight = decodedFrame->height * (fieldPictures ? 2 : 1);
+    ApplyContainerColorHints(decodedFrame.get());
+    ApplyColorDefaults(decodedFrame.get(), pictureHeight);
+    return pictureHeight;
 }
 
 auto cVaapiDecoder::FlushCodecAndFrames() -> void {
@@ -2511,8 +2547,7 @@ auto cVaapiDecoder::CancelFilterRebuild() noexcept -> void {
 }
 
 auto cVaapiDecoder::FilterAndAppendDecodedFrame(std::vector<std::unique_ptr<VaapiFrame>> &outFrames) -> void {
-    ApplyContainerColorHints(decodedFrame.get());
-    ApplyColorDefaults(decodedFrame.get());
+    (void)PrepareDecodedFrame();
     FillMissingFramePts(decodedFrame.get());
 
     const int64_t sourcePts = decodedFrame->pts;
@@ -2548,8 +2583,8 @@ auto cVaapiDecoder::FilterAndAppendDecodedFrame(std::vector<std::unique_ptr<Vaap
 
 namespace {
 
-/// The chain's EOF flush extrapolates the last field's stamp: deinterlace_vaapi keeps prev_pts in an int
-/// (truncating past 2^31 ticks, 6.6 h), yadif skips the NOPTS check. A garbage stamp makes the presenter
+/// The chain's EOF flush extrapolates the last field's stamp: deinterlace_vaapi before FFmpeg 9.1 keeps prev_pts in
+/// an int (truncating past 2^31 ticks, 6.6 h), yadif skips the NOPTS check. A garbage stamp makes the presenter
 /// drop the last picture as stale. Only the flush outputs are repaired: no real jump can occur inside one.
 auto RepairEosFlushPts(std::vector<std::unique_ptr<VaapiFrame>> &frames, size_t firstFlushIndex, int64_t refPts,
                        int64_t frameDur90k) noexcept -> void {

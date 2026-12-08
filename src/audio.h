@@ -85,12 +85,15 @@ struct PassthroughCarrier {
 /// or decodes them to S16LE PCM. All public methods are thread-safe; audio.cpp describes the threading model.
 class cAudioProcessor : public cThread {
   public:
-    cAudioProcessor();
-    ~cAudioProcessor() noexcept override;
+    cAudioProcessor();                    ///< Idle until Initialize() opens the device and starts the thread.
+    ~cAudioProcessor() noexcept override; ///< Calls Shutdown().
+    ///@{
+    /// Owns the playback thread and the ALSA PCM: no copies, no moves.
     cAudioProcessor(const cAudioProcessor &) = delete;
     cAudioProcessor(cAudioProcessor &&) noexcept = delete;
     auto operator=(const cAudioProcessor &) -> cAudioProcessor & = delete;
     auto operator=(cAudioProcessor &&) noexcept -> cAudioProcessor & = delete;
+    ///@}
 
     // ========================================================================
     // === LIFECYCLE ===

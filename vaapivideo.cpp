@@ -105,6 +105,7 @@ template <size_t N> [[nodiscard]] auto TranslateLabels(const MenuLabels<N> &labe
 /// VDR setup page; edits stay in int scratch copies until Store().
 class cMenuSetupVaapi : public cMenuSetupPage {
   public:
+    /// Loads the live settings into the scratch copies.
     cMenuSetupVaapi()
         // No clamping: cMenuEditIntItem's ctor (base of every cMenuEditStraItem here) clamps *value into range
         // before first use, so even a corrupt atomic cannot index past a label array.
@@ -615,12 +616,16 @@ auto RequestHyperionTest() -> void {
 /// so the Delay pattern shows the LEDs' own delay.
 class cVaapiHyperionTest : public cOsdObject {
   public:
-    cVaapiHyperionTest() : cOsdObject(true) {} // fast response: each phase starts on time
+    cVaapiHyperionTest() : cOsdObject(true) {} ///< Fast response: each phase starts on time.
+    /// Ends the test: the client falls back to the video or effect.
     ~cVaapiHyperionTest() noexcept override { vaapiConfig.hyperionTest.store(0, std::memory_order_release); }
+    ///@{
+    /// VDR holds the OSD object by pointer: no copies, no moves.
     cVaapiHyperionTest(const cVaapiHyperionTest &) = delete;
     cVaapiHyperionTest(cVaapiHyperionTest &&) noexcept = delete;
     auto operator=(const cVaapiHyperionTest &) -> cVaapiHyperionTest & = delete;
     auto operator=(cVaapiHyperionTest &&) noexcept -> cVaapiHyperionTest & = delete;
+    ///@}
 
     /// Open the OSD over the whole screen, so the edge bands reach the screen's edges, and show the first pattern.
     auto Show() -> void override {
@@ -711,7 +716,7 @@ class cVaapiHyperionTest : public cOsdObject {
                     lines.push_back(tr("LEDs ahead of the screen: raise Hyperion's smoothing delay"));
                     break;
             }
-            lines.push_back(tr("Up/Down: next pattern, Left/Right: step, Back: end"));
+            lines.push_back(tr("Up/Down: pattern, Left/Right: step, OK/Back: end"));
             const cFont *font = cFont::GetFont(fontOsd);
             const int lineHeight = font->Height();
             int textWidth = 0;
@@ -749,6 +754,7 @@ class cVaapiHyperionTest : public cOsdObject {
 /// cVaapiHyperionTest. Opening asks the client for fresh effect names, and the lines are rebuilt when they arrive.
 class cVaapiAmbientMenu : public cOsdMenu {
   public:
+    /// Asks the client for fresh effect names; the lines are rebuilt when they arrive.
     cVaapiAmbientMenu() : cOsdMenu(tr("Ambient light")) {
         vaapiConfig.hyperionEffectsWanted.store(true, std::memory_order_release);
         BuildMenu();
@@ -868,12 +874,15 @@ class cVaapiQuickMenu : public cOsdMenu {
 /// Top-level VDR plugin: arg parsing, lifecycle, setup menu, SVDRP, and service API.
 class cVaapiVideoPlugin : public cPlugin {
   public:
-    cVaapiVideoPlugin();
-    ~cVaapiVideoPlugin() noexcept override;
+    cVaapiVideoPlugin();                    ///< ALSA "default"; no device until Initialize().
+    ~cVaapiVideoPlugin() noexcept override; ///< The device is VDR's: its registry deletes it.
+    ///@{
+    /// VDR loads one instance and holds it by pointer: no copies, no moves.
     cVaapiVideoPlugin(const cVaapiVideoPlugin &) = delete;
     cVaapiVideoPlugin(cVaapiVideoPlugin &&) = delete;
     auto operator=(const cVaapiVideoPlugin &) -> cVaapiVideoPlugin & = delete;
     auto operator=(cVaapiVideoPlugin &&) -> cVaapiVideoPlugin & = delete;
+    ///@}
 
     // ========================================================================
     // === cPlugin OVERRIDES ===
@@ -1220,7 +1229,7 @@ auto cVaapiVideoPlugin::SVDRPCommand(const char *command, const char *option, in
             return "VAAPI device detached from hardware";
         }
         // VT yield failed (no CAP_SYS_TTY_CONFIG, or stdin is not a VT); the log has details.
-        return "VAAPI device detached -- press Alt+F<n> to restore the console "
+        return "VAAPI device detached -- press Ctrl+Alt+F<n> to restore the console "
                "(see README: console and keyboard integration)";
     }
 
