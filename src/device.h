@@ -257,6 +257,8 @@ class cVaapiDevice : public cDevice {
     /// setup.conf's primary promotion during bring-up does not defeat --detached.
     auto MarkStartupComplete() noexcept -> void;
     auto SetPrimary(bool On) -> void { MakePrimaryDevice(On); } ///< Public accessor for protected MakePrimaryDevice()
+    /// Called only from the VDR main thread by the optional frame-state service.
+    [[nodiscard]] auto GetFrameState() const noexcept -> uint64_t;
 
     // ========================================================================
     // === ZOOM AND VIDEO FILTERS ===

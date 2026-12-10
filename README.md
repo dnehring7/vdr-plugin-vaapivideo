@@ -1124,3 +1124,19 @@ full rules are in `.github/copilot-instructions.md`.
 
 [AGPL-3.0-or-later](LICENSE) — Copyright © 2026 Dirk Nehring.
 Modified distributions must publish their source under the same terms.
+
+### Optional native preview frame-state service
+
+`VaapiVideo-FrameState-v1.0` takes a `uint64_t *` (or null for discovery).
+Call only on the VDR main thread. Zero means no ready primary VAAPIVideo
+hardware. Otherwise the high 63 bits identify the current display stream
+generation; the low bit becomes one after a successful non-synthetic
+fresh video-plane commit in that generation. The generation changes at
+BeginStreamSwitch under the existing import lock. Re-presenting the previous
+buffer, OSD-only commits and synthetic black/splash frames do not set it.
+Compare generations only across a switch in the same display lifetime;
+the value is not a channel ID, a persistent identifier, a page-flip
+timestamp or evidence of continuous motion/audio lock. Consumers can leave
+an opaque preview placeholder up until the new generation is ready.
+No change to the actual decode, buffering, audio, fullscreen or scanout
+policy. The service is optional; no other plugin is required.
