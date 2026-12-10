@@ -10,6 +10,7 @@
 
 #include "caps.h"
 #include "common.h"
+#include "zapcache_service.h"
 
 #include <atomic>
 #include <cstddef>
@@ -226,6 +227,8 @@ class cVaapiDevice : public cDevice {
     /// True when the decoder (and, in normal replay, the audio queue) can take more data; spins up to
     /// @p TimeoutMs.
     [[nodiscard]] auto Poll(cPoller &Poller, int TimeoutMs = 0) -> bool override;
+    [[nodiscard]] auto PlayTs(const uchar *Data, int Length, bool VideoOnly = false)
+        -> int override; ///< Prepend optional ZapCache packets, then use VDR's normal TS demux
     auto ScaleVideo(const cRect &rect = cRect::Null)
         -> void override; ///< Stage the target rect; the VPP rebuilds on a size change, scanout stays 1:1
     auto SetVideoDisplayFormat(eVideoDisplayFormat VideoDisplayFormat)
@@ -257,6 +260,8 @@ class cVaapiDevice : public cDevice {
     /// setup.conf's primary promotion during bring-up does not defeat --detached.
     auto MarkStartupComplete() noexcept -> void;
     auto SetPrimary(bool On) -> void { MakePrimaryDevice(On); } ///< Public accessor for protected MakePrimaryDevice()
+    auto InitZapCache() -> void; ///< Optional service lookup during plugin Start(), before live transfer begins
+    auto UpdateZapCacheAvailability() -> void; ///< Main-thread output availability, including detached mode
 
     // ========================================================================
     // === ZOOM AND VIDEO FILTERS ===
@@ -394,6 +399,10 @@ class cVaapiDevice : public cDevice {
     auto SetVolumeDevice(int Volume) -> void override;
 
   private:
+    /// Call the VDR base directly: buffered packets must not re-enter the splice hook.
+    [[nodiscard]] static auto PlayBufferedTs(void *context, const uchar *packet, int size) -> int;
+    ZapCacheService_v1_0 zapCache{}; ///< Immutable after Start(); empty when the optional service is absent
+
     // ========================================================================
     // === HARDWARE SETUP AND TEARDOWN ===
     // ========================================================================

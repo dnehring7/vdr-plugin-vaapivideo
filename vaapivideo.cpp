@@ -892,6 +892,7 @@ class cVaapiVideoPlugin : public cPlugin {
     [[nodiscard]] auto CommandLineHelp() -> const char * override;
     [[nodiscard]] auto Description() -> const char * override { return tr(PLUGIN_DESCRIPTION); }
     auto Housekeeping() -> void override;
+    auto MainThreadHook() -> void override;
     [[nodiscard]] auto Initialize() -> bool override;
     [[nodiscard]] auto MainMenuAction() -> cOsdObject * override;
     [[nodiscard]] auto MainMenuEntry() -> const char * override;
@@ -962,6 +963,12 @@ auto cVaapiVideoPlugin::CommandLineHelp() -> const char * {
 
 auto cVaapiVideoPlugin::Housekeeping() -> void {
     FlushPendingBookmarkSave(); // flush bookmarks staged off-thread (SVDRP teardown); else a no-op
+}
+
+auto cVaapiVideoPlugin::MainThreadHook() -> void {
+    if (vaapiDevice) {
+        vaapiDevice->UpdateZapCacheAvailability();
+    }
 }
 
 auto cVaapiVideoPlugin::Initialize() -> bool {
@@ -1162,6 +1169,8 @@ auto cVaapiVideoPlugin::Start() -> bool {
         esyslog("vaapivideo: device not created -- cannot start");
         return false;
     }
+
+    vaapiDevice->InitZapCache();
 
     // Detached: MarkStartupComplete() arms the MakePrimaryDevice() gate, so a later primary switch attaches; the
     // setup.conf-driven promotion that already ran does not.

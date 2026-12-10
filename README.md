@@ -929,6 +929,21 @@ switch to, so do it by hand (`Ctrl+Alt+F<n>`) before the `ATTA`.
 is one of them.
 
 
+## Optional ZapCache integration
+
+When [zapcache](https://github.com/rellla/vdr-plugin-zapcache) is installed, VAAPIVideo uses its existing
+`ZapCache-v1.0` output service for live transfer channel switches. The cache supplies buffered TS packets before
+the first matching live packet; the packets go through VDR's normal TS/PES demux and the existing audio/video
+pipeline. The nominal audio start cushion (300 ms) is shared with the existing ALSA configuration, not changed.
+ZapCache retains ownership of tuner selection, packet matching, buffering and retry policy. There are no new
+build dependencies, settings or VDR-core changes. Without the service, or outside normal live transfer,
+`PlayTs()` delegates to VDR as before. Detached output reports that the cache is unavailable.
+
+The unmodified MIT-licensed `src/zapcache_service.h` is from ZapCache 0.4.0,
+[upstream d0cc5c4](https://github.com/rellla/vdr-plugin-zapcache/blob/d0cc5c49cb0e8da105b639601e062788ca3f54c7/zapcache_service.h).
+The service usage follows the existing drmdevice integration. For comparing switch latency, use the existing
+VAAPIVideo `--trace` milestones and ZapCache `STAT`; this change does not add separate A/V-sync or frame-correction statistics.
+
 ## Inter-plugin service API
 
 Other plugins can query device state via VDR's `cPlugin::Service()` interface:
