@@ -16,7 +16,7 @@ Contents:
 6. [Correction regimes](#correction-regimes) — soft corridor, hard transients, catch-up
 7. [Sync bypass](#sync-bypass) — when frames are submitted unpaced
 8. [Jitter buffer](#jitter-buffer-unified-drain) — the present-thread drain
-9. [Display prerender](#display-prerender) — the per-VSync cushion and underrun detection
+9. [Display prerender](#display-prerender) — the scanout queue and underrun detection
 10. [Lifecycle](#lifecycle) — what each event resets
 11. [Stream start](#stream-start) — channel-switch latency budget, first keyframe, first audio
 12. [End of stream](#end-of-stream) — playing the tail out: VDR's `Drain()`, the mediaplayer's drain, what each buffer contributes
@@ -54,7 +54,14 @@ VDR's 90 kHz PTS domain, so everything downstream — EMA, corridor, hard
 transients, catch-up, drain, jitter buffer — behaves identically for either
 source:
 
-- **PES** (live TV / dvbplayer replay) is already in that domain.
+- **PES** (live TV / dvbplayer replay) is already in that domain, but its 33-bit
+  PTS wraps every 26.5 h. Read raw, the wrap is a 26.5 h jump: the audio ring is
+  flushed, the reserve dropped as "too far in the future", and an `fps` node
+  discards every later frame, at the same spot on every replay. `PlayVideo()` /
+  `PlayAudio()` therefore unwrap each PES PTS against the last PES of *either*
+  stream (`UnwrapPesPts`; video crosses the wrap seconds before its audio).
+  `Clear()` restarts the timeline; `GetSTC()` returns 33-bit values, as VDR's
+  position math expects.
 - **Mediaplayer** (libavformat) rebases each packet in `Rebase90k`: rescale the
   container timestamp to 90 kHz, then subtract `ptsOrigin90k`. `ptsOrigin90k` is
   `max(start_time)` of the video and the chosen audio track (`PopulateStreamInfo`
@@ -107,10 +114,16 @@ Three invariants:
      `Mute()` leaves a paused output alone.
 
    The audio thread also auto-resets the clock when a packet's PTS jumps > 5 s
-   from the end of the written audio (channel switch, seek, wrap), so paths that
+   from the end of the written audio (channel switch, seek), so paths that
    bypass `Clear()` still re-anchor.
    Volume 0 writes digital silence (zeroed PCM / zeroed IEC61937 burst) rather
    than stopping ALSA, so the master clock keeps advancing while muted.
+
+   A lost decoded frame makes the clock jump ahead by its length (24 ms for MP2).
+   Hence the audio parser writes into its own context (`parserCodecCtx`): the
+   mpegaudio and AC-3 parsers reset the channel layout per frame, and a decode
+   reading it half-reset fails (`EINVAL`). Replay, fed in step with the decode,
+   hit that every few seconds.
 
    A mid-stream PCM channel-layout change re-anchors the clock the same way. When
    the decoded frame's layout implies a different output channel count than the open
@@ -187,9 +200,8 @@ by discarding already-decoded frames. (A drop-oldest exists only as an
 `jitterBuf` (present side) + `handoffQueue` (handoff) together form the
 **decode-ahead reserve**, bounded to `DECODER_RESERVE_CAPACITY` (~1.3 s @ 50 fps).
 In steady replay it sits near that cap, so a VPP stall up to ~1.3 s drains the
-reserve instead of the screen. This is the deep, low-frequency cushion; the 8-slot
-display prerender (below) is the shallow, per-frame one — two buffers at different
-timescales. The total depth is published as `publishedDecodedReserveSize` (read via
+reserve instead of the screen. It is the only cushion in synced play: the
+display prerender (below) holds at most one frame. The total depth is published as `publishedDecodedReserveSize` (read via
 `GetDecodedReserveSize()`) so both the decode thread's own backpressure and the
 mediaplayer's demux throttle gate on the *whole* reserve, not one stage.
 
@@ -291,9 +303,12 @@ rawDelta = videoPTS − GetClock() − GetSyncLatency90k()
 ```
 
 `rawDelta > 0` ⇒ video ahead, `< 0` ⇒ behind. `GetSyncLatency90k()` is a configured
-operator knob plus a fixed one-frame tail (the dominant scanout delay = commit +
-page flip for an empty prerender cache). The knob is split per output mode and
-selected per stream via `cAudioProcessor::IsPassthrough()`:
+operator knob plus the time to scanout, which
+`cVaapiDisplay::EstimateScanoutDelay90k()` takes from the last page flip (next
+vblank, or the one after once the display has picked a frame or repeat for it). A fixed frame is off by up to
+one vblank with the phase, and `rawDelta` would not show the screen. Without a
+recent flip (start, mode change, pause) one frame stands in. The knob is split per output mode and selected per stream via
+`cAudioProcessor::IsPassthrough()`:
 
 | Mode                 | `setup.conf` key     | Range       | Default |
 | -------------------- | -------------------- | ----------- | ------- |
@@ -480,8 +495,10 @@ loop:
   if clock == NOPTS:                                                       // audio not yet anchored
       hold ≤ NO_CLOCK_HOLD_MS once audio was queued since the Clear() (escape if jitterBuf
       near cap), else no-clock freerun submit
+  if display queue not empty:                   break                     // release into an empty queue only
   dueIn = headPts − clock − latency
-  wake  = GetPresentWakeThreshold90k()          // frameDur if prerender empty (pre-fill), else halfFrame
+  if dueIn < −frameDur and jitterBuf.size() > 1: drop head; continue      // more than a frame late
+  wake  = GetPresentWakeThreshold90k()          // half a refresh period
   if dueIn > wake:
       if dueIn > FUTURE_MAX:   drop head; continue                        // PTS discontinuity
       else:                    break                                       // hold (still frame) until due
@@ -537,12 +554,17 @@ not VDR's paused flag: VDR starts slow motion from a pause without `Play()`
 (`TrickSpeed()` lifts the hold) and pauses it again with a bare `Freeze()`,
 which must stop the picture — trick play included.
 
-The **pre-fill bypass** releases the head up to `frameDur / 2` early when the
-display prerender queue is empty (`GetPresentWakeThreshold90k()` returns `frameDur`
-instead of `halfFrame`), keeping `GetPendingDepth()` at 1–2 instead of 0–1. The
-total prefill window is therefore one `frameDur` — the decoder never runs more
-than one frame ahead of strict-due. This absorbs audio-clock vs. VSync phase drift
-that would otherwise tick the underrun counter on a healthy stream.
+**Release into an empty queue only.** The display queue is past every sync
+decision and drains at the arrival rate, so extra depth would stay as lag
+`rawDelta` never sees (an audio-clock jump adds a frame, a mode switch at stream
+start several). The lookahead therefore stays in `jitterBuf`, where a head more
+than a frame late is dropped while a successor is at hand: a lag inside the
+corridor, which the EMA leaves alone, is gone at the next frame. The margin is a
+full frame: until its successor is due, a late frame is the better picture. The
+release threshold is half a refresh period, so frames longer than a period (25p
+on 50 Hz) still land on the nearest vblank. While the queue is occupied, the
+estimate is a vblank short; the presenter sleeps until just after the display's
+predicted next pick (`EstimateNextPickDelay90k()`), which broadcasts nothing.
 
 ### Drain bypasses
 
@@ -633,13 +655,11 @@ atomic. `SubmitFrame` **blocks** (up to `DECODER_SUBMIT_TIMEOUT_MS`, 100 ms) whe
 paces the present thread (and through the handoff, the decoder) to the display
 refresh rate.
 
-This is the **shallow, per-frame** cushion, distinct from the deeper decode-ahead
-reserve upstream. The 8-slot depth (= 160 ms @ 50 fps) absorbs a single UHD VPP /
-memory-bandwidth spike (~80 ms on a 720p → 2160p upscale) plus
-SW-decoder per-frame variance (libdav1d 1080p50 spikes 30–40 ms on complex frames)
-without draining the cache. FHD HW paths never fill past 1–2 slots. The whole
-pipeline is delayed in lockstep with audio, not just video, so the extra slots do
-not shift `rawDelta`.
+In synced play it holds at most one frame (see
+[Jitter buffer](#jitter-buffer-unified-drain)): queued frames are past the sync
+measurement, so more depth would be lasting lag. The deeper slots serve freerun,
+no-clock and trick play, paced by `SubmitFrame`'s backpressure; VPP and decoder
+spikes are absorbed by the decode-ahead reserve upstream.
 
 ### Queue underrun detection
 
@@ -925,7 +945,7 @@ that has to hit VSync. With tracing off the arguments are never evaluated.
 ## Diagnostic log
 
 ```
-sync d=+15.2ms avg=+15.1ms av=+812ms lat=20ms buf=40 aq=0 miss=0 drop=0 skip=0
+sync d=+4.8ms avg=+4.9ms av=+812ms lat=27ms buf=40 aq=0 miss=0 drop=0 skip=0
 ```
 
 | Field  | Meaning |
@@ -933,7 +953,7 @@ sync d=+15.2ms avg=+15.1ms av=+812ms lat=20ms buf=40 aq=0 miss=0 drop=0 skip=0
 | `d`    | Interval mean of `rawDelta` since the last log; comparable to `avg` |
 | `avg`  | EMA-smoothed delta; drives every soft-correction decision |
 | `av`   | The multiplex's A/V interleave, sampled at audio ingress — see [Stream-start trace](#stream-start-trace). A feed property, so it holds still while the other fields move; it changes only when the stream does |
-| `lat`  | Active `GetSyncLatency90k` (1-frame tail + active operator knob) |
+| `lat`  | Active `GetSyncLatency90k` (time to scanout + active operator knob); follows the vblank phase |
 | `buf`  | `jitterBuf` depth in frames at log emission |
 | `aq`   | Audio packet queue depth |
 | `miss` | Drain gaps > 2 × output frame period since last log (upstream starvation; deliberate sync sleeps (`sleptInLastSubmit`) and trick-play holds are excluded, and the first `DECODER_DRAIN_MISS_GRACE_MS` (3 s) after a flush are excluded as transition cost — filter rebuild, mode-switch HDMI retrain, audio re-anchor) |
@@ -976,17 +996,19 @@ the controller leaves it alone, since correcting a non-drifting bias only
 introduces visible jank. The baseline depends on whether the decoder is gate-bound
 or throughput-bound:
 
-- **Gate-bound** (live TV, replay cold start, anything with `buf > 0`): `d`
-  settles inside the prefill envelope `[halfFrame, halfFrame + frameDur/2]` — at
-  50 fps `[+10 ms, +20 ms]`, typically `+15…+18 ms`. The exact position
-  depends on how often the display drains the prerender queue to zero (enabling
-  the pre-fill bypass) vs. holding at depth 1+ (gating at strict `halfFrame`).
+- **Gate-bound** (live TV, or replay with a decoded reserve): the drain releases
+  a frame up to half a refresh period before its estimated scanout and drops it
+  only once more than a frame late, so `d` settles between `−frameDur` and
+  `+period/2` (−20…+10 ms at 50 fps on 50 Hz). The position in that window is the
+  audio-clock/vblank phase: fixed within a stream at matched rates, different per
+  start. `d` is the predicted offset on screen, the knob already applied; a commit
+  that misses its vblank shows the frame one period later than predicted.
 - **Throughput-bound** (replay post-`Clear()`, `buf ≈ 0`): `d ≈ −frameDur`
   (~−20 ms @ 50 fps). Each frame is submitted as soon as decoded — no buffered
   lead — and the audio clock has advanced past the latency target by the time
-  `SyncAndSubmitFrame` runs. The 1-frame pipeline-latency tail keeps this well
-  inside `CORRIDOR`, leaving ~30 ms of headroom before slow crystal or
-  pipeline drift could trip soft-behind.
+  `SyncAndSubmitFrame` runs. The late-head drop needs a successor, so it stays
+  out; `CORRIDOR` leaves ~30 ms of headroom before slow crystal or pipeline
+  drift could trip soft-behind.
 
 To re-center either regime, tune `PcmLatency` / `PassthroughLatency`. Since
 `rawDelta = videoPTS − GetClock() − GetSyncLatency90k()`, a **positive** value
@@ -1035,7 +1057,7 @@ before it was freerun:
 | Field | Meaning |
 | ----- | ------- |
 | `av`  | The **multiplex's** A/V interleave: when an audio AU arrives, how far ahead the video feed already is (+ = video ahead). Sampled at audio ingress against the video feed's position at that same instant, so no queue depth, jitter buffer, ALSA tail, or latency knob enters it. Several hundred ms is normal on DVB — it is the encoder's video buffer delay, not a fault, and nothing the plugin can shrink |
-| `lat` | Compensation in force: the operator knob (`PcmLatency` / `PassthroughLatency`, whichever path is active) + the one-frame pipeline tail |
+| `lat` | Compensation in force: the operator knob (`PcmLatency` / `PassthroughLatency`, whichever path is active) + the time to scanout |
 | `raw` | Residual the sync gate acts on — `videoPTS − audioClock − lat`, the same `raw` the correction lines and the periodic [sync line](#diagnostic-log) report |
 
 `av` describes the *stream*, `lat` and `raw` the *pipeline*. The buffers are the
@@ -1116,7 +1138,7 @@ Naming:
 | `DECODER_QUEUE_CAPACITY`                 | 200    | Compressed video packets queued ahead of the decoder (~4 s @ 50 fps) |
 | `DECODER_RESERVE_CAPACITY`               | 64     | Decoded frames held ahead of presentation, handoff queue and jitter buffer together (~1.3 s @ 50 fps); also bounds 4K surface memory |
 | `DEVICE_MEDIAPLAYER_BACKPRESSURE_FRAMES` | 48     | Decoded reserve that holds the mediaplayer demux back while the audio clock is NOPTS (3/4 of the reserve cap); the only gate a video-only file has |
-| `DISPLAY_PRERENDER_CAPACITY`             | 8      | Frames queued for scanout (160 ms @ 50 fps); absorbs a UHD VPP or bandwidth spike |
+| `DISPLAY_PRERENDER_CAPACITY`             | 8      | Frames queued for scanout; synced play keeps at most one, the rest pace the unsynced paths |
 | `MEDIAPLAYER_LOOKAHEAD_MAX_90K`          | 135000 | Audio lead (1.5 s) the mediaplayer demuxes ahead of the audio clock before it throttles to real time |
 
 **Sync controller** (decoder.cpp) — see [Correction regimes](#correction-regimes)

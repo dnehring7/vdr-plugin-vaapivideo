@@ -1650,7 +1650,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     }
 }
 
-/// Per-channel transfer of PQ pictures to SDR: absolute levels against BT.2408's 203 cd/m² reference, linear up to
+/// Per-channel transfer of PQ pictures to SDR: absolute levels against BT.2408's 203 cd/m^2 reference, linear up to
 /// 75 % of it, then a soft roll-off so highlights keep detail; BT.1886 gamma out. BT.2020 primaries pass as BT.709,
 /// leaving HDR colors slightly undersaturated.
 [[nodiscard]] auto PqToSdrLut() -> const std::array<uint8_t, 256> & {

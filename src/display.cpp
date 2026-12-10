@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -88,10 +89,9 @@ namespace {
 thread_local cVaapiDisplay *dispatchDisplay{};
 
 // --- Prerender queue ---
-/// Decoder->display queue depth (160 ms at 50 fps). Absorbs a single UHD VPP/memory-bandwidth spike (about
-/// 80 ms) and the per-frame variance of software decoders (libdav1d 1080p50 spikes 30-40 ms) without forcing
-/// a re-present; FHD hardware paths never fill past 1-2 slots. SubmitFrame() blocks when full, so the whole
-/// pipeline, audio clock included, is delayed in lockstep. Coupled to DISPLAY_UNDERRUN_THRESHOLD_VSYNCS.
+/// Decoder->display queue depth. Synced play keeps at most one frame (more would be lag the sync cannot see); the
+/// rest serve freerun, no-clock and trick play, paced by SubmitFrame()'s blocking. Coupled to
+/// DISPLAY_UNDERRUN_THRESHOLD_VSYNCS.
 constexpr size_t DISPLAY_PRERENDER_CAPACITY = 8;
 
 // --- Page flip ---
@@ -274,6 +274,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     modeRequestPending.store(false, std::memory_order_release);
     modesetActive.store(false, std::memory_order_release);
     modeGeneration.store(0, std::memory_order_release);
+    scanoutPhaseUs.store(0, std::memory_order_relaxed);
     geometryChanged.store(false, std::memory_order_release);
     awaitingResizedFb = false;
     resizeWaitSince = 0;
@@ -460,6 +461,41 @@ auto cVaapiDisplay::Shutdown() -> void {
 // ============================================================================
 // === FRAMES ===
 // ============================================================================
+
+[[nodiscard]] auto cVaapiDisplay::EstimateScanoutDelay90k() const noexcept -> int64_t {
+    const uint32_t milliHz = GetOutputRefreshMilliHz();
+    // One load: read apart, flip time and reservation can mismatch by a vblank.
+    const int64_t phaseUs = scanoutPhaseUs.load(std::memory_order_relaxed);
+    if (phaseUs == 0 || milliHz == 0) [[unlikely]] {
+        return 0;
+    }
+    const int64_t periodUs = 1'000'000'000LL / milliHz;
+    // cTimeMs truncates to ms: a flip this millisecond reads up to 1 ms ahead.
+    const int64_t elapsedUs = (static_cast<int64_t>(cTimeMs::Now()) * 1000) - std::abs(phaseUs);
+    if (std::abs(elapsedUs) >= periodUs) {
+        return 0; // no flip within a period (start, pause, clearing): the grid may have moved
+    }
+    // Reserved: the next vblank shows what the display already chose, this frame the one after.
+    const int64_t slots = phaseUs < 0 ? 2 : 1;
+    return ((slots * periodUs) - std::max<int64_t>(elapsedUs, 0)) * PTS_TICKS_PER_MS / 1000;
+}
+
+[[nodiscard]] auto cVaapiDisplay::EstimateNextPickDelay90k() const noexcept -> std::optional<int64_t> {
+    const uint32_t milliHz = GetOutputRefreshMilliHz();
+    const int64_t phaseUs = scanoutPhaseUs.load(std::memory_order_relaxed);
+    if (phaseUs == 0 || milliHz == 0) [[unlikely]] {
+        return std::nullopt;
+    }
+    const int64_t periodUs = 1'000'000'000LL / milliHz;
+    const int64_t elapsedUs = std::max<int64_t>((static_cast<int64_t>(cTimeMs::Now()) * 1000) - std::abs(phaseUs), 0);
+    // Unreserved, the pick is under way; reserved, it follows the coming flip (overdue once that vblank passed:
+    // event in delivery). Older still, no picks run (clearing, mode change).
+    const int64_t pickUs = phaseUs < 0 ? periodUs : 0;
+    if (elapsedUs >= pickUs + periodUs) {
+        return std::nullopt;
+    }
+    return std::max<int64_t>(pickUs - elapsedUs, 0) * PTS_TICKS_PER_MS / 1000;
+}
 
 [[nodiscard]] auto cVaapiDisplay::GrabDisplayedFrame(StreamHdrKind &hdrKind) -> std::unique_ptr<AVFrame, FreeAVFrame> {
     if (!ready.load(std::memory_order_acquire)) [[unlikely]] {
@@ -959,6 +995,10 @@ auto cVaapiDisplay::Action() -> void {
                 std::unique_ptr<VaapiFrame> frameToShow;
                 {
                     const cMutexLock lock(&bufferMutex);
+                    // Under bufferMutex with the pick: a frame queued after it waits for the vblank after next.
+                    if (const int64_t phaseUs = scanoutPhaseUs.load(std::memory_order_relaxed); phaseUs > 0) {
+                        scanoutPhaseUs.store(-phaseUs, std::memory_order_relaxed);
+                    }
                     if (!pendingFrames.empty()) {
                         frameToShow = std::move(pendingFrames.front());
                         pendingFrames.pop_front();
@@ -1070,8 +1110,14 @@ auto cVaapiDisplay::Action() -> void {
                     peakGapMs = 0;
                 }
             } else {
-                // Nothing presented (no fb yet, or the commit failed): wait up to 5 ms for SubmitFrame()'s
-                // broadcast rather than sleeping blind, so a first picture is not held back.
+                // Nothing presented (no fb yet, or the commit failed): the next vblank is free again, unless an
+                // OSD-only commit took it.
+                if (!isFlipPending.load(std::memory_order_relaxed)) {
+                    scanoutPhaseUs.store(std::abs(scanoutPhaseUs.load(std::memory_order_relaxed)),
+                                         std::memory_order_relaxed);
+                }
+                // Wait up to 5 ms for SubmitFrame()'s broadcast rather than sleeping blind, so a first picture is
+                // not held back.
                 const cMutexLock lock(&bufferMutex);
                 if (pendingFrames.empty() && !stopping.load(std::memory_order_acquire)) {
                     frameSlotCond.TimedWait(bufferMutex, 5);
@@ -1652,6 +1698,7 @@ auto cVaapiDisplay::PerformDisplayModeChange() -> void {
     // Gate the producer so nothing sized for the outgoing mode queues up. Not isClearing: a modeset
     // finishing inside a stream switch would clear a gate it never armed and let pre-switch frames through.
     modesetActive.store(true, std::memory_order_release);
+    scanoutPhaseUs.store(0, std::memory_order_relaxed); // the old mode's vblank grid is void
     {
         const cMutexLock lock(&bufferMutex);
         pendingFrames.clear();
@@ -2073,6 +2120,9 @@ namespace {
     // The serial lets the event name its commit: one the watchdog gave up on can still deliver late.
     const bool wantsEvent = (commitFlags & DRM_MODE_PAGE_FLIP_EVENT) != 0;
     const uintptr_t serial = wantsEvent ? flipSerial + 1 : 0;
+    if (!wantsEvent) {
+        scanoutPhaseUs.store(0, std::memory_order_relaxed); // a synchronous commit reports no vblank
+    }
     if (CommitAtomic(drmFd, req.GetHandle(), commitFlags, std::bit_cast<void *>(serial)) == 0) {
         if (wantsEvent) {
             flipSerial = serial;
@@ -2098,6 +2148,7 @@ namespace {
                         "synchronous commits while the OSD is shown (brief A/V interruption possible)");
                 osdHdrNeedsModeset = true;
             }
+            scanoutPhaseUs.store(0, std::memory_order_relaxed);
             if (CommitAtomic(drmFd, req.GetHandle(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0) {
                 return true; // sync path carries no PAGE_FLIP_EVENT -> isFlipPending stays clear
             }
@@ -2501,14 +2552,14 @@ auto cVaapiDisplay::ResetPlaneStateCaches() -> void {
     return handled;
 }
 
-auto cVaapiDisplay::HandlePageFlipEvent([[maybe_unused]] int fd, [[maybe_unused]] unsigned int seq,
-                                        [[maybe_unused]] unsigned int sec, [[maybe_unused]] unsigned int usec,
-                                        void *data) -> void {
+auto cVaapiDisplay::HandlePageFlipEvent([[maybe_unused]] int fd, [[maybe_unused]] unsigned int seq, unsigned int sec,
+                                        unsigned int usec, void *data) -> void {
     // Inside DrainDrmEvents(), on the event reader's thread. A late event of a commit the watchdog gave up on
     // must not mark the newer frame shown.
     auto *display = dispatchDisplay;
     if (display && display->isFlipPending.load(std::memory_order_relaxed) &&
         std::bit_cast<uintptr_t>(data) == display->flipSerial) {
+        display->scanoutPhaseUs.store((static_cast<int64_t>(sec) * 1'000'000) + usec, std::memory_order_relaxed);
         display->pendingBufferShown.store(true, std::memory_order_release);
         display->flipPendingSinceMs.store(0, std::memory_order_release);
         display->isFlipPending.store(false, std::memory_order_release);

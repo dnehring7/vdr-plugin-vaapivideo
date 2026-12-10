@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 
 // VDR
 #pragma GCC diagnostic push
@@ -151,8 +152,15 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === FRAMES ===
     // ========================================================================
-    /// Lock-free pendingFrames depth. At 0 the decoder releases the next frame early, so audio-clock
-    /// versus VSync drift cannot force a re-present.
+    /// Time until a frame submitted now is on screen (90 kHz), from the last page flip: the next vblank,
+    /// or the one after once the display has picked a frame or repeat for it. 0 without a flip in the last
+    /// refresh period.
+    [[nodiscard]] auto EstimateScanoutDelay90k() const noexcept -> int64_t;
+    /// Time until Action() next takes a frame from the queue (90 kHz): right after the coming page flip once the
+    /// next vblank is reserved, 0 while the pick is due. std::nullopt without a recent flip (no picks to predict).
+    [[nodiscard]] auto EstimateNextPickDelay90k() const noexcept -> std::optional<int64_t>;
+    /// Lock-free pendingFrames depth. The decoder releases only at 0: deeper queueing is lag the sync
+    /// cannot see.
     [[nodiscard]] auto GetPendingDepth() const noexcept -> size_t {
         return pendingDepth.load(std::memory_order_acquire);
     }
@@ -578,7 +586,11 @@ class cVaapiDisplay : public cThread {
     std::atomic<size_t> pendingDepth{0};
     /// Up to DISPLAY_PRERENDER_CAPACITY frames awaiting MapVaapiFrame (guarded by bufferMutex).
     std::deque<std::unique_ptr<VaapiFrame>> pendingFrames;
-    bool pendingSynthetic{};     ///< pendingBuffer is a painted notice or black frame (guarded by bufferMutex)
+    bool pendingSynthetic{}; ///< pendingBuffer is a painted notice or black frame (guarded by bufferMutex)
+    /// Vblank of the last confirmed page flip (CLOCK_MONOTONIC us, cTimeMs's clock), negated once Action() has
+    /// picked a frame or a repeat for the next vblank; 0 = unknown (mode change, synchronous commit). One word, so
+    /// EstimateScanoutDelay90k() reads time and reservation together. Written by the display thread only.
+    std::atomic<int64_t> scanoutPhaseUs{0};
     StreamStartTrace startTrace; ///< Stream-start milestone: first fresh commit after a switch
 
     // ========================================================================

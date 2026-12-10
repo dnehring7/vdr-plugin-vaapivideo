@@ -275,16 +275,15 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === PCM DECODE ===
     // ========================================================================
-    auto CloseDecoder()
-        -> void; ///< Waits (bounded) for in-flight DecodeToPcm() callers, then frees decoder, parser, swr
+    auto CloseDecoder() -> void; ///< Frees decoder, parser and swr once an in-flight DecodeToPcm() is done
     [[nodiscard]] auto DecodeToPcm(std::span<const uint8_t> data, int64_t pts, uint32_t expectedGeneration)
         -> bool; ///< Decodes one compressed packet and forwards S16LE PCM to WritePcmToAlsa(); an empty @p data
                  ///< flushes the codec and resampler tails (EOS). @p expectedGeneration is clearGeneration at
                  ///< dequeue: a mismatch marks an earlier codec era's packet, dropped to avoid an INVALIDDATA cascade.
     [[nodiscard]] auto EmitConvertedPcm(std::span<uint8_t> pcm, unsigned frames, unsigned outCh,
                                         uint32_t expectedGeneration)
-        -> bool; ///< Device channel-order permute + WritePcmToAlsa() of swr output, without DecodeToPcm()'s decoder
-                 ///< reference (held again on return); false = write failed or the decoder may be gone.
+        -> bool; ///< Device channel-order permute + WritePcmToAlsa() of swr output, with DecodeToPcm()'s
+                 ///< decoderMutex released (held again on return); false = write failed or the decoder may be gone.
     auto FlushDecoderState() -> void;       ///< avcodec_flush_buffers + error-counter and log-grace reset; keeps swrCtx
     auto OpenDecoder() -> void;             ///< Allocates and opens the FFmpeg decoder + parser for streamParams
     auto RecreateParser() -> void;          ///< Close + re-init parser for the current codec; caller holds mutex.
@@ -398,13 +397,18 @@ class cAudioProcessor : public cThread {
     int consecutiveDecodeErrors{};                   ///< Consecutive avcodec_send_packet failures
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> decoder; ///< FFmpeg decoder context
     int decoderGracePackets{0};                                  ///< Send-error logs to skip after a (re)init/flush
-    std::atomic<int> decoderRefCount{0};                         ///< In-flight DecodeToPcm() callers
+    /// Serializes DecodeToPcm() with codec teardown and rebuild (decoder, parsers, swrCtx). Lock order:
+    /// mutex -> decoderMutex; DecodeToPcm() releases it across the ALSA write, which takes `mutex`.
+    cMutex decoderMutex;
     /// Set by Clear() and passthrough-to-PCM switches; DecodeToPcm() consumes it and flushes the codec.
     std::atomic<bool> needsFlush{false};
+    /// parserCtx's scratch context, never the decoder's: the MP2/AC-3 parsers reset ch_layout per frame, and a
+    /// concurrent decode reading it half-reset loses the frame (EINVAL).
+    std::unique_ptr<AVCodecContext, FreeAVCodecContext> parserCodecCtx;
     std::unique_ptr<AVCodecParserContext, FreeAVCodecParserContext> parserCtx; ///< AU-framing parser
     std::vector<uint8_t> parserInput; ///< EnqueueData() input + padding (mutex)
     /// Action() flags an INVALIDDATA cascade; EnqueueData() recreates parserCtx under `mutex`, which Action() must not
-    /// take while holding the decoder reference (CloseDecoder() waits for it under `mutex`).
+    /// wait for under decoderMutex.
     std::atomic<bool> parserNeedsReset{false};
 
     // --- Resampler ---

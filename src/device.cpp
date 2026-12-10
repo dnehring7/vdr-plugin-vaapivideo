@@ -101,6 +101,7 @@ extern "C" {
 #include <vdr/i18n.h>
 #include <vdr/osd.h>
 #include <vdr/player.h>
+#include <vdr/remux.h>
 #include <vdr/spu.h>
 #include <vdr/status.h>
 #include <vdr/thread.h>
@@ -685,6 +686,8 @@ auto cVaapiDevice::Clear() -> void {
     trickAudioPts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
     // A seek jumps the PTS timeline: the first frame at the new position is no EOF repeat of the old one.
     ResetReplayAudioEofBaseline();
+    // A seek may cross the wrap, a new channel has its own clock: the next PES starts the timeline.
+    pesPtsReference.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
     // Same in-session test as HandleAudioTrackChange(): once this stream has delivered audio, the next PES
     // may still be the OLD track's (replay switches tracks without a device hook, see below), so the
     // fresh-stream fast paths must go. SetPlayMode() re-arms the flag after its own Clear().
@@ -832,10 +835,10 @@ auto cVaapiDevice::GetOsdSize(int &Width, int &Height, double &PixelAspect) -> v
     // Video PTS outranks the (truer) audio clock: cDvbPlayer only does mark/position math, where one frame
     // is accurate enough, and video is valid during the audio prime window. Not for A/V sync: it is the
     // frame the present thread last released, so it LEADS the screen and the audio clock by the sync wait
-    // plus the display queue.
+    // plus the display queue. 33-bit, as VDR matches it against the recording's PTS.
     if (decoder) [[likely]] {
         if (const int64_t pts = decoder->GetLastPts(); pts != AV_NOPTS_VALUE) {
-            return pts;
+            return ToPesDomain(pts);
         }
     }
 
@@ -847,12 +850,12 @@ auto cVaapiDevice::GetOsdSize(int &Width, int &Height, double &PixelAspect) -> v
     // first: a reader seeing a new trick's speed cannot read the previous trick's position.
     if (trickSpeed.load(std::memory_order_acquire) != 0) {
         if (const int64_t trickPts = trickAudioPts.load(std::memory_order_relaxed); trickPts != AV_NOPTS_VALUE) {
-            return trickPts;
+            return ToPesDomain(trickPts);
         }
     }
     if (audioProcessor) {
         if (const int64_t clock = audioProcessor->GetClock(); clock != AV_NOPTS_VALUE) {
-            return clock;
+            return ToPesDomain(clock);
         }
     }
     return -1;
@@ -2051,6 +2054,7 @@ auto cVaapiDevice::FlushForSeek() -> void {
     if (!audioProcessor) {
         return AV_NOPTS_VALUE;
     }
+    // Unwrapped: its consumers compare modulo 2^32 (SPU) or run on the mediaplayer's never-wrapping timeline.
     return audioProcessor->GetClock();
 }
 
@@ -2362,7 +2366,7 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
         return Length;
     }
 
-    const auto pes = ParsePes({Data, static_cast<size_t>(Length)});
+    auto pes = ParsePes({Data, static_cast<size_t>(Length)});
     if (!pes.isAudio || pes.payloadSize == 0) [[unlikely]] {
         return Length;
     }
@@ -2398,6 +2402,7 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
         }
     }
 
+    pes.pts = UnwrapPesPts(pes.pts);
     if (const int64_t traceMs = startTrace.Fire(TRACE_AUDIO_PES); traceMs >= 0) [[unlikely]] {
         tsyslog("vaapivideo/device: trace +%lldms first audio PES (pts=%lld, %zu bytes)",
                 static_cast<long long>(traceMs), static_cast<long long>(pes.pts), payload.size());
@@ -2640,10 +2645,11 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
     // tick's poll could repaint the splash over a late video stream or the encrypted notice meanwhile.
     radioSplashActive.store(false, std::memory_order_relaxed);
 
-    const auto pes = ParsePes({Data, static_cast<size_t>(Length)});
+    auto pes = ParsePes({Data, static_cast<size_t>(Length)});
     if (!pes.isVideo || pes.payloadSize == 0) [[unlikely]] {
         return Length;
     }
+    pes.pts = UnwrapPesPts(pes.pts);
 
     if (startTrace.IsPending(TRACE_VIDEO_KEY)) [[unlikely]] {
         traceVideoPesCount.fetch_add(1, std::memory_order_relaxed);
@@ -3108,6 +3114,7 @@ auto cVaapiDevice::DetachHardware() -> void {
     liveMode.store(false, std::memory_order_relaxed);
     trickSpeed.store(0, std::memory_order_relaxed);
     trickAudioPts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
+    pesPtsReference.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
     paused.store(false, std::memory_order_relaxed);
     lastHandledAudioTrack = ttNone;
     lastHandledAudioPid = 0;
@@ -3708,6 +3715,33 @@ auto cVaapiDevice::ResetAudioCodecState() -> void {
 }
 
 // ============================================================================
+// === PES TIMELINE ===
+// ============================================================================
+
+[[nodiscard]] auto cVaapiDevice::ToPesDomain(int64_t pts) const noexcept -> int64_t {
+    // The mediaplayer's timeline is rebased and never wraps: masking would only break a file past 26.5 h.
+    if (pts == AV_NOPTS_VALUE || mediaPlayerAudioActive.load(std::memory_order_acquire)) {
+        return pts;
+    }
+    return pts & MAX33BIT;
+}
+
+[[nodiscard]] auto cVaapiDevice::UnwrapPesPts(int64_t pts) noexcept -> int64_t {
+    if (pts == AV_NOPTS_VALUE) {
+        return pts;
+    }
+    // One reference for both streams: video runs seconds ahead of its audio in the mux, so the two cross the wrap
+    // apart. CAS: a Clear() between load and store must not get the old timeline back.
+    int64_t reference = pesPtsReference.load(std::memory_order_relaxed);
+    while (true) {
+        const int64_t unwrapped = reference == AV_NOPTS_VALUE ? pts : reference + PtsDiff(reference & MAX33BIT, pts);
+        if (pesPtsReference.compare_exchange_weak(reference, unwrapped, std::memory_order_relaxed)) {
+            return unwrapped;
+        }
+    }
+}
+
+// ============================================================================
 // === REPLAY FEED ===
 // ============================================================================
 
@@ -3750,10 +3784,11 @@ auto cVaapiDevice::NoteDataAfterEosDrain() noexcept -> void {
 [[nodiscard]] auto cVaapiDevice::PlayTrickAudio(const uchar *Data, int Length) -> int {
     // Without video the decoder paces nothing: this is the only brake on cDvbPlayer's feed and the only
     // position source. Audio stays dropped (TrickSpeed() -> DropOutput).
-    const auto pes = ParsePes({Data, static_cast<size_t>(Length)});
+    auto pes = ParsePes({Data, static_cast<size_t>(Length)});
     if (!pes.isAudio || pes.payloadSize == 0) [[unlikely]] {
         return Length; // nothing to pace on; swallow it so the player moves to the next frame
     }
+    pes.pts = UnwrapPesPts(pes.pts); // the step distance must not span a wrap
 
     // On the seeking path one PES is one ~0.4 s content step, so gating these calls IS the trick speed. A
     // mode's first step has no reference and passes.

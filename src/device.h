@@ -448,6 +448,15 @@ class cVaapiDevice : public cDevice {
     auto ResetAudioCodecState() -> void;
 
     // ========================================================================
+    // === PES TIMELINE ===
+    // ========================================================================
+    /// Map @p pts back to the 33-bit domain VDR and the stream count in. Mediaplayer positions pass unchanged.
+    [[nodiscard]] auto ToPesDomain(int64_t pts) const noexcept -> int64_t;
+    /// Place a 33-bit PES @p pts next to the last PES of either stream, so the 26.5 h wrap is no jump downstream.
+    /// May go below 0 right after a wrap; NOPTS passes.
+    [[nodiscard]] auto UnwrapPesPts(int64_t pts) noexcept -> int64_t;
+
+    // ========================================================================
     // === REPLAY FEED ===
     // ========================================================================
 #if APIVERSNUM >= 30014
@@ -640,6 +649,9 @@ class cVaapiDevice : public cDevice {
 #endif
     std::atomic<bool> liveMode{false}; ///< True in Transfer Mode (live TV)
     std::atomic<bool> paused{false};   ///< True while frozen via Freeze()
+    /// Last PES PTS on the unwrapped timeline (feed threads), 90 kHz; AV_NOPTS_VALUE = the next PES starts it.
+    /// Reset by Clear() and DetachHardware().
+    std::atomic<int64_t> pesPtsReference{AV_NOPTS_VALUE};
     /// PTS of the last step PlayTrickAudio() let through, 90 kHz; AV_NOPTS_VALUE = none. The audio-only replay's
     /// trick STC (read only while trickSpeed != 0) and the pacing hold's previous-step reference. Reset by
     /// Clear(), TrickSpeed(), SetPlayMode(pmNone) and DetachHardware().

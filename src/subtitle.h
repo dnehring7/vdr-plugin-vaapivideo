@@ -258,7 +258,7 @@ class cVaapiSpuDecoder final : public cDvbSpuDecoder {
     std::optional<Clut> clut_;           ///< CLUT at the player's read position
     cVaapiDevice &device_;               ///< Source of the presentation clock
     bool inBase_{false};                 ///< Inside a base-class call: its setTime()/Empty() are not the player's
-    int64_t lastClock_{-1};              ///< Presentation clock at the previous call; -1 = none
+    int64_t lastClock_{AV_NOPTS_VALUE};  ///< Presentation clock at the previous call; AV_NOPTS_VALUE = none
     std::deque<PendingSpu> pendingSpus_; ///< Read but not yet due, in stream order
     std::optional<uint32_t> readPts_;    ///< Player's read position (an SPU's PTS may be a genuine 0)
 };

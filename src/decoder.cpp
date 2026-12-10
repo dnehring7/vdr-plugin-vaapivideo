@@ -57,6 +57,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -1295,12 +1296,12 @@ auto cVaapiDecoder::Action() -> void {
 // ============================================================================
 
 auto cVaapiDecoder::GetPresentWakeThreshold90k() const noexcept -> int64_t {
-    // With an empty display queue, release half a frame early to keep its depth at 1 and absorb audio-clock vs VSync
-    // phase drift.
-    const int64_t frameDur =
-        static_cast<int64_t>(outputFrameDurationMs.load(std::memory_order_relaxed)) * PTS_TICKS_PER_MS;
-    const int64_t halfFrame = frameDur / 2;
-    return (display && display->GetPendingDepth() == 0) ? frameDur : halfFrame;
+    // Half a refresh period each way picks the vblank nearest the frame; half a frame would allow a whole vblank
+    // early where frames outlast it (25p on 50 Hz).
+    if (const uint32_t milliHz = display ? display->GetOutputRefreshMilliHz() : 0; milliHz != 0) {
+        return (PTS_TICKS_PER_MS * 1'000'000) / (2 * static_cast<int64_t>(milliHz));
+    }
+    return static_cast<int64_t>(outputFrameDurationMs.load(std::memory_order_relaxed)) * PTS_TICKS_PER_MS / 2;
 }
 
 auto cVaapiDecoder::IsPresentEpochStale() const noexcept -> bool {
@@ -1503,7 +1504,24 @@ auto cVaapiDecoder::PresentAction() -> void {
                     noClockBlockedSinceMs = 0;
                     const int64_t headPts = jitterBuf.front()->pts;
                     if (clock != AV_NOPTS_VALUE && headPts != AV_NOPTS_VALUE) {
+                        // Only into an empty display queue: it drains at the arrival rate, so extra depth (mode
+                        // switch, audio-clock jump) would stay as lag the sync never measures. Held here, a late
+                        // frame can still be dropped.
+                        if (display && display->GetPendingDepth() != 0) {
+                            break;
+                        }
                         const int64_t dueIn = headPts - clock - GetSyncLatency90k(ap);
+                        const int64_t frameDur90k =
+                            static_cast<int64_t>(outputFrameDurationMs.load(std::memory_order_relaxed)) *
+                            PTS_TICKS_PER_MS;
+                        // Over a frame late with a successor at hand: drop it, or a lag inside the corridor would
+                        // stay. A frame, not a refresh period: until its successor is due it is the better picture,
+                        // and the margin keeps drop and hold apart.
+                        if (dueIn < -frameDur90k && jitterBuf.size() > 1) {
+                            jitterBuf.pop_front();
+                            ++syncDropSinceLog;
+                            continue;
+                        }
                         // Release the head within the wake threshold (shared with the waitMs sleep below).
                         if (dueIn > GetPresentWakeThreshold90k()) {
                             // More than DECODER_DRAIN_FUTURE_MAX_MS ahead: a real PTS discontinuity, not a startup
@@ -1574,16 +1592,22 @@ auto cVaapiDecoder::PresentAction() -> void {
                     // spotting it. Transient: DECODER_NO_CLOCK_HOLD_MS bounds the hold, then no-clock freerun paces
                     // via the display.
                     waitMs = 18;
+                } else if (display && display->GetPendingDepth() != 0) {
+                    // Gated: the latency estimate holds for the head only once the queued frame leaves at the
+                    // display's next pick, which broadcasts nothing. Wake 1 ms after it (event delivery, cTimeMs
+                    // truncation); poll a quarter period without a prediction.
+                    if (const std::optional<int64_t> pickIn90k = display->EstimateNextPickDelay90k()) {
+                        waitMs = static_cast<int>(*pickIn90k / PTS_TICKS_PER_MS) + 1;
+                    } else {
+                        waitMs = std::max(1, static_cast<int>(GetPresentWakeThreshold90k() / (2 * PTS_TICKS_PER_MS)));
+                    }
                 } else {
                     const int64_t dueIn90k = headPts - clock - GetSyncLatency90k(ap);
-                    const int64_t wakeThreshold = GetPresentWakeThreshold90k();
                     // Sleep the remaining time: the audio clock runs ~1:1 with wall time, so the wake lands at the
-                    // release threshold. The cap limits far-from-due holds (video ahead, up to the 3 s future-drop
-                    // bound) to the 10 Hz fallback tick.
-                    waitMs = (dueIn90k <= wakeThreshold)
-                                 ? 1
-                                 : std::clamp(static_cast<int>((dueIn90k - wakeThreshold) / PTS_TICKS_PER_MS), 1,
-                                              DECODER_IDLE_WAIT_MS);
+                    // release threshold (1 ms once due). The cap limits far-from-due holds (video ahead, up to the
+                    // 3 s future-drop bound) to the 10 Hz fallback tick.
+                    waitMs = std::clamp(static_cast<int>((dueIn90k - GetPresentWakeThreshold90k()) / PTS_TICKS_PER_MS),
+                                        1, DECODER_IDLE_WAIT_MS);
                 }
             }
         }
@@ -2983,16 +3007,16 @@ auto cVaapiDecoder::DropStaleJitterFrames(cAudioProcessor *ap) -> void {
 }
 
 [[nodiscard]] auto cVaapiDecoder::GetSyncLatency90k(const cAudioProcessor *ap) const noexcept -> int64_t {
-    // User knob (PCM or passthrough) + one frame, the dominant scanout delay (commit + page flip) with an empty
-    // prerender cache. Throughput-bound, the baseline settles near -1 frame (~-20 ms at 50 fps), well inside the
-    // corridor, so slow crystal/pipeline drift takes long to breach it. Gate-bound (live TV, replay backlog), the
-    // drain releases the head at dueIn <= GetPresentWakeThreshold90k(), so the EMA settles there whatever the
-    // latency. The operator knob still shifts the bias on top.
+    // User knob (PCM or passthrough) + time to scanout, from the last flip: a fixed frame is off by up to one vblank
+    // with the phase, and d= would not show the screen. One frame without a recent flip (start, mode change, pause).
     const int latencyMs = (ap && ap->IsPassthrough()) ? vaapiConfig.passthroughLatency.load(std::memory_order_relaxed)
                                                       : vaapiConfig.pcmLatency.load(std::memory_order_relaxed);
-    return (static_cast<int64_t>(latencyMs) +
-            static_cast<int64_t>(outputFrameDurationMs.load(std::memory_order_relaxed))) *
-           PTS_TICKS_PER_MS;
+    const int64_t scanout90k = display ? display->EstimateScanoutDelay90k() : 0;
+    const int64_t knob90k = static_cast<int64_t>(latencyMs) * PTS_TICKS_PER_MS;
+    if (scanout90k > 0) {
+        return knob90k + scanout90k;
+    }
+    return knob90k + (static_cast<int64_t>(outputFrameDurationMs.load(std::memory_order_relaxed)) * PTS_TICKS_PER_MS);
 }
 
 auto cVaapiDecoder::LogSyncStats(int64_t rawDelta90k, int64_t latency90k, const cAudioProcessor *ap) -> void {
@@ -3013,8 +3037,8 @@ auto cVaapiDecoder::LogSyncStats(int64_t rawDelta90k, int64_t latency90k, const 
         nextSyncLog.Set(DECODER_SYNC_LOG_INTERVAL_MS);
         return;
     }
-    // d= is the interval mean, not a point sample; lat= is GetSyncLatency90k() (one frame + the active knob, PCM or
-    // passthrough).
+    // d= is the interval mean, not a point sample; lat= is GetSyncLatency90k() (time to scanout + active knob), so it
+    // follows the vblank phase.
     const int64_t meanRawDelta90k =
         (rawDeltaCountSinceLog > 0) ? (rawDeltaSumSinceLog90k / rawDeltaCountSinceLog) : rawDelta90k;
     const auto meanTenths = static_cast<long long>(meanRawDelta90k * 10 / PTS_TICKS_PER_MS);

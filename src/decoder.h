@@ -272,9 +272,9 @@ class cVaapiDecoder : public cThread {
     // ========================================================================
     // === PRESENTATION THREAD ===
     // ========================================================================
-    /// Present thread only. Release threshold for dueIn (headPts - clock - latency): a full frame when the display
-    /// queue is empty (pre-fill, half a frame early), else half a frame (strict-due). Shared by the drain loop and the
-    /// waitMs sleep so the two cannot disagree.
+    /// Present thread only. Release threshold for dueIn (headPts - clock - latency): half a refresh period around
+    /// the targeted vblank (half a frame before the mode is known). Shared by the drain loop and the waitMs sleep
+    /// so the two cannot disagree.
     [[nodiscard]] auto GetPresentWakeThreshold90k() const noexcept -> int64_t;
     /// Present thread only. True once clearEpoch moved past this iteration's presentEpoch: the frame or PTS in hand
     /// belongs to a superseded generation.
@@ -409,8 +409,8 @@ class cVaapiDecoder : public cThread {
     auto DropStaleJitterFrames(cAudioProcessor *ap) -> void;
     /// Arm the catch-up regime with the frame at hand as its first drop; true = this cycle logs.
     [[nodiscard]] auto EnterCatchUp() noexcept -> bool;
-    /// User latency knob (PCM or passthrough) + one frame for the dominant scanout delay (commit + page flip).
-    /// nullptr selects the PCM knob (safe before an audio processor is attached).
+    /// User latency knob (PCM or passthrough) + the display's time-to-scanout estimate (one frame without a recent
+    /// flip). nullptr selects the PCM knob (safe before an audio processor is attached).
     [[nodiscard]] auto GetSyncLatency90k(const cAudioProcessor *ap) const noexcept -> int64_t;
     /// Periodic sync-stats log; suppressed during EMA warmup.
     auto LogSyncStats(int64_t rawDelta90k, int64_t latency90k, const cAudioProcessor *ap) -> void;

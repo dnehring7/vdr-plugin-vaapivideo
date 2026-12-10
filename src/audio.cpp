@@ -7,8 +7,8 @@
  * Threading model:
  *   - PES producer: EnqueueData() parses under `mutex`, then EnqueuePacket() takes queueMutex only.
  *     Mediaplayer producers call EnqueuePacket() directly and never wait behind the ALSA write.
- *   - Consumer Action(): PCM decode is lock-free via `decoderRefCount` + `clearGeneration`; passthrough holds
- *     `mutex` across WritePassthroughUnit() against CloseSpdifMuxer(), as the muxer has no refcount.
+ *   - Consumer Action(): PCM decode holds `decoderMutex` against codec teardown, released across the ALSA write
+ *     (which takes `mutex`); passthrough holds `mutex` across WritePassthroughUnit() against CloseSpdifMuxer().
  *   - GetClock() is lock-free, seqlock-paired with the clock publishers (WritePcmToAlsa() and the pause paths).
  */
 
@@ -108,8 +108,6 @@ constexpr int AUDIO_CASCADE_RECOVERY_LIMIT = 3;
 /// After this age GetClock() returns AV_NOPTS_VALUE to force video freerun instead of drifting against a frozen
 /// audio clock (channel switch, dead ALSA device).
 constexpr uint64_t AUDIO_CLOCK_STALE_MS = 1000;
-/// CloseDecoder() spin-wait ceiling for in-flight DecodeToPcm() callers.
-constexpr int AUDIO_DECODER_DRAIN_TIMEOUT_MS = 200;
 constexpr int AUDIO_DECODER_ERROR_LIMIT = 50; ///< Consecutive avcodec_send_packet failures before flush + parser reset
 /// Minimum interval between repeated decode-error log messages.
 constexpr int AUDIO_DECODER_ERROR_LOG_INTERVAL_MS = 2000;
@@ -331,8 +329,8 @@ auto cAudioProcessor::EnqueueData(const uint8_t *data, size_t size, int64_t pts)
         uint8_t *parsedData = nullptr;
         int parsedSize = 0;
 
-        const int consumed = av_parser_parse2(parserCtx.get(), decoder.get(), &parsedData, &parsedSize, currentData,
-                                              remainingSize, pts, AV_NOPTS_VALUE, 0);
+        const int consumed = av_parser_parse2(parserCtx.get(), parserCodecCtx.get(), &parsedData, &parsedSize,
+                                              currentData, remainingSize, pts, AV_NOPTS_VALUE, 0);
         if (consumed < 0) {
             break;
         }
@@ -423,12 +421,9 @@ auto cAudioProcessor::Clear() -> void {
     cascadeRecoveryCount.store(0, std::memory_order_relaxed);
     codecRedetectRequested.store(false, std::memory_order_relaxed);
 
-    // avcodec_flush_buffers() must run on the Action thread: here it would race an in-flight DecodeToPcm() that
-    // already passed the refcount gate.
     if (decoder && streamParams.codecId == AV_CODEC_ID_PCM_DVD) {
         // FFmpeg's pcm_dvd has no flush callback: a partial 20/24-bit sample group would survive the flush and
-        // misalign every group after it. A reopen is safe here, as in ApplyStreamParams() (generation bumped).
-        CloseDecoder();
+        // misalign every group after it. The generation bumped above drops the old era's packets.
         OpenDecoder();
     } else if (decoder) {
         needsFlush.store(true, std::memory_order_release);
@@ -723,7 +718,7 @@ auto cAudioProcessor::Action() -> void {
             if (prevNextPts != AV_NOPTS_VALUE) {
                 const int64_t diff = (pts > prevNextPts) ? (pts - prevNextPts) : (prevNextPts - pts);
                 if (diff > (int64_t{5} * PTSTICKS)) {
-                    // >5 s PTS jump (channel switch, seek, wrap, FF/REW exit): flush ALSA so WritePcmToAlsa()
+                    // >5 s PTS jump (channel switch, seek, FF/REW exit): flush ALSA so WritePcmToAlsa()
                     // publishes a clean playbackPts on the new timeline.
                     if (alsaHandle) {
                         DropAndPreparePcm(alsaHandle);
@@ -747,8 +742,7 @@ auto cAudioProcessor::Action() -> void {
             WritePassthroughUnit(std::span(packet->data, static_cast<size_t>(packet->size)), pts, generationAtDequeue);
         } else {
             (void)DecodeToPcm(std::span(packet->data, static_cast<size_t>(packet->size)), pts, generationAtDequeue);
-            // DecodeToPcm() holds a decoder reference and cannot reopen ALSA itself; here the reference is released
-            // and this is the only consumer thread.
+            // Not inside DecodeToPcm(): the reopen takes `mutex`, which must not be waited for under decoderMutex.
             if (outputChannelsChangePending.exchange(false, std::memory_order_acquire)) {
                 ReconfigurePcmOutput();
             }
@@ -888,7 +882,6 @@ auto cAudioProcessor::AdoptStreamParams(const AudioStreamParams &params) -> void
             DropAndPreparePcm(alsaHandle);
         }
         ResetPlaybackClock();
-        CloseDecoder();
         OpenDecoder();
         return alsaHandle != nullptr && decoder != nullptr;
     }
@@ -1380,9 +1373,14 @@ auto cAudioProcessor::CloseDevice() -> void {
     // until the next OpenCodec().
     const cMutexLock lock(mutex.get());
 
+    {
+        // First: a worker parked in WritePcmToAlsa() would otherwise decode on with the freed decoder.
+        const cMutexLock queueLock(queueMutex.get());
+        clearGeneration.fetch_add(1, std::memory_order_release);
+        ClearPacketQueueLocked();
+    }
     CloseSpdifMuxer();
     CloseDecoder();
-    ClearPacketQueue();
     CloseAlsaHandle(alsaHandle);
 
     alsaErrorCount.store(0, std::memory_order_relaxed);
@@ -1396,8 +1394,6 @@ auto cAudioProcessor::CloseDevice() -> void {
     alsaSampleRate.store(0, std::memory_order_relaxed);
     outputChannelsChangePending.store(false, std::memory_order_relaxed);
     pcmChannelCeiling.store(8, std::memory_order_relaxed); // fresh device: let it advertise its full width again
-    // A no-op after CloseDecoder() above, which reset the resampler already.
-    ResetResampler();
     initialized.store(false, std::memory_order_release);
 }
 
@@ -1840,30 +1836,18 @@ auto cAudioProcessor::FinishPacket() -> void {
 // ============================================================================
 
 auto cAudioProcessor::CloseDecoder() -> void {
-    for (const cTimeMs start;
-         decoderRefCount.load(std::memory_order_acquire) > 0 && start.Elapsed() < AUDIO_DECODER_DRAIN_TIMEOUT_MS;) {
-        cCondWait::SleepMs(1);
-    }
-
+    const cMutexLock decoderLock(&decoderMutex);
     decoder.reset();
     parserCtx.reset();
+    parserCodecCtx.reset();
     ResetResampler();
 }
 
 [[nodiscard]] auto cAudioProcessor::DecodeToPcm(std::span<const uint8_t> data, int64_t pts, uint32_t expectedGeneration)
     -> bool {
-    if (!decoder) {
-        return false;
-    }
-
-    // A concurrent CloseDecoder() spins until this reference is released. Acquire pairs with the re-check below.
-    decoderRefCount.fetch_add(1, std::memory_order_acquire);
-
-    // Re-check decoder and generation: the reference only blocks a concurrent teardown, not one completed (with a
-    // fresh OpenDecoder()) before the increment. The generation, bumped before any swap, catches old-era packets,
-    // which would send the new decoder into an INVALIDDATA cascade.
+    const cMutexLock decoderLock(&decoderMutex);
+    // An old-era packet would send a new decoder into an INVALIDDATA cascade.
     if (!decoder || clearGeneration.load(std::memory_order_acquire) != expectedGeneration) {
-        decoderRefCount.fetch_sub(1, std::memory_order_release);
         return false;
     }
 
@@ -1875,7 +1859,6 @@ auto cAudioProcessor::CloseDecoder() -> void {
     const bool flush = data.empty();
     const std::unique_ptr<AVPacket, FreeAVPacket> packet{av_packet_alloc()};
     if (!packet || (!flush && av_new_packet(packet.get(), static_cast<int>(data.size())) < 0)) {
-        decoderRefCount.fetch_sub(1, std::memory_order_release);
         return false;
     }
 
@@ -1908,7 +1891,6 @@ auto cAudioProcessor::CloseDecoder() -> void {
             parserNeedsReset.store(true, std::memory_order_release);
         }
 
-        decoderRefCount.fetch_sub(1, std::memory_order_release);
         return true; // soft failure: decoder may recover on a later packet
     }
 
@@ -1916,7 +1898,6 @@ auto cAudioProcessor::CloseDecoder() -> void {
 
     const std::unique_ptr<AVFrame, FreeAVFrame> frame{av_frame_alloc()};
     if (!frame) {
-        decoderRefCount.fetch_sub(1, std::memory_order_release);
         return false;
     }
 
@@ -1933,14 +1914,13 @@ auto cAudioProcessor::CloseDecoder() -> void {
         const int frameCh = frame->ch_layout.nb_channels;
 
         // The decoded frame's layout is authoritative (the producer only guessed, such as stereo before the first
-        // AAC 5.1 frame). A reopen needs `mutex`, which must not be taken under the decoder reference: flag it for
+        // AAC 5.1 frame). A reopen needs `mutex`, which must not be waited for under decoderMutex: flag it for
         // Action() and drop this frame.
         inputChannels.store(frameCh, std::memory_order_relaxed);
         const unsigned outCh = SelectOutputChannels(frameCh);
         if (outCh != alsaChannels.load(std::memory_order_relaxed)) {
             outputChannelsChangePending.store(true, std::memory_order_release);
             av_frame_unref(frame.get());
-            decoderRefCount.fetch_sub(1, std::memory_order_release);
             return true;
         }
 
@@ -1965,7 +1945,6 @@ auto cAudioProcessor::CloseDecoder() -> void {
                 esyslog("vaapivideo/audio: swr_alloc_set_opts2 failed for %s %dch %dHz -> S16 %uch %dHz",
                         av_get_sample_fmt_name(frameFmt), frameCh, frame->sample_rate, outCh, outRate);
                 ResetResampler();
-                decoderRefCount.fetch_sub(1, std::memory_order_release);
                 return false;
             }
 
@@ -1988,7 +1967,6 @@ auto cAudioProcessor::CloseDecoder() -> void {
 
         if (converted < 0) [[unlikely]] {
             esyslog("vaapivideo/audio: swr_convert failed");
-            decoderRefCount.fetch_sub(1, std::memory_order_release);
             return false;
         }
 
@@ -2001,7 +1979,6 @@ auto cAudioProcessor::CloseDecoder() -> void {
         // Re-check: the receive loop can run for many ms (large packets, swr conversion), a window for
         // ApplyStreamParams()/Clear(). Stale PCM must not reach ALSA or pcmNextPts.
         if (clearGeneration.load(std::memory_order_acquire) != expectedGeneration) [[unlikely]] {
-            decoderRefCount.fetch_sub(1, std::memory_order_release);
             return true;
         }
 
@@ -2010,7 +1987,6 @@ auto cAudioProcessor::CloseDecoder() -> void {
         av_frame_unref(frame.get());
 
         if (!writeOk) {
-            decoderRefCount.fetch_sub(1, std::memory_order_release);
             return false;
         }
     }
@@ -2029,16 +2005,14 @@ auto cAudioProcessor::CloseDecoder() -> void {
                 }
             }
         }
-        // The tail was written without the decoder reference (EmitConvertedPcm()): the decoder may be gone.
+        // decoderMutex was released for the tail's write (EmitConvertedPcm()): the decoder may be gone.
         if (clearGeneration.load(std::memory_order_acquire) != expectedGeneration) {
-            decoderRefCount.fetch_sub(1, std::memory_order_release);
             return true;
         }
         // send_packet(NULL) left the codec at EOF; data can follow without a Clear() (a growing recording).
         FlushDecoderState();
     }
 
-    decoderRefCount.fetch_sub(1, std::memory_order_release);
     return true;
 }
 
@@ -2071,14 +2045,13 @@ namespace {
             }
         }
     }
-    // WritePcmToAlsa() waits for `mutex`, which ApplyStreamParams() and Clear() hold while CloseDecoder() waits for the
-    // caller's decoder reference: held across the write, it would stall them AUDIO_DECODER_DRAIN_TIMEOUT_MS, and they
-    // would then free the decoder under DecodeToPcm(). Both bump clearGeneration first, which the final check sees.
-    decoderRefCount.fetch_sub(1, std::memory_order_release);
+    // Released across the write: a teardown holds `mutex` while it waits for decoderMutex. It bumps clearGeneration
+    // first, which the final check sees.
+    decoderMutex.Unlock();
     // Clock advances by the real output count (== nb_samples unless swr resamples / rebuffers).
     const bool written = WritePcmToAlsa(pcm.first(static_cast<size_t>(frames) * outCh * 2),
                                         pcmNextPts.load(std::memory_order_relaxed), frames, expectedGeneration);
-    decoderRefCount.fetch_add(1, std::memory_order_acquire);
+    decoderMutex.Lock();
     return written && clearGeneration.load(std::memory_order_acquire) == expectedGeneration;
 }
 
@@ -2090,6 +2063,7 @@ auto cAudioProcessor::FlushDecoderState() -> void {
 }
 
 auto cAudioProcessor::OpenDecoder() -> void {
+    const cMutexLock decoderLock(&decoderMutex);
     CloseDecoder();
 
     if (streamParams.codecId == AV_CODEC_ID_NONE) {
@@ -2150,6 +2124,18 @@ auto cAudioProcessor::OpenDecoder() -> void {
     parserCtx.reset(av_parser_init(streamParams.codecId));
     if (!parserCtx) {
         dsyslog("vaapivideo/audio: no parser for %s -- payloads are fed whole", avcodec_get_name(streamParams.codecId));
+    } else {
+        parserCodecCtx.reset(avcodec_alloc_context3(nullptr));
+        if (!parserCodecCtx) [[unlikely]] {
+            // No fallback to whole payloads: a PES payload can end mid-frame, which only the parser reassembles.
+            esyslog("vaapivideo/audio: avcodec_alloc_context3 failed for the %s parser",
+                    avcodec_get_name(streamParams.codecId));
+            parserCtx.reset();
+            decoder.reset();
+            return;
+        }
+        parserCodecCtx->codec_type = AVMEDIA_TYPE_AUDIO;
+        parserCodecCtx->codec_id = streamParams.codecId;
     }
 
     decoderGracePackets = AUDIO_DECODER_GRACE_PACKETS;
@@ -2172,7 +2158,7 @@ auto cAudioProcessor::OpenDecoder() -> void {
 
 auto cAudioProcessor::RecreateParser() -> void {
     av_parser_close(parserCtx.release()); // no flush API: close (nullptr-safe) + re-init
-    if (streamParams.codecId != AV_CODEC_ID_NONE) {
+    if (streamParams.codecId != AV_CODEC_ID_NONE && parserCodecCtx) {
         parserCtx.reset(av_parser_init(streamParams.codecId));
     }
 }
@@ -2690,7 +2676,7 @@ auto cAudioProcessor::PerformDrain(uint32_t generation, bool passthrough) -> voi
     if (parserCtx && decoder) {
         uint8_t *parsedData = nullptr;
         int parsedSize = 0;
-        const int parsed = av_parser_parse2(parserCtx.get(), decoder.get(), &parsedData, &parsedSize, nullptr, 0,
+        const int parsed = av_parser_parse2(parserCtx.get(), parserCodecCtx.get(), &parsedData, &parsedSize, nullptr, 0,
                                             AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
         if (parsed >= 0 && parsedSize > 0 && parsedData) {
             parserTailBytes = parsedSize;

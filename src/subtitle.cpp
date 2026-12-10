@@ -937,7 +937,7 @@ auto cVaapiSpuDecoder::Empty() -> void {
     if (!inBase_) { // the base empties itself on a corrupt subpicture: the queued ones stay valid
         pendingSpus_.clear();
         readPts_.reset();
-        lastClock_ = -1;
+        lastClock_ = AV_NOPTS_VALUE;
         clockMovedAt_.Set(); // a new position: wait for its first picture again
     }
     cDvbSpuDecoder::Empty();
@@ -988,9 +988,12 @@ auto cVaapiSpuDecoder::Advance() -> int {
 [[nodiscard]] auto cVaapiSpuDecoder::GetScreenTime() -> std::optional<uint32_t> {
     // The audio clock is the master the picture is synced to; STC (the last released video PTS) stands in
     // without audio, as in cSubtitleConverter.
+    // Sentinels, not a sign test: the unwrapped clock is negative before the first PTS of a stream that starts
+    // just past the 33-bit wrap.
     int64_t clock = device_.GetAudioClock();
-    if (clock < 0) {
-        clock = device_.GetSTC(); // -1 = none
+    if (clock == AV_NOPTS_VALUE) {
+        const int64_t stc = device_.GetSTC();
+        clock = stc == -1 ? AV_NOPTS_VALUE : stc;
     }
     if (clock != lastClock_) {
         lastClock_ = clock;
@@ -999,7 +1002,7 @@ auto cVaapiSpuDecoder::Advance() -> int {
     // A clock frozen (still frame, pause) or absent this long never reaches what was read ahead of it, so
     // the read position goes through, as in the stock decoder.
     const bool frozen = clockMovedAt_.Elapsed() >= SUBTITLE_SPU_CLOCK_STALL_MS;
-    if (clock < 0) {
+    if (clock == AV_NOPTS_VALUE) {
         return frozen ? readPts_ : std::nullopt; // no picture yet: wait for the first one
     }
     const auto onScreen = static_cast<uint32_t>(clock);
