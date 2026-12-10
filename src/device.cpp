@@ -102,6 +102,7 @@ extern "C" {
 #include <vdr/i18n.h>
 #include <vdr/osd.h>
 #include <vdr/player.h>
+#include <vdr/plugin.h>
 #include <vdr/remux.h>
 #include <vdr/spu.h>
 #include <vdr/status.h>
@@ -626,6 +627,36 @@ cVaapiDevice::~cVaapiDevice() noexcept {
     CloseHardware();
 
     dsyslog("vaapivideo/device: destroyed");
+}
+
+auto cVaapiDevice::InitZapCache() -> void {
+    if (cPluginManager::CallFirstService(ZAPCACHE_SERVICE_V1_0, &zapCache)) {
+        isyslog("vaapivideo/device: using optional ZapCache service");
+    }
+    UpdateZapCacheAvailability();
+}
+
+auto cVaapiDevice::UpdateZapCacheAvailability() -> void {
+    if (zapCache.SetOutputAvailable && IsPrimaryDevice(/*CheckDecoder=*/false)) {
+        zapCache.SetOutputAvailable(IsHardwareReady());
+    }
+}
+
+[[nodiscard]] auto cVaapiDevice::PlayBufferedTs(void *context, const uchar *packet, int size) -> int {
+    return static_cast<cVaapiDevice *>(context)->cDevice::PlayTs(packet, size);
+}
+
+[[nodiscard]] auto cVaapiDevice::PlayTs(const uchar *Data, int Length, bool VideoOnly) -> int {
+    // Only the normal live transfer can splice. Replay, trick play and the null-data flush keep their
+    // existing VDR path. ZapCache checks receiver/packet identity, finds the buffered I-frame and owns retries.
+    if (zapCache.SpliceArmed && zapCache.Splice && Data && Length >= TS_SIZE && !VideoOnly &&
+        IsHardwareReady() && IsPrimaryDevice(/*CheckDecoder=*/false) && Transferring() && zapCache.SpliceArmed()) {
+        const int delayMs = zapCache.Splice(Data, AUDIO_ALSA_START_MS, PlayBufferedTs, this);
+        if (delayMs >= 0) {
+            dsyslog("vaapivideo/device: channel switch started with ZapCache (%d ms behind live)", delayMs);
+        }
+    }
+    return cDevice::PlayTs(Data, Length, VideoOnly);
 }
 
 // ============================================================================
