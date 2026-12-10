@@ -35,6 +35,7 @@
 #include <atomic>
 #include <bit>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -2306,6 +2307,9 @@ auto cVaapiDevice::RequestEosDrain() -> void {
 
 auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
     dsyslog("vaapivideo/device: MakePrimaryDevice(%s) called", On ? "true" : "false");
+    if (On) {
+        rawVolumePending.store(true, std::memory_order_relaxed); // see SetVolumeDevice()
+    }
 
     // --detached: attach on the first post-startup promotion; startupComplete keeps setup.conf's primary
     // restore during VDR bring-up from defeating it. On failure fall through: VDR has already assigned
@@ -2912,7 +2916,24 @@ auto cVaapiDevice::SetDigitalAudioDevice(bool On) -> void {
     return true;
 }
 
+namespace {
+
+/// cDevice::SetVolume()'s "Volume linearize" curve, copied verbatim so the next volume key does not jump.
+[[nodiscard]] auto VdrDeviceVolume(int volume) -> int {
+    const double linearize = (Setup.VolumeLinearize >= 0) ? ((Setup.VolumeLinearize / 10.0) + 1.0)
+                                                          : (1.0 / ((-Setup.VolumeLinearize / 10.0) + 1.0));
+    const double level = std::pow(1.0 - std::pow(static_cast<double>(volume) / MAXVOLUME, linearize), 1.0 / linearize);
+    return MAXVOLUME - static_cast<int>(level * MAXVOLUME);
+}
+
+} // namespace
+
 auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
+    // cDevice::SetPrimaryDevice() (also at vdr-mpv's exit) sends the raw Setup.CurrentVolume, without SetVolume()'s
+    // curve and mute, so the audio came back too loud. Only that raw value is mapped: a fixed VDR passes untouched.
+    if (rawVolumePending.exchange(false, std::memory_order_relaxed) && Volume == Setup.CurrentVolume) {
+        Volume = IsMute() ? 0 : VdrDeviceVolume(Volume);
+    }
     // Cached: VDR sends the volume only on a change, so a renderer created by a later ATTA would play at unity
     // until the next key. The lock pairs with AttachHardware()'s publish: either it applies this value, or
     // this sees the device ready (and the gate keeps the main thread off a half-built one).

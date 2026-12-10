@@ -570,6 +570,8 @@ class cVaapiDevice : public cDevice {
     std::atomic<bool> mediaPlayerAudioActive{false};
     /// What TogglePassthrough() turns back on: the mode it last left.
     std::atomic<PassthroughMode> passthroughResumeMode{PassthroughMode::Auto};
+    /// Set by MakePrimaryDevice(true): SetPrimaryDevice()'s next SetVolumeDevice() carries the raw volume.
+    std::atomic<bool> rawVolumePending{false};
 
     // ========================================================================
     // === AUDIO CODEC DETECTION ===

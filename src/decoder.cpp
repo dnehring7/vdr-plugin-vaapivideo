@@ -3045,9 +3045,10 @@ auto cVaapiDecoder::LogSyncStats(int64_t rawDelta90k, int64_t latency90k, const 
     const auto avgTenths = static_cast<long long>(smoothedDelta90k * 10 / PTS_TICKS_PER_MS);
     // aq is the lock-free GetQueueSizeRelaxed(): the exact IsQueueFull() takes queueMutex, and this hot thread
     // takes no audio lock for a log field. av (the feed's interleave) holds still while buf/aq swing, which tells
-    // a feed property from a pipeline one; AVSYNC.md "Diagnostic log" lists the fields.
+    // a feed property from a pipeline one; AVSYNC.md "Diagnostic log" lists the fields. Ungated (dsyslog):
+    // rate-limited, and its counters sum up the gated per-event lines.
     const int64_t skew90k = streamAvSkew.load(std::memory_order_relaxed);
-    tsyslog("vaapivideo/decoder: sync d=%+lld.%01lldms avg=%+lld.%01lldms av=%+lldms lat=%lldms buf=%zu aq=%zu "
+    dsyslog("vaapivideo/decoder: sync d=%+lld.%01lldms avg=%+lld.%01lldms av=%+lldms lat=%lldms buf=%zu aq=%zu "
             "miss=%d drop=%d skip=%d",
             meanTenths / 10, std::abs(meanTenths % 10), avgTenths / 10, std::abs(avgTenths % 10),
             static_cast<long long>((skew90k == AV_NOPTS_VALUE ? 0 : skew90k) / PTS_TICKS_PER_MS),

@@ -965,15 +965,15 @@ Passing `data == nullptr` acts as a capability probe — `Service()` returns
 | Perf    | High CPU on encrypted HD             | Software CSA descrambling (CAM/softcam), not the plugin — a CI+ CAM offloads it |
 
 Increase the VDR log verbosity with `-l 3` to capture decoder, display, and
-audio diagnostics.
+audio diagnostics, including the periodic A/V-sync line `sync d=… avg=…` — see
+[AVSYNC.md](AVSYNC.md#diagnostic-log).
 
-The A/V-sync and channel-switch diagnostics need one switch more, because they
-narrate the presentation thread frame by frame: run VDR at `-l 3` *and* turn
-tracing on, either with the plugin's `-t` / `--trace` option or at runtime with
-`svdrpsend PLUG vaapivideo TRACE on`. That yields
+The detailed A/V-sync and channel-switch diagnostics need one switch more,
+because they narrate the presentation thread frame by frame: run VDR at `-l 3`
+*and* turn tracing on, either with the plugin's `-t` / `--trace` option or at
+runtime with `svdrpsend PLUG vaapivideo TRACE on`. That yields
 
-- the periodic `sync d=… avg=…` line plus a line per drop, skip and catch-up —
-  see [AVSYNC.md](AVSYNC.md#diagnostic-log), and
+- a line per drop, skip and catch-up, and
 - for slow channel switches (picture or sound arriving late), the `trace +Nms …`
   timeline: first audio/video PES, first keyframe, codec open, first decoded /
   presented / committed frame, DAC start, A/V lock, all relative to the same

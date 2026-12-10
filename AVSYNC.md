@@ -930,9 +930,11 @@ through `tsyslog()` (`src/common.h`), one gate on top of VDR's `dsyslog`, so
   reports the current state), **and**
 - VDR's `-l 3` log level.
 
-Gated: the periodic `sync d=…` line, every per-event correction line named
-below, the whole [stream-start trace](#stream-start-trace), and the
-[end-of-stream](#end-of-stream) narration. Not gated: `catch-up cycling
+Gated: every per-event correction line named below, the whole
+[stream-start trace](#stream-start-trace), and the
+[end-of-stream](#end-of-stream) narration. Not gated: the periodic
+[`sync d=…`](#diagnostic-log) line (rate-limited; its `miss` / `drop` /
+`skip` counters sum up the gated lines), `catch-up cycling
 sustained` / `settled`, the `jitterBuf` / handoff overflow lines, the EOS
 outcome (`EOS drained` / `EOS tail …`), and every warning and error — a real
 fault still reports itself at the ordinary log levels, with no extra switch.
