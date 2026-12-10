@@ -201,6 +201,10 @@ class cVaapiDisplay : public cThread {
     auto ArmStartTrace(uint64_t epochMs) noexcept -> void;
     /// Gate frame delivery and hold importMutex while the codec is torn down; pair with EndStreamSwitch().
     auto BeginStreamSwitch() -> void;
+    /// Main-thread service snapshot: generation in high bits, low bit = fresh visible video commit.
+    [[nodiscard]] auto GetFrameState() const noexcept -> uint64_t {
+        return frameState.load(std::memory_order_acquire);
+    }
     auto DisarmStartTrace() noexcept -> void; ///< Drop the pending stream-start milestone.
     /// Release importMutex and resume frame delivery after a channel switch.
     auto EndStreamSwitch() -> void;
@@ -520,6 +524,7 @@ class cVaapiDisplay : public cThread {
     /// cTimeMs::Now() of the latest fresh-frame commit; 0 = none since the last stream switch. Gates the
     /// underrun tracker.
     std::atomic<uint64_t> lastFrameCommitMs{0};
+    std::atomic<uint64_t> frameState{2}; ///< Generation/ready; writers serialized by importMutex
     std::atomic<bool> syncSleeping{false}; ///< Decoder is in a sync-correction sleep; suppresses the underrun log
     /// Decoder is in trick play (slow-paced commits expected); suppresses underrun log
     std::atomic<bool> trickActive{false};

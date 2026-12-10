@@ -1125,6 +1125,14 @@ auto cVaapiVideoPlugin::Service(const char *serviceId, void *data) -> bool {
         return false;
     }
 
+    // Optional read-only main-thread preview contract. No playback mutation.
+    if (std::strcmp(serviceId, "VaapiVideo-FrameState-v1.0") == 0) {
+        if (data != nullptr) {
+            *static_cast<uint64_t *>(data) = vaapiDevice ? vaapiDevice->GetFrameState() : 0;
+        }
+        return true;
+    }
+
     if (strcmp(serviceId, "VaapiVideo-Available-v1.0") == 0) {
         if (data != nullptr) {
             *static_cast<bool *>(data) = vaapiDevice != nullptr && vaapiDevice->HasDecoder();

@@ -646,6 +646,10 @@ namespace {
 constexpr uint64_t DEVICE_CLEAR_LOG_COOLDOWN_MS = 1000;
 } // namespace
 
+[[nodiscard]] auto cVaapiDevice::GetFrameState() const noexcept -> uint64_t {
+    return IsHardwareReady() && IsPrimaryDevice(false) && display ? display->GetFrameState() : 0;
+}
+
 auto cVaapiDevice::Clear() -> void {
     // Stream boundary: drop a format still aging in the display-mode stability gate before it matures
     // against a stream that is gone.
