@@ -123,7 +123,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
     outputWidth = width;
     outputHeight = height;
     refreshRate = rate;
-    isyslog("vaapivideo/config: resolution set to %ux%u@%u (aspect %.3f:1)", outputWidth, outputHeight, refreshRate,
+    dsyslog("vaapivideo/config: resolution set to %ux%u@%u (aspect %.3f:1)", outputWidth, outputHeight, refreshRate,
             GetAspectRatio());
     return true;
 }

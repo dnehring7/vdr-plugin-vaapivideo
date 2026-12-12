@@ -277,7 +277,7 @@ cVaapiDecoder::~cVaapiDecoder() noexcept {
         return false;
     }
 
-    isyslog("vaapivideo/decoder: initialized (packet queue size=%zu)", DECODER_QUEUE_CAPACITY);
+    dsyslog("vaapivideo/decoder: initialized (packet queue size=%zu)", DECODER_QUEUE_CAPACITY);
     return true;
 }
 
@@ -431,7 +431,7 @@ namespace {
 
     const AVCodec *decoder = avcodec_find_decoder(info.codecId);
     if (!decoder) [[unlikely]] {
-        esyslog("vaapivideo/decoder: codec %s not found", avcodec_get_name(info.codecId));
+        esyslog("vaapivideo/decoder: no decoder for %s", avcodec_get_name(info.codecId));
         return false;
     }
 
@@ -531,14 +531,14 @@ namespace {
     if (needsParser) {
         parserCtx.reset(av_parser_init(info.codecId));
         if (!parserCtx) [[unlikely]] {
-            esyslog("vaapivideo/decoder: failed to create parser for %s", decoder->name);
+            esyslog("vaapivideo/decoder: failed to create the %s parser", decoder->name);
             return false;
         }
     }
 
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> decoderCtx{avcodec_alloc_context3(decoder)};
     if (!decoderCtx) [[unlikely]] {
-        esyslog("vaapivideo/decoder: failed to allocate context for %s", decoder->name);
+        esyslog("vaapivideo/decoder: failed to allocate the %s context", decoder->name);
         return false;
     }
 
@@ -573,7 +573,7 @@ namespace {
         const size_t padded = static_cast<size_t>(info.extradataSize) + AV_INPUT_BUFFER_PADDING_SIZE;
         decoderCtx->extradata = static_cast<uint8_t *>(av_mallocz(padded));
         if (!decoderCtx->extradata) [[unlikely]] {
-            esyslog("vaapivideo/decoder: extradata alloc failed (%d bytes)", info.extradataSize);
+            esyslog("vaapivideo/decoder: failed to allocate %d bytes of extradata", info.extradataSize);
             return false;
         }
         std::memcpy(decoderCtx->extradata, info.extradata, static_cast<size_t>(info.extradataSize));
@@ -586,7 +586,7 @@ namespace {
 
         decoderCtx->hw_device_ctx = av_buffer_ref(vaapiContext->hwDeviceRef);
         if (!decoderCtx->hw_device_ctx) [[unlikely]] {
-            esyslog("vaapivideo/decoder: failed to reference VAAPI device for %s", decoder->name);
+            esyslog("vaapivideo/decoder: failed to reference the VAAPI device for %s", decoder->name);
             return false;
         }
 
@@ -614,9 +614,9 @@ namespace {
                               (info.codecId == AV_CODEC_ID_AV1 && info.codedHeight >= 1080) ||
                               (info.codecId == AV_CODEC_ID_HEVC && info.codedHeight >= 2160);
         if (tooHeavy) {
-            isyslog("vaapivideo/decoder: warning: %s software decode at %dx%d may not sustain real-time on this "
-                    "hardware; expect dropped frames if catch-up cycling appears in the log",
-                    decoder->name, info.codedWidth, info.codedHeight);
+            isyslog(
+                "vaapivideo/decoder: %s %dx%d decodes in software -- it may not keep up (watch for 'catch-up cycling')",
+                decoder->name, info.codedWidth, info.codedHeight);
         }
     }
 
@@ -1929,7 +1929,7 @@ auto cVaapiDecoder::FlushParserLocked() -> void {
             // per 500 ms with a drop count.
             ++trickDropsSinceWarn;
             if (lastTrickDropWarn.Elapsed() > 500) {
-                dsyslog("vaapivideo/decoder: trick enqueue: queue full (depth=%zu) -- %zu drops since last log",
+                dsyslog("vaapivideo/decoder: trick packet queue full (depth=%zu) -- %zu dropped since the last report",
                         packetQueue.size(), trickDropsSinceWarn);
                 trickDropsSinceWarn = 0;
                 lastTrickDropWarn.Set();
@@ -2022,7 +2022,7 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
                 // Hard failure (a corrupt HEVC NAL, say): flush and retire the graph so the next IDR recovers cleanly,
                 // under vaDriverMutex (the flush is a VA call that must not overlap the display's map). Compact
                 // rebuild: the chain is unchanged, so a corruption burst logs one line per reset.
-                dsyslog("vaapivideo/decoder: send_packet failed: %s -- flushing for recovery", AvErr(ret).data());
+                dsyslog("vaapivideo/decoder: avcodec_send_packet failed: %s -- flushing", AvErr(ret).data());
                 const cMutexLock vaLock(&display->GetVaDriverMutex());
                 // lastDecodedPts stays: the stream is contiguous, so a NOPTS frame after the recovery still
                 // continues it.
@@ -2087,7 +2087,7 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
                         fieldPictures                                                  ? " field-coded"
                         : ShouldDeinterlaceFrame(decodedFrame.get(), streamInterlaced) ? " interlaced"
                                                                                        : "");
-                isyslog("vaapivideo/decoder: colorimetry -- primaries=%d trc=%d space=%d range=%d kind=%s",
+                dsyslog("vaapivideo/decoder: colorimetry -- primaries=%d trc=%d space=%d range=%d kind=%s",
                         static_cast<int>(decodedFrame->color_primaries), static_cast<int>(decodedFrame->color_trc),
                         static_cast<int>(decodedFrame->colorspace), static_cast<int>(decodedFrame->color_range),
                         StreamHdrKindName(hdr.kind));
@@ -2095,11 +2095,11 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
                     // AVRationals in cd/m^2 (typically over a 10000 denominator).
                     const double maxLuma = hdr.mastering.has_luminance ? av_q2d(hdr.mastering.max_luminance) : 0.0;
                     const double minLuma = hdr.mastering.has_luminance ? av_q2d(hdr.mastering.min_luminance) : 0.0;
-                    isyslog("vaapivideo/decoder: mastering display -- max=%.0f cd/m^2 min=%.4f cd/m^2", maxLuma,
+                    dsyslog("vaapivideo/decoder: mastering display -- max=%.0f cd/m^2 min=%.4f cd/m^2", maxLuma,
                             minLuma);
                 }
                 if (hdr.hasContentLight) {
-                    isyslog("vaapivideo/decoder: content light -- MaxCLL=%u MaxFALL=%u", hdr.contentLight.MaxCLL,
+                    dsyslog("vaapivideo/decoder: content light -- MaxCLL=%u MaxFALL=%u", hdr.contentLight.MaxCLL,
                             hdr.contentLight.MaxFALL);
                 }
             }
@@ -2180,7 +2180,7 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
 
         if (!packetSent && !receivedThisIteration) {
             // EAGAIN with nothing to drain would loop forever; drop and move on.
-            esyslog("vaapivideo/decoder: EAGAIN deadlock guard fired (dropping packet)");
+            esyslog("vaapivideo/decoder: decoder takes no packet and returns no frame -- dropping the packet");
             break;
         }
     }
@@ -2212,7 +2212,8 @@ auto cVaapiDecoder::DrainCodecAtEos(std::vector<std::unique_ptr<VaapiFrame>> &ou
                     break;
                 }
                 if (recvRet < 0) [[unlikely]] {
-                    dsyslog("vaapivideo/decoder: receive_frame during drain failed: %s", AvErr(recvRet).data());
+                    dsyslog("vaapivideo/decoder: avcodec_receive_frame failed during the drain: %s",
+                            AvErr(recvRet).data());
                     break;
                 }
                 drainedAny = true;
@@ -2225,7 +2226,7 @@ auto cVaapiDecoder::DrainCodecAtEos(std::vector<std::unique_ptr<VaapiFrame>> &ou
             continue;
         }
         if (sendRet < 0 && sendRet != AVERROR_EOF) [[unlikely]] {
-            dsyslog("vaapivideo/decoder: send_packet(NULL) during drain failed: %s", AvErr(sendRet).data());
+            dsyslog("vaapivideo/decoder: avcodec_send_packet(NULL) failed during the drain: %s", AvErr(sendRet).data());
             break;
         }
         // sendRet >= 0 or AVERROR_EOF: drain remaining frames to AVERROR_EOF.
@@ -2236,7 +2237,7 @@ auto cVaapiDecoder::DrainCodecAtEos(std::vector<std::unique_ptr<VaapiFrame>> &ou
                 break;
             }
             if (recvRet < 0) [[unlikely]] {
-                dsyslog("vaapivideo/decoder: receive_frame during drain failed: %s", AvErr(recvRet).data());
+                dsyslog("vaapivideo/decoder: avcodec_receive_frame failed during the drain: %s", AvErr(recvRet).data());
                 break;
             }
             FilterAndAppendDecodedFrame(outFrames);
@@ -2384,16 +2385,14 @@ auto cVaapiDecoder::NoteStarvationTick(const AVPacket *pkt) noexcept -> void {
 
     // Tier 1 (~3 s): typical for long-GOP streams where mid-entry must wait for the next IDR.
     if (elapsed > 3000 && !starvationWarned.exchange(true, std::memory_order_relaxed)) {
-        dsyslog("vaapivideo/decoder: no frame %llu ms after open (packets sent=%zu, "
-                "of which keyframes=%zu) -- FFmpeg is waiting for a random-access point; "
-                "likely mid-GOP entry on a long-GOP stream",
+        dsyslog("vaapivideo/decoder: no frame %llums after open (packets=%zu keyframes=%zu) -- waiting for a "
+                "random-access point (mid-GOP entry)",
                 static_cast<unsigned long long>(elapsed), sent, keyPacketsSinceOpen.load(std::memory_order_relaxed));
     }
     // Tier 2 (~15 s): kf==0 -> upstream silent/off-air; kf>=1 -> HW decoder stall.
     if (elapsed > 15000 && !starvationWarnedSustained.exchange(true, std::memory_order_relaxed)) {
         const size_t kf = keyPacketsSinceOpen.load(std::memory_order_relaxed);
-        isyslog("vaapivideo/decoder: still no frame %llu ms after open (packets sent=%zu, "
-                "keyframes=%zu) -- %s",
+        isyslog("vaapivideo/decoder: still no frame %llums after open (packets=%zu keyframes=%zu) -- %s",
                 static_cast<unsigned long long>(elapsed), sent, kf,
                 kf == 0 ? "no keyframe on the wire (upstream silent / off-air?)"
                         : "keyframe arrived but decoder is not producing output (HW decoder stall)");
@@ -2658,7 +2657,8 @@ auto cVaapiDecoder::ReceiveFilteredFrames(std::vector<std::unique_ptr<VaapiFrame
         const int ret = filterChain.ReceiveFrame(filteredFrame.get());
         if (ret < 0) {
             if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) [[unlikely]] {
-                dsyslog("vaapivideo/decoder: filter receive failed: %s -- rebuilding the chain", AvErr(ret).data());
+                dsyslog("vaapivideo/decoder: av_buffersink_get_frame failed: %s -- rebuilding the filter chain",
+                        AvErr(ret).data());
                 RetireFilterGraph(/*compactRebuild=*/true);
             }
             break;
@@ -2935,7 +2935,7 @@ auto cVaapiDecoder::RetireTrickGraph() -> void {
     }
     // Run boundary (first catch-up, or cycling stopped): a run that just ended logs its "settled" summary first.
     if (suppressedCatchUpCycles > 0) {
-        isyslog("vaapivideo/decoder: catch-up cycling settled: %d additional cycles drops=%d wallSum=%llums",
+        isyslog("vaapivideo/decoder: catch-up cycling settled -- cycles=%d drops=%d wall=%llums since the last report",
                 suppressedCatchUpCycles, suppressedCatchUpDrops,
                 static_cast<unsigned long long>(suppressedCatchUpWallMs));
         suppressedCatchUpCycles = 0;
@@ -3205,11 +3205,12 @@ auto cVaapiDecoder::ResetSmoothedDelta() noexcept -> void {
                     nextCatchUpSummaryMs = exitNowMs + DECODER_SYNC_CATCHUP_SUMMARY_INTERVAL_MS;
                 } else if (exitNowMs >= nextCatchUpSummaryMs) {
                     // Still cycling at the interval: log "sustained" and reset the aggregate to one interval.
-                    isyslog("vaapivideo/decoder: catch-up cycling sustained: %d cycles drops=%d wallSum=%llums "
-                            "in last %dms (decoder unable to keep up)",
-                            suppressedCatchUpCycles, suppressedCatchUpDrops,
-                            static_cast<unsigned long long>(suppressedCatchUpWallMs),
-                            DECODER_SYNC_CATCHUP_SUMMARY_INTERVAL_MS);
+                    isyslog(
+                        "vaapivideo/decoder: catch-up cycling sustained -- cycles=%d drops=%d wall=%llums in %dms, the "
+                        "decoder cannot keep up",
+                        suppressedCatchUpCycles, suppressedCatchUpDrops,
+                        static_cast<unsigned long long>(suppressedCatchUpWallMs),
+                        DECODER_SYNC_CATCHUP_SUMMARY_INTERVAL_MS);
                     suppressedCatchUpCycles = 0;
                     suppressedCatchUpDrops = 0;
                     suppressedCatchUpWallMs = 0;

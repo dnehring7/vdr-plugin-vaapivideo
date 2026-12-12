@@ -156,7 +156,7 @@ cHyperionClient::~cHyperionClient() noexcept {
 
 [[nodiscard]] auto cHyperionClient::Initialize() -> bool {
     if (!display || !hwDevice) [[unlikely]] {
-        esyslog("vaapivideo/hyperion: missing display or VAAPI device");
+        esyslog("vaapivideo/hyperion: cannot start -- no display or VAAPI device");
         return false;
     }
     stopping.store(false, std::memory_order_release);
@@ -664,7 +664,7 @@ struct HyperionReply {
     if (sock < 0) {
         videoProblem = std::format("cannot connect to {}: {}", server, failure);
         if (failure != connectFailure && !stopping.load(std::memory_order_acquire)) {
-            esyslog("vaapivideo/hyperion: cannot connect to %s: %s (retrying every %llu s)", server.c_str(),
+            esyslog("vaapivideo/hyperion: cannot connect to '%s': %s -- retrying every %llus", server.c_str(),
                     failure.c_str(), static_cast<unsigned long long>(HYPERION_RECONNECT_MS / 1000));
             connectFailure = failure;
         }
@@ -674,7 +674,7 @@ struct HyperionReply {
     needRegister = true;
     lastSendMs = 0;
     rxBuffer.clear();
-    isyslog("vaapivideo/hyperion: connected to %s", server.c_str());
+    isyslog("vaapivideo/hyperion: connected to '%s'", server.c_str());
     return true;
 }
 
@@ -1379,13 +1379,13 @@ auto cHyperionClient::ListEffects() -> void {
         return;
     }
     jsonFailure.clear();
-    dsyslog("vaapivideo/hyperion: Hyperion offers %zu effects", names->size());
+    dsyslog("vaapivideo/hyperion: server offers %zu effects", names->size());
     vaapiConfig.SetHyperionEffects(std::move(*names));
 }
 
 auto cHyperionClient::ReportJsonFailure(std::string_view failure) -> void {
     if (failure != jsonFailure && !stopping.load(std::memory_order_acquire)) {
-        esyslog("vaapivideo/hyperion: JSON-RPC on port %.*s: %.*s", static_cast<int>(HYPERION_JSON_PORT.size()),
+        esyslog("vaapivideo/hyperion: JSON-RPC on port %.*s failed: %.*s", static_cast<int>(HYPERION_JSON_PORT.size()),
                 HYPERION_JSON_PORT.data(), static_cast<int>(failure.size()), failure.data());
         jsonFailure = failure;
     }
@@ -1442,7 +1442,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
     }
     jsonFailure.clear();
     if (const std::string error = JsonCommandError(response); !error.empty()) {
-        esyslog("vaapivideo/hyperion: Hyperion refused effect '%s': %s", name.c_str(), error.c_str());
+        esyslog("vaapivideo/hyperion: server refused effect '%s': %s", name.c_str(), error.c_str());
         effectProblem = std::format("Hyperion refused effect '{}': {}", name, error);
         effectRefused = name;
         return;
@@ -1465,7 +1465,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
         return false;
     }
     if (const std::string error = JsonCommandError(response); !error.empty()) {
-        esyslog("vaapivideo/hyperion: Hyperion refused to stop effect '%s': %s", appliedEffect.c_str(), error.c_str());
+        esyslog("vaapivideo/hyperion: server refused to stop effect '%s': %s", appliedEffect.c_str(), error.c_str());
     } else {
         // A frame the script sends before Hyperion's housekeeping drops the cleared priority revives it, frozen on
         // that frame (fade.py sends one after the stop, random.py fades on for 750 ms). So wait for the script to
@@ -1809,13 +1809,13 @@ auto cHyperionClient::ReleaseScaler() -> void {
     const cMutexLock vaLock(&display->GetVaDriverMutex());
     if (vaContext != VA_INVALID_ID) {
         if (const VAStatus status = vaDestroyContext(vaDisplay, vaContext); status != VA_STATUS_SUCCESS) {
-            esyslog("vaapivideo/hyperion: vaDestroyContext: %s", vaErrorStr(status));
+            esyslog("vaapivideo/hyperion: vaDestroyContext failed: %s", vaErrorStr(status));
         }
         vaContext = VA_INVALID_ID;
     }
     if (vaConfig != VA_INVALID_ID) {
         if (const VAStatus status = vaDestroyConfig(vaDisplay, vaConfig); status != VA_STATUS_SUCCESS) {
-            esyslog("vaapivideo/hyperion: vaDestroyConfig: %s", vaErrorStr(status));
+            esyslog("vaapivideo/hyperion: vaDestroyConfig failed: %s", vaErrorStr(status));
         }
         vaConfig = VA_INVALID_ID;
     }
@@ -1825,7 +1825,7 @@ auto cHyperionClient::ReleaseScaler() -> void {
 
 auto cHyperionClient::ReportCaptureFailure(const char *what, const char *why) -> void {
     if (!captureFailing) {
-        esyslog("vaapivideo/hyperion: %s: %s", what, why);
+        esyslog("vaapivideo/hyperion: %s failed: %s -- capture paused", what, why);
         captureFailing = true;
     }
     captureRetryDueMs = cTimeMs::Now() + HYPERION_CAPTURE_RETRY_MS;

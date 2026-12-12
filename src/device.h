@@ -35,6 +35,7 @@ class cVaapiDecoder;
 class cVaapiDisplay;
 class cVaapiSpuDecoder;
 struct AudioStreamInfo;
+struct StillImage;
 struct VideoStreamInfo;
 
 // ============================================================================
@@ -361,6 +362,23 @@ class cVaapiDevice : public cDevice {
     /// lookahead throttle would advance past an AU that was never queued.
     [[nodiscard]] auto SubmitVideoPacket(const AVPacket *packet) -> bool;
 
+    // ========================================================================
+    // === STILL PICTURES ===
+    // ========================================================================
+    // Pictures and the audio entry's now-playing screen bypass the decoder: rendered in software, uploaded and
+    // queued like a black frame, and held so the decoder tick can repaint them after a mode change.
+
+    /// Stop holding the still: it stays on screen until something replaces it, but is no longer repainted.
+    auto ClearStill() -> void;
+    /// Show @p image (nullptr: none) letterboxed, with @p caption ('\n'-separated lines) below it, or centered
+    /// alone. HDR goes out as HDR where the setting and the sink allow, else tone-mapped; a captioned still is SDR.
+    /// Held until ClearStill() or ClearForMediaPlayer(). False when it never reached the display queue. CPU work:
+    /// not the VDR main thread.
+    [[nodiscard]] auto PresentStill(std::shared_ptr<const StillImage> image, std::string caption) -> bool;
+    /// Have the decoder tick repaint the held still: the HDR setting changed, which decides between HDR and a tone
+    /// map, but not the mode generation that triggers a repaint.
+    auto RepaintHeldStill() -> void;
+
   protected:
     // ========================================================================
     // === cDevice OVERRIDES (protected in cDevice) ===
@@ -502,6 +520,20 @@ class cVaapiDevice : public cDevice {
     /// Submit a VAAPI NV12 black surface, optionally with centered text baked into the luma plane. False means
     /// it never reached the display queue (the caller may retry).
     [[nodiscard]] auto SubmitBlackFrame(std::string_view centerText = {}) -> bool;
+    /// Upload @p swFrame (output-size NV12 or P010) to a one-shot VAAPI surface and queue it with @p hdr staged
+    /// for the same commit. False when it never reached the display queue.
+    [[nodiscard]] auto SubmitSoftwareFrame(const AVFrame *swFrame, const HdrStreamInfo &hdr) -> bool;
+
+    // ========================================================================
+    // === STILL PICTURES ===
+    // ========================================================================
+    /// The decoder's HDR gate for a still of @p kind: hdrMode, the KMS prerequisites and (Auto) the sink's EDID.
+    [[nodiscard]] auto IsHdrStillOutputAllowed(StreamHdrKind kind) const noexcept -> bool;
+    /// Render and queue the held still for the current output mode; records the mode generation it fits.
+    /// stillMutex held.
+    [[nodiscard]] auto PaintHeldStillLocked() -> bool;
+    /// Decoder tick: repaint the held still, and the radio splash, after a mode change dropped them.
+    auto PollHeldStill() -> void;
 
     // ========================================================================
     // === STREAM-START TRACE ===
@@ -686,7 +718,21 @@ class cVaapiDevice : public cDevice {
     std::atomic<bool> radioSplashActive{false}; ///< A refreshable radio (no-video) splash is on screen
     /// EPG id last queued into the radio splash; top-of-range sentinels = empty/dirty
     std::atomic<uint32_t> radioSplashEventId{0};
+    std::atomic<uint64_t> radioSplashGeneration{0}; ///< Mode generation the radio splash was last painted for
     cTimeMs radioSplashPoll; ///< Next EPG re-check; touched only on the decoder tick thread (PollRadioSplash)
+
+    // ========================================================================
+    // === STILL PICTURES ===
+    // ========================================================================
+    /// Serializes still renders (the demux thread's PresentStill() against the tick's repaint, so an older still
+    /// never lands over a newer one) and guards the held still below. Before vaDriverMutex.
+    cMutex stillMutex;
+    uint64_t stillPaintAttemptGeneration{0};      ///< Mode generation stillPaintAttempts counts for
+    int stillPaintAttempts{0};                    ///< Paints of the held still in stillPaintAttemptGeneration
+    std::string stillCaption;                     ///< Caption of the held still
+    std::atomic<uint64_t> stillGeneration{0};     ///< Mode generation the held still was painted for
+    std::atomic<bool> stillHeld{false};           ///< A still is held for repainting
+    std::shared_ptr<const StillImage> stillImage; ///< Picture of the held still; null for a caption on black
 
     // ========================================================================
     // === SUBSYSTEMS ===

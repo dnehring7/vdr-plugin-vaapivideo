@@ -100,7 +100,7 @@ cSubtitleConverter::cSubtitleConverter(cVaapiDevice *device) : cThread("vaapivid
     hasExited_.store(false, std::memory_order_release);
     if (!Start()) {
         // Keep the latch consistent so Shutdown() doesn't wait on / warn about a thread that never ran.
-        esyslog("vaapivideo/subtitle: failed to start subtitle thread");
+        esyslog("vaapivideo/subtitle: failed to start the subtitle thread");
         stopping_.store(true, std::memory_order_release);
         hasExited_.store(true, std::memory_order_release);
     }
@@ -129,7 +129,7 @@ auto cSubtitleConverter::Close() -> void {
     }
     const AVCodec *decoder = avcodec_find_decoder(codecpar->codec_id);
     if (decoder == nullptr) {
-        esyslog("vaapivideo/subtitle: no decoder for codec %s", avcodec_get_name(codecpar->codec_id));
+        esyslog("vaapivideo/subtitle: no decoder for %s", avcodec_get_name(codecpar->codec_id));
         return false;
     }
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> ctx{avcodec_alloc_context3(decoder)};
@@ -137,18 +137,18 @@ auto cSubtitleConverter::Close() -> void {
         return false;
     }
     if (const int ret = avcodec_parameters_to_context(ctx.get(), codecpar); ret < 0) {
-        esyslog("vaapivideo/subtitle: parameters_to_context: %s", AvErr(ret).data());
+        esyslog("vaapivideo/subtitle: avcodec_parameters_to_context failed: %s", AvErr(ret).data());
         return false;
     }
     // Packets reach Convert() already rebased to the 90 kHz domain, so tell the decoder that base;
     // its start/end_display_time then track real cue timing when a stream relies on them.
     ctx->pkt_timebase = AVRational{.num = 1, .den = 90000};
     if (const int ret = avcodec_open2(ctx.get(), decoder, nullptr); ret < 0) {
-        esyslog("vaapivideo/subtitle: avcodec_open2: %s", AvErr(ret).data());
+        esyslog("vaapivideo/subtitle: avcodec_open2 failed: %s", AvErr(ret).data());
         return false;
     }
     codecCtx_ = std::move(ctx);
-    isyslog("vaapivideo/subtitle: track open (%s)", avcodec_get_name(codecpar->codec_id));
+    dsyslog("vaapivideo/subtitle: decoder opened for %s", avcodec_get_name(codecpar->codec_id));
     return true;
 }
 
@@ -478,7 +478,7 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
     // avcodec_decode_subtitle2 takes a const AVPacket *: the caller's packet stays untouched.
     const int ret = avcodec_decode_subtitle2(codecCtx_.get(), &sub, &gotSub, packet);
     if (ret < 0) {
-        dsyslog("vaapivideo/subtitle: decode failed: %s", AvErr(ret).data());
+        dsyslog("vaapivideo/subtitle: avcodec_decode_subtitle2 failed: %s", AvErr(ret).data());
         return;
     }
     if (gotSub == 0) {
@@ -824,7 +824,7 @@ auto cSubtitleConverter::ShowTextCue(const Cue &cue) -> bool {
     const int fontHeight = std::max(28, osdHeight / 20);
     const std::unique_ptr<cFont> font{cFont::CreateFont(Setup.FontOsd, fontHeight)};
     if (!font) {
-        esyslog("vaapivideo/subtitle: font creation failed");
+        esyslog("vaapivideo/subtitle: failed to create the subtitle font");
         return false;
     }
     const int lineHeight = font->Height();

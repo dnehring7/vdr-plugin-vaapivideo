@@ -239,7 +239,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     }
 
     if (ready.load(std::memory_order_acquire)) [[unlikely]] {
-        esyslog("vaapivideo/display: Initialize called while already initialized");
+        esyslog("vaapivideo/display: Initialize() called twice");
         return false;
     }
 
@@ -296,7 +296,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     // usual owner of the unref -- would early-return and leak a member ref.
     std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDeviceGuard{av_buffer_ref(hwDevice)};
     if (!hwDeviceGuard) {
-        esyslog("vaapivideo/display: failed to ref hw device");
+        esyslog("vaapivideo/display: failed to reference the VAAPI device");
         return false;
     }
 
@@ -308,7 +308,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     //   5. ApplyDisplayMode: ALLOW_MODESET commit; also initializes SDR connector state.
     //   6. ready=true + Start(): consumer thread must not run before step 5 completes.
     if (!LoadDrmProperties()) {
-        esyslog("vaapivideo/display: failed to cache DRM properties");
+        esyslog("vaapivideo/display: failed to read the DRM properties");
         return false;
     }
 
@@ -332,7 +332,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     ready.store(true, std::memory_order_release);
     Start();
 
-    isyslog("vaapivideo/display: initialized %ux%u@%.3fHz", GetOutputWidth(), GetOutputHeight(),
+    dsyslog("vaapivideo/display: initialized %ux%u@%.3fHz", GetOutputWidth(), GetOutputHeight(),
             static_cast<double>(GetOutputRefreshMilliHz()) / 1000.0);
     return true;
 }
@@ -368,7 +368,7 @@ auto cVaapiDisplay::Shutdown() -> void {
     }
 
     if (!hasExited.load(std::memory_order_acquire)) {
-        esyslog("vaapivideo/display: thread did not exit in 500ms, waiting longer...");
+        isyslog("vaapivideo/display: display thread still running after 500ms -- waiting longer");
         const cTimeMs timeout2(2000);
         while (!hasExited.load(std::memory_order_acquire) && !timeout2.TimedOut()) {
             frameSlotCond.Broadcast();
@@ -378,7 +378,7 @@ auto cVaapiDisplay::Shutdown() -> void {
     }
 
     if (!hasExited.load(std::memory_order_acquire)) {
-        esyslog("vaapivideo/display: thread did not exit -- may cause resource leak");
+        esyslog("vaapivideo/display: display thread did not exit -- its resources may leak");
     }
 
     // Drain residual page-flip events, which would otherwise stay pending on the fd for its next user.
@@ -388,7 +388,7 @@ auto cVaapiDisplay::Shutdown() -> void {
         for (int i = 0; i < DISPLAY_DRAIN_ITERATION_LIMIT && DrainDrmEvents(0); ++i) {
         }
     } else {
-        esyslog("vaapivideo/display: skipping residual DRM event drain -- display thread still running");
+        dsyslog("vaapivideo/display: residual DRM events left pending -- display thread still running");
     }
 
     // Blank planes, reset HDR state and deactivate the CRTC in one commit, so fbcon or the next DRM
@@ -499,7 +499,7 @@ auto cVaapiDisplay::Shutdown() -> void {
 
 [[nodiscard]] auto cVaapiDisplay::GrabDisplayedFrame(StreamHdrKind &hdrKind) -> std::unique_ptr<AVFrame, FreeAVFrame> {
     if (!ready.load(std::memory_order_acquire)) [[unlikely]] {
-        esyslog("vaapivideo/display: grab failed: display not running");
+        dsyslog("vaapivideo/display: cannot grab -- display not running");
         return nullptr;
     }
 
@@ -513,12 +513,12 @@ auto cVaapiDisplay::Shutdown() -> void {
         const cMutexLock lock(&bufferMutex);
         // A modeset blanks the planes and then drops both buffers: what they hold is no longer on screen.
         if (modesetActive.load(std::memory_order_acquire)) [[unlikely]] {
-            esyslog("vaapivideo/display: grab failed: mode change in progress");
+            dsyslog("vaapivideo/display: cannot grab -- mode change in progress");
             return nullptr;
         }
         // The frames still flow while the video window is off-screen, but none of them is on screen.
         if (videoPlaneDetached.load(std::memory_order_acquire)) [[unlikely]] {
-            esyslog("vaapivideo/display: grab failed: video window off-screen");
+            dsyslog("vaapivideo/display: cannot grab -- video window off-screen");
             return nullptr;
         }
         // pendingBuffer, the last committed frame, is on screen once its flip has landed (displayedBuffer
@@ -527,7 +527,7 @@ auto cVaapiDisplay::Shutdown() -> void {
         const DrmFramebuffer &onScreen =
             pendingBufferShown.load(std::memory_order_acquire) ? pendingBuffer : displayedBuffer;
         if (!onScreen.frame) [[unlikely]] {
-            esyslog("vaapivideo/display: grab failed: no frame on screen yet");
+            dsyslog("vaapivideo/display: cannot grab -- no frame on screen yet");
             return nullptr;
         }
         source.reset(av_frame_clone(onScreen.frame));
@@ -538,14 +538,14 @@ auto cVaapiDisplay::Shutdown() -> void {
 
     std::unique_ptr<AVFrame, FreeAVFrame> dest{av_frame_alloc()};
     if (!source || !dest) [[unlikely]] {
-        esyslog("vaapivideo/display: grab failed: out of memory");
+        esyslog("vaapivideo/display: cannot grab -- out of memory");
         return nullptr;
     }
 
     // Serialize against VPP: a download racing filter execution on one VADisplay hangs the driver.
     const cMutexLock vaLock(&vaDriverMutex);
     if (const int ret = av_hwframe_transfer_data(dest.get(), source.get(), 0); ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/display: grab transfer failed: %s", AvErr(ret).data());
+        esyslog("vaapivideo/display: av_hwframe_transfer_data failed for the grab: %s", AvErr(ret).data());
         return nullptr;
     }
     return dest;
@@ -644,7 +644,7 @@ auto cVaapiDisplay::BeginStreamSwitch() -> void {
     const auto flipTimeoutMs =
         static_cast<int>(((DISPLAY_PAGE_FLIP_TIMEOUT_VSYNCS * 1'000'000U) + refreshMilliHz - 1) / refreshMilliHz);
     if (!WaitForPageFlip(flipTimeoutMs)) [[unlikely]] {
-        esyslog("vaapivideo/display: timed out waiting for page flip before stream switch");
+        esyslog("vaapivideo/display: page flip still pending at the stream switch -- timed out");
     }
     importMutex.Lock();
     // Reset under importMutex so an in-flight fresh commit cannot republish a pre-switch timestamp.
@@ -873,7 +873,7 @@ auto cVaapiDisplay::WaitForOsdHidden(uint32_t fbId) -> void {
         }
         cCondWait::SleepMs(5);
     }
-    esyslog("vaapivideo/display: WaitForOsdHidden timed out for fbId=%u after %d ms", fbId, kTimeoutMs);
+    esyslog("vaapivideo/display: OSD fbId=%u still shown after %dms -- timed out", fbId, kTimeoutMs);
 }
 
 // ============================================================================
@@ -939,7 +939,7 @@ auto cVaapiDisplay::Action() -> void {
             const uint64_t since = flipPendingSinceMs.load(std::memory_order_acquire);
             if (since != 0 && cTimeMs::Now() - since > DISPLAY_PAGE_FLIP_STUCK_MS &&
                 isFlipPending.load(std::memory_order_relaxed)) {
-                esyslog("vaapivideo/display: page-flip event missing after %llums, forcing recovery",
+                esyslog("vaapivideo/display: page-flip event missing after %llums -- forcing recovery",
                         static_cast<unsigned long long>(cTimeMs::Now() - since));
                 flipPendingSinceMs.store(0, std::memory_order_release);
                 isFlipPending.store(false, std::memory_order_release);
@@ -1064,9 +1064,11 @@ auto cVaapiDisplay::Action() -> void {
         if (!frameCommitted && !isClearing.load(std::memory_order_relaxed)) {
             bool didPresent = false;
             bool haveVideoBuffer = false;
+            bool holdingSynthetic = false;
             {
                 const cMutexLock lock(&bufferMutex);
                 haveVideoBuffer = pendingBuffer.IsValid();
+                holdingSynthetic = pendingSynthetic;
                 if (haveVideoBuffer) {
                     // Failure falls through to the 5 ms wait below: an immediate retry would busy-spin
                     // while the kernel keeps rejecting the plane state.
@@ -1087,7 +1089,9 @@ auto cVaapiDisplay::Action() -> void {
                 // duration as a fake underrun. Past DISPLAY_UNDERRUN_IDLE_MAX_MS stop accumulating.
                 const uint64_t nowMs = cTimeMs::Now();
                 const uint64_t lastCommitMs = lastFrameCommitMs.load(std::memory_order_acquire);
-                if (!inTrick && !inSyncSleep && !inPause && lastCommitMs != 0 && warmupGraceUntil.TimedOut()) {
+                // A painted frame (a still picture, a notice) is held on purpose: no decoder queue to run dry.
+                if (!holdingSynthetic && !inTrick && !inSyncSleep && !inPause && lastCommitMs != 0 &&
+                    warmupGraceUntil.TimedOut()) {
                     if (gapStartMs == 0) {
                         gapStartMs = nowMs; // anchor: first re-present of the current gap
                     }
@@ -1391,7 +1395,7 @@ namespace {
         if (tempProps.fbId == 0 || tempProps.crtcId == 0 || tempProps.srcX == 0 || tempProps.srcY == 0 ||
             tempProps.srcW == 0 || tempProps.srcH == 0 || tempProps.crtcX == 0 || tempProps.crtcY == 0 ||
             tempProps.crtcW == 0 || tempProps.crtcH == 0) {
-            esyslog("vaapivideo/display: plane %u missing required atomic properties", plane->plane_id);
+            dsyslog("vaapivideo/display: plane %u lacks required atomic properties -- skipped", plane->plane_id);
             continue;
         }
 
@@ -1421,10 +1425,10 @@ namespace {
 
         if (isVideo) {
             videoPlaneId = planeId;
-            isyslog("vaapivideo/display: video plane %u type=%s", videoPlaneId, PlaneTypeName(props.type));
+            dsyslog("vaapivideo/display: video plane %u type=%s", videoPlaneId, PlaneTypeName(props.type));
         } else {
             osdPlaneId = planeId;
-            isyslog("vaapivideo/display: OSD plane %u type=%s zpos=%s", osdPlaneId, PlaneTypeName(props.type),
+            dsyslog("vaapivideo/display: OSD plane %u type=%s zpos=%s", osdPlaneId, PlaneTypeName(props.type),
                     props.zpos ? "yes" : "no");
         }
         // *Found: the enum value was located (the probe lines above print the values).
@@ -1441,12 +1445,12 @@ namespace {
     if (fallbackPlaneId != 0) {
         videoPlaneId = fallbackPlaneId;
         videoProps = fallbackProps;
-        isyslog("vaapivideo/display: video plane %u type=%s (fallback: no HDR-capable plane)", videoPlaneId,
+        isyslog("vaapivideo/display: video plane %u type=%s -- no HDR-capable plane, HDR unavailable", videoPlaneId,
                 PlaneTypeName(fallbackPlaneType));
         return true;
     }
 
-    esyslog("vaapivideo/display: no suitable plane found for index %d format 0x%08x", planeIndex, format);
+    esyslog("vaapivideo/display: no suitable plane for index %d format 0x%08x", planeIndex, format);
     return false;
 }
 
@@ -1741,7 +1745,7 @@ auto cVaapiDisplay::PerformDisplayModeChange() -> void {
         // An atomic commit is all-or-nothing: the old mode and the old OSD fb are still in place, so
         // lastCommittedOsdFbId stays. No retry, as a rejected mode is rejected again; ApplyDisplayMode()
         // already named it, so report only the consequence.
-        esyslog("vaapivideo/display: keeping current mode %ux%u@%.3fHz", GetOutputWidth(), GetOutputHeight(),
+        esyslog("vaapivideo/display: keeping the current mode %ux%u@%.3fHz", GetOutputWidth(), GetOutputHeight(),
                 static_cast<double>(GetOutputRefreshMilliHz()) / 1000.0);
         // The decoder may have built its graph for the rejected rate (GetTargetRefreshMilliHz()): point it
         // back at the active one and rebuild, or a 24p file runs without its fps filter on 50 Hz. Unless a
@@ -1977,7 +1981,7 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
         appliedHdrState = staged;
     }
     if (appended) {
-        isyslog("vaapivideo/display: HDR state -- committing kind=%s blob=%u", StreamHdrKindName(staged.kind),
+        dsyslog("vaapivideo/display: HDR state -- committing kind=%s blob=%u", StreamHdrKindName(staged.kind),
                 newBlobId);
     }
     return appended;
@@ -2100,7 +2104,7 @@ namespace {
         // Incomplete request: reporting success would let PresentBuffer() release the fb KMS still scans
         // out. No errno: the failure was at build time.
         if (atomicFailureLogCooldown.TimedOut()) {
-            esyslog("vaapivideo/display: failed to build atomic request (out of memory?)");
+            esyslog("vaapivideo/display: drmModeAtomicAlloc failed");
             atomicFailureLogCooldown.Set(DISPLAY_ATOMIC_FAILURE_LOG_INTERVAL_MS);
         }
         return false;
@@ -2144,8 +2148,8 @@ namespace {
     if (origErrno == EINVAL && osdHdrCommit) [[unlikely]] {
         if ((commitFlags & DRM_MODE_ATOMIC_ALLOW_MODESET) == 0) {
             if (!osdHdrNeedsModeset) {
-                isyslog("vaapivideo/display: OSD over HDR needs a modeset on this GPU -- using "
-                        "synchronous commits while the OSD is shown (brief A/V interruption possible)");
+                isyslog("vaapivideo/display: OSD over HDR needs a modeset on this GPU -- synchronous commits while the "
+                        "OSD is shown (brief A/V interruptions possible)");
                 osdHdrNeedsModeset = true;
             }
             scanoutPhaseUs.store(0, std::memory_order_relaxed);
@@ -2157,8 +2161,8 @@ namespace {
         // OSD plane (PresentBuffer() honors the latch) rather than spin on a doomed sync commit that also
         // stalls video: menu hidden, video plays.
         if (!osdHdrSuppressed) {
-            esyslog("vaapivideo/display: OSD over HDR exceeds the display bandwidth on this GPU -- "
-                    "hiding the OSD while HDR is active so video keeps playing");
+            isyslog("vaapivideo/display: OSD over HDR exceeds the display bandwidth on this GPU -- OSD hidden while "
+                    "HDR is active");
             osdHdrSuppressed = true;
         }
         return false;
@@ -2171,12 +2175,11 @@ namespace {
         if (origErrno == EACCES) {
             // EACCES on a DRM_MASTER ioctl means this fd lost master to another client; no mode is at
             // fault, whatever the caller reports.
-            esyslog("vaapivideo/display: atomic commit refused -- not DRM master, another client holds the display "
-                    "(flags=0x%x)",
+            esyslog("vaapivideo/display: atomic commit refused (flags=0x%x) -- not DRM master, another client holds "
+                    "the display",
                     commitFlags);
         } else {
-            esyslog("vaapivideo/display: atomic commit failed -- %s (flags=0x%x)", std::strerror(origErrno),
-                    commitFlags);
+            esyslog("vaapivideo/display: atomic commit failed (flags=0x%x): %s", commitFlags, std::strerror(origErrno));
         }
         atomicFailureLogCooldown.Set(DISPLAY_ATOMIC_FAILURE_LOG_INTERVAL_MS);
     }
@@ -2268,7 +2271,7 @@ namespace {
 
     // NV12 and P010 are one Y plane + one interleaved UV plane; anything else is not that layout.
     if (planeIdx != 2) [[unlikely]] {
-        esyslog("vaapivideo/display: unexpected plane count %zu (expected 2 for NV12/P010)", planeIdx);
+        esyslog("vaapivideo/display: unexpected plane count %zu -- NV12/P010 has 2", planeIdx);
         drm_gem_close closeArgs{.handle = gemHandle, .pad = 0};
         drmIoctl(drmFd, DRM_IOCTL_GEM_CLOSE, &closeArgs);
         av_frame_free(&mappedFrame);
@@ -2513,7 +2516,8 @@ namespace {
                 const cMutexLock lock(&hdrStateMutex);
                 appliedHdrState = previousHdrState;
             }
-            esyslog("vaapivideo/display: atomic commit failed during HDR transition -- will retry next frame");
+            esyslog(
+                "vaapivideo/display: atomic commit failed during the HDR transition -- retrying with the next frame");
         }
     }
 

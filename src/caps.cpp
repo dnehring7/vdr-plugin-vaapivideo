@@ -195,13 +195,13 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     if (const char *vendorStr = vaQueryVendorString(vaDisplay); vendorStr != nullptr) {
         caps.vendorName = vendorStr;
     }
-    isyslog("vaapivideo/caps: VA-API driver -- %s", caps.vendorName.empty() ? "(unknown)" : caps.vendorName.c_str());
+    isyslog("vaapivideo/caps: VA-API driver '%s'", caps.vendorName.empty() ? "(unknown)" : caps.vendorName.c_str());
 
     // Probe 8-bit and 10-bit independently per codec: a driver may list Main10 without Main, so
     // neither bit implies the other. Only the codecs the plugin decodes are probed.
     const int maxProfiles = vaMaxNumProfiles(vaDisplay);
     if (maxProfiles <= 0) [[unlikely]] {
-        esyslog("vaapivideo/caps: vaMaxNumProfiles failed");
+        esyslog("vaapivideo/caps: VPP probe failed -- vaMaxNumProfiles error");
         return std::nullopt;
     }
     std::vector<VAProfile> profiles(static_cast<size_t>(maxProfiles));
@@ -297,7 +297,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     VAConfigID configId = VA_INVALID_ID;
     if (vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &configId) != VA_STATUS_SUCCESS)
         [[unlikely]] {
-        esyslog("vaapivideo/caps: VAEntrypointVideoProc unavailable -- cannot initialize");
+        esyslog("vaapivideo/caps: VPP probe failed -- no VAEntrypointVideoProc");
         return std::nullopt;
     }
 
@@ -306,8 +306,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // video plane consumes it, with no fallback.
     if (!CanCreateSurfaceFourcc(vaDisplay, VA_RT_FORMAT_YUV420, VA_FOURCC_NV12)) [[unlikely]] {
         vaDestroyConfig(vaDisplay, configId);
-        esyslog("vaapivideo/caps: VPP probe failed -- driver does not allocate NV12 surfaces "
-                "(YUV420 class may still work via other FourCC, but the plugin needs NV12)");
+        esyslog("vaapivideo/caps: VPP probe failed -- the driver allocates no NV12 surfaces");
         return std::nullopt;
     }
     VASurfaceID surface = VA_INVALID_SURFACE;

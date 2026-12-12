@@ -235,15 +235,15 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     }
 
     if (!firstFrame) [[unlikely]] {
-        esyslog("vaapivideo/filter: no first frame for filter setup");
+        esyslog("vaapivideo/filter: cannot build the graph -- no first frame");
         return false;
     }
     if (!params.hwDeviceRef) [[unlikely]] {
-        esyslog("vaapivideo/filter: no hw_device_ref for filter setup");
+        esyslog("vaapivideo/filter: cannot build the graph -- no hw device");
         return false;
     }
     if (params.outputWidth == 0 || params.outputHeight == 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: zero output dimensions");
+        esyslog("vaapivideo/filter: cannot build the graph -- zero output size");
         return false;
     }
     // Compact (one dsyslog line) for the caller's resize/mode/trick/seek rebuilds; Clear() and
@@ -601,7 +601,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // stays null so IsBuilt() never sees a half-built chain.
     std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> graph{avfilter_graph_alloc()};
     if (!graph) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to allocate filter graph");
+        esyslog("vaapivideo/filter: avfilter_graph_alloc failed");
         return false;
     }
     // No nb_threads/thread_type override: the defaults (0 = auto, slice) already slice-thread the SW
@@ -622,28 +622,22 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         bufferSrcArgs += std::format(":range={}", static_cast<int>(firstFrame->color_range));
     }
 
-    // compactLog is the only gate, no dedup: a same-format channel switch (never compact) must still
-    // show its settings. Compact rebuilds dedup at the chain line below.
-    if (!compactLog) {
-        dsyslog("vaapivideo/filter: buffer source args='%s'", bufferSrcArgs.c_str());
-    }
-
     // hw_frames_ctx goes on the buffer source before avfilter_init_str(): FFmpeg 7.0+ rejects a
     // HW-format source without it.
     bufferSrcCtx_ = avfilter_graph_alloc_filter(graph.get(), avfilter_get_by_name("buffer"), "in");
     if (!bufferSrcCtx_) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to allocate buffer source filter");
+        esyslog("vaapivideo/filter: failed to allocate the graph source");
         return FailBuild();
     }
 
     if (!isSoftwareDecode) {
         if (!params.hwFramesCtx) [[unlikely]] {
-            esyslog("vaapivideo/filter: hw decode requires hw_frames_ctx");
+            esyslog("vaapivideo/filter: hw frame without hw_frames_ctx");
             return FailBuild();
         }
         AVBufferSrcParameters *hwFramesParams = av_buffersrc_parameters_alloc();
         if (!hwFramesParams) [[unlikely]] {
-            esyslog("vaapivideo/filter: failed to allocate buffer source parameters");
+            esyslog("vaapivideo/filter: av_buffersrc_parameters_alloc failed");
             return FailBuild();
         }
 
@@ -666,14 +660,14 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
 
     int ret = avfilter_init_str(bufferSrcCtx_, bufferSrcArgs.c_str());
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to init buffer source '%s': %s", bufferSrcArgs.c_str(), AvErr(ret).data());
+        esyslog("vaapivideo/filter: failed to init graph source '%s': %s", bufferSrcArgs.c_str(), AvErr(ret).data());
         return FailBuild();
     }
 
     ret = avfilter_graph_create_filter(&bufferSinkCtx_, avfilter_get_by_name("buffersink"), "out", nullptr, nullptr,
                                        graph.get());
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to create buffer sink: %s", AvErr(ret).data());
+        esyslog("vaapivideo/filter: failed to create the graph sink: %s", AvErr(ret).data());
         return FailBuild();
     }
 
@@ -684,13 +678,14 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     AVFilterGraphSegment *segment = nullptr;
     ret = avfilter_graph_segment_parse(graph.get(), filterChain.c_str(), 0, &segment);
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to parse filter chain '%s': %s", filterChain.c_str(), AvErr(ret).data());
+        esyslog("vaapivideo/filter: failed to parse chain '%s': %s", filterChain.c_str(), AvErr(ret).data());
         return FailBuild();
     }
 
     ret = avfilter_graph_segment_create_filters(segment, 0);
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to create segment filters '%s': %s", filterChain.c_str(), AvErr(ret).data());
+        esyslog("vaapivideo/filter: failed to create the filters of chain '%s': %s", filterChain.c_str(),
+                AvErr(ret).data());
         avfilter_graph_segment_free(&segment);
         return FailBuild();
     }
@@ -718,7 +713,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     AVFilterInOut *segmentOutputs = nullptr;
     ret = avfilter_graph_segment_apply(segment, 0, &segmentInputs, &segmentOutputs);
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to apply segment '%s': %s", filterChain.c_str(), AvErr(ret).data());
+        esyslog("vaapivideo/filter: failed to apply chain '%s': %s", filterChain.c_str(), AvErr(ret).data());
         avfilter_inout_free(&segmentInputs);
         avfilter_inout_free(&segmentOutputs);
         avfilter_graph_segment_free(&segment);
@@ -728,7 +723,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // segmentInputs: the chain head's unlinked input pads (buffersrc goes there); segmentOutputs: the
     // tail's unlinked output pads (they feed buffersink).
     if (!segmentInputs || !segmentOutputs) [[unlikely]] {
-        esyslog("vaapivideo/filter: segment has no free in/out pads (chain='%s')", filterChain.c_str());
+        esyslog("vaapivideo/filter: chain '%s' has no free in/out pads", filterChain.c_str());
         avfilter_inout_free(&segmentInputs);
         avfilter_inout_free(&segmentOutputs);
         avfilter_graph_segment_free(&segment);
@@ -746,14 +741,15 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     avfilter_inout_free(&segmentOutputs);
     avfilter_graph_segment_free(&segment);
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to link buffersrc/buffersink to chain '%s': %s", filterChain.c_str(),
+        esyslog("vaapivideo/filter: failed to link graph source and sink to chain '%s': %s", filterChain.c_str(),
                 AvErr(ret).data());
         return FailBuild();
     }
 
     ret = avfilter_graph_config(graph.get(), nullptr);
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to configure filter graph '%s': %s", filterChain.c_str(), AvErr(ret).data());
+        esyslog("vaapivideo/filter: failed to configure graph with chain '%s': %s", filterChain.c_str(),
+                AvErr(ret).data());
         return FailBuild();
     }
 
@@ -772,41 +768,44 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // survives Reset() while any of them is in flight.
     graph_ = std::shared_ptr<AVFilterGraph>(graph.release(), FreeFilterGraphLocked{params.vaDriverMutex});
 
-    if (!compactLog) {
-        // Full diagnostic (Clear / channel switch), even for a byte-identical chain.
-        const char *cadenceTag = "";
-        if (insertFpsFilter) {
-            if (naturalOutputMilliHz < displayMilliHz) {
-                // "duplicated" only when the display rate is a whole multiple of the source rate (each
-                // frame shown equally often); anything else beats out a 3:2-style uneven pattern. Same
-                // tolerance as the match test, so 23.976-into-59.94 is not mislabeled over a rounding
-                // remainder.
-                const uint64_t multiple =
-                    (static_cast<uint64_t>(displayMilliHz) + (naturalOutputMilliHz / 2)) / naturalOutputMilliHz;
-                const uint64_t ideal = multiple * naturalOutputMilliHz;
-                const uint64_t deviation = ideal > displayMilliHz ? ideal - displayMilliHz : displayMilliHz - ideal;
-                const bool wholeMultiple =
-                    multiple >= 1 &&
-                    deviation * 1000000ULL <= static_cast<uint64_t>(displayMilliHz) * FILTER_RATE_MATCH_TOLERANCE_PPM;
-                cadenceTag = wholeMultiple ? ", duplicated" : ", uneven cadence";
-            } else {
-                cadenceTag = ", decimated";
-            }
+    // One summary for both log forms: the full diagnostic (Clear / channel switch, even for a byte-identical
+    // chain) and the compact rebuild line.
+    const char *cadenceTag = "";
+    if (insertFpsFilter) {
+        if (naturalOutputMilliHz < displayMilliHz) {
+            // "duplicated" only when the display rate is a whole multiple of the source rate (each
+            // frame shown equally often); anything else beats out a 3:2-style uneven pattern. Same
+            // tolerance as the match test, so 23.976-into-59.94 is not mislabeled over a rounding
+            // remainder.
+            const uint64_t multiple =
+                (static_cast<uint64_t>(displayMilliHz) + (naturalOutputMilliHz / 2)) / naturalOutputMilliHz;
+            const uint64_t ideal = multiple * naturalOutputMilliHz;
+            const uint64_t deviation = ideal > displayMilliHz ? ideal - displayMilliHz : displayMilliHz - ideal;
+            const bool wholeMultiple =
+                multiple >= 1 &&
+                deviation * 1000000ULL <= static_cast<uint64_t>(displayMilliHz) * FILTER_RATE_MATCH_TOLERANCE_PPM;
+            cadenceTag = wholeMultiple ? ", duplicated" : ", uneven cadence";
+        } else {
+            cadenceTag = ", decimated";
         }
-        // "deinterlaced" describes the chain, not the source: still has no deinterlacer, nor does the
-        // HW-decode GPU path without an advertised VPP mode.
-        const bool chainDeinterlaces =
-            isInterlaced && !params.stillPicture && (useSwPost || isSoftwareDecode || hasHwDeinterlace);
-        isyslog("vaapivideo/filter: VAAPI filter initialized (%dx%d -> %ux%u%s%s, out=%s %s)", srcWidth, srcHeight,
-                filterWidth, filterHeight, chainDeinterlaces ? ", deinterlaced" : "", cadenceTag, pixFmt,
-                params.hdrPassthrough ? StreamHdrKindName(params.hdrInfo.kind) : "SDR");
     }
-    // A compact rebuild logs only this line, and skips it when byte-identical to the previous build
-    // (reverse trick rebuilds the same graph every keyframe step). The key carries the output size
-    // because a no-resize, no-crop chain has a scale_vaapi without w=/h=.
+    // "deinterlaced" describes the chain, not the source: still has no deinterlacer, nor does the
+    // HW-decode GPU path without an advertised VPP mode.
+    const bool chainDeinterlaces =
+        isInterlaced && !params.stillPicture && (useSwPost || isSoftwareDecode || hasHwDeinterlace);
+    const std::string summary = std::format("{}x{} -> {}x{}{}{}, out={} {}", srcWidth, srcHeight, filterWidth,
+                                            filterHeight, chainDeinterlaces ? ", deinterlaced" : "", cadenceTag, pixFmt,
+                                            params.hdrPassthrough ? StreamHdrKindName(params.hdrInfo.kind) : "SDR");
+    // A compact rebuild logs one line, and none when byte-identical to the previous build (reverse trick
+    // rebuilds the same graph every keyframe step). The key carries the output size because a no-resize,
+    // no-crop chain has a scale_vaapi without w=/h=.
     std::string chainLogKey = std::format("{}|{}|{}x{}", bufferSrcArgs, filterChain, filterWidth, filterHeight);
-    if (!compactLog || chainLogKey != lastChainLogKey_) {
-        dsyslog("vaapivideo/filter: filter chain='%s' (out=%ux%u)", filterChain.c_str(), filterWidth, filterHeight);
+    if (!compactLog) {
+        isyslog("vaapivideo/filter: graph built (%s)", summary.c_str());
+        dsyslog("vaapivideo/filter: graph source '%s'", bufferSrcArgs.c_str());
+        dsyslog("vaapivideo/filter: graph chain '%s'", filterChain.c_str());
+    } else if (chainLogKey != lastChainLogKey_) {
+        dsyslog("vaapivideo/filter: graph rebuilt (%s), chain '%s'", summary.c_str(), filterChain.c_str());
     }
     lastChainLogKey_ = std::move(chainLogKey);
 

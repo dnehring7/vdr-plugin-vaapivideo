@@ -59,7 +59,7 @@ cVaapiOsdProvider::cVaapiOsdProvider(cVaapiDisplay *const display) : display_(di
 }
 
 cVaapiOsdProvider::~cVaapiOsdProvider() noexcept {
-    dsyslog("vaapivideo/osd: provider destructor start display_=%p", static_cast<void *>(GetDisplay()));
+    dsyslog("vaapivideo/osd: destroying provider (display=%p)", static_cast<void *>(GetDisplay()));
 
     // Only if it still names this provider: never clear a registered replacement.
     if (instance_ == this) {
@@ -83,7 +83,7 @@ cVaapiOsdProvider::~cVaapiOsdProvider() noexcept {
             osd->provider_.store(nullptr, std::memory_order_release);
         }
         if (!state_->activeOsds.empty()) {
-            isyslog("vaapivideo/osd: provider destroyed with %zu OSDs still alive (orphaned)",
+            isyslog("vaapivideo/osd: provider destroyed with %zu OSDs still alive -- orphaned",
                     state_->activeOsds.size());
         }
     }
@@ -222,13 +222,13 @@ class cVaapiDummyOsd : public cOsd {
     // cVaapiDummyOsd, the same kind of no-op.
     const auto *display = GetDisplay();
     if (!display || !display->IsInitialized()) [[unlikely]] {
-        dsyslog("vaapivideo/osd: CreateOsd while detached -- returning dummy cOsd");
+        dsyslog("vaapivideo/osd: CreateOsd() while detached -- dummy OSD");
         return new cVaapiDummyOsd(left, top, level);
     }
 
     const int drmFd = display->GetDrmFd();
     if (drmFd < 0) [[unlikely]] {
-        esyslog("vaapivideo/osd: CreateOsd -- invalid DRM fd, returning dummy cOsd");
+        esyslog("vaapivideo/osd: cannot create the OSD -- invalid DRM fd, using a dummy");
         return new cVaapiDummyOsd(left, top, level);
     }
 
@@ -240,13 +240,13 @@ class cVaapiDummyOsd : public cOsd {
     const int osdHeight = screenHeight - top;
 
     if (osdWidth <= 0 || osdHeight <= 0) [[unlikely]] {
-        esyslog("vaapivideo/osd: CreateOsd -- invalid dimensions %dx%d, returning dummy cOsd", osdWidth, osdHeight);
+        esyslog("vaapivideo/osd: cannot create a %dx%d OSD -- invalid size, using a dummy", osdWidth, osdHeight);
         return new cVaapiDummyOsd(left, top, level);
     }
 
     auto *osd = new cVaapiOsd(left, top, level, drmFd, osdWidth, osdHeight, this);
     if (!osd->Allocate()) [[unlikely]] {
-        esyslog("vaapivideo/osd: CreateOsd -- allocation error, returning dummy cOsd");
+        esyslog("vaapivideo/osd: cannot create the OSD -- out of memory, using a dummy");
         delete osd;
         return new cVaapiDummyOsd(left, top, level);
     }
@@ -449,7 +449,7 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
 
 [[nodiscard]] auto cVaapiOsd::Allocate() -> bool {
     if (!CreateDumbBuffer(width_, height_)) [[unlikely]] {
-        esyslog("vaapivideo/osd: dumb buffer allocation failed");
+        esyslog("vaapivideo/osd: failed to allocate the dumb buffer");
         return false;
     }
 
@@ -459,7 +459,7 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
 
 [[nodiscard]] auto cVaapiOsd::CreateDumbBuffer(const uint32_t fbWidth, const uint32_t fbHeight) -> bool {
     if (drmFd_ < 0) [[unlikely]] {
-        esyslog("vaapivideo/osd: CreateDumbBuffer -- invalid DRM fd");
+        esyslog("vaapivideo/osd: cannot create a dumb buffer -- invalid DRM fd");
         return false;
     }
 
@@ -516,7 +516,7 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
         mmap(nullptr, mappedSize_, PROT_READ | PROT_WRITE, MAP_SHARED, drmFd_, static_cast<off_t>(mapReq.offset)));
 
     if (pixels_ == MAP_FAILED) [[unlikely]] {
-        esyslog("vaapivideo/osd: mmap failed: %s", std::strerror(errno));
+        esyslog("vaapivideo/osd: mmap of the dumb buffer failed: %s", std::strerror(errno));
         pixels_ = nullptr;
         DestroyDumbBuffer();
         return false;

@@ -139,6 +139,7 @@ SOURCES = $(PLUGIN).cpp \
           src/display.cpp \
           src/filter.cpp \
           src/hyperion.cpp \
+          src/image.cpp \
           src/mediaplayer.cpp \
           src/osd.cpp \
           src/pes.cpp \

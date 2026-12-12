@@ -276,15 +276,18 @@ class cAudioProcessor : public cThread {
     // === PCM DECODE ===
     // ========================================================================
     auto CloseDecoder() -> void; ///< Frees decoder, parser and swr once an in-flight DecodeToPcm() is done
-    [[nodiscard]] auto DecodeToPcm(std::span<const uint8_t> data, int64_t pts, uint32_t expectedGeneration)
-        -> bool; ///< Decodes one compressed packet and forwards S16LE PCM to WritePcmToAlsa(); an empty @p data
-                 ///< flushes the codec and resampler tails (EOS). @p expectedGeneration is clearGeneration at
-                 ///< dequeue: a mismatch marks an earlier codec era's packet, dropped to avoid an INVALIDDATA cascade.
+    /// Decodes one compressed packet and forwards S16LE PCM to WritePcmToAlsa(); a null @p packet flushes the codec
+    /// and resampler tails (EOS). The packet's skip-samples side data trims the encoder delay and end padding.
+    /// @p expectedGeneration is clearGeneration at dequeue: a mismatch marks an earlier codec era's packet, dropped to
+    /// avoid an INVALIDDATA cascade.
+    [[nodiscard]] auto DecodeToPcm(const AVPacket *packet, uint32_t expectedGeneration) -> bool;
+    /// DecodeToPcm() of a bare payload (parser output) stamped with @p pts; an empty @p data is the EOS flush.
+    [[nodiscard]] auto DecodeToPcm(std::span<const uint8_t> data, int64_t pts, uint32_t expectedGeneration) -> bool;
     [[nodiscard]] auto EmitConvertedPcm(std::span<uint8_t> pcm, unsigned frames, unsigned outCh,
                                         uint32_t expectedGeneration)
         -> bool; ///< Device channel-order permute + WritePcmToAlsa() of swr output, with DecodeToPcm()'s
                  ///< decoderMutex released (held again on return); false = write failed or the decoder may be gone.
-    auto FlushDecoderState() -> void;       ///< avcodec_flush_buffers + error-counter and log-grace reset; keeps swrCtx
+    auto FlushDecoderState() -> void;       ///< avcodec_flush_buffers + resampler, error-counter and log-grace reset
     auto OpenDecoder() -> void;             ///< Allocates and opens the FFmpeg decoder + parser for streamParams
     auto RecreateParser() -> void;          ///< Close + re-init parser for the current codec; caller holds mutex.
     auto ResetResampler() noexcept -> void; ///< Frees swrCtx + clears its geometry, the one owner of that
@@ -412,10 +415,10 @@ class cAudioProcessor : public cThread {
     std::atomic<bool> parserNeedsReset{false};
 
     // --- Resampler ---
-    int swrChannels{};                            ///< swrCtx input channel count
     SwrContext *swrCtx{nullptr};                  ///< Conversion context to S16LE
     AVSampleFormat swrFormat{AV_SAMPLE_FMT_NONE}; ///< swrCtx sample format
     int swrInRate{};                              ///< swrCtx input sample rate (Hz)
+    AVChannelLayout swrLayout{};                  ///< swrCtx input layout, an owned copy (ResetResampler() frees it)
     int swrOutChannels{};                         ///< swrCtx output channel count
     int swrOutRate{};                             ///< swrCtx output sample rate (= device rate)
 

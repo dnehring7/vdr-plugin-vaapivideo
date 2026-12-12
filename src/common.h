@@ -40,6 +40,7 @@
 #pragma GCC diagnostic ignored "-Wsign-conversion"
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/codec_par.h>
 #include <libavcodec/defs.h>
 #include <libavcodec/packet.h>
 #include <libavfilter/avfilter.h>
@@ -81,7 +82,7 @@ extern "C" {
 /// Shown by "vdr -h" and in VDR's plugin list.
 inline constexpr const char *PLUGIN_DESCRIPTION = trNOOP("Hardware-accelerated video playback with VAAPI");
 inline constexpr const char *PLUGIN_NAME = "vaapivideo"; ///< VDR plugin name; GetPlugin() / CallPlugin() key
-inline constexpr const char *PLUGIN_VERSION = "1.10.1";  ///< Reported to VDR; Makefile and release CI parse this line
+inline constexpr const char *PLUGIN_VERSION = "1.11.0";  ///< Reported to VDR; Makefile and release CI parse this line
 
 // ============================================================================
 // === TRANSLATION ===
@@ -107,6 +108,9 @@ inline constexpr const char *PLUGIN_VERSION = "1.10.1";  ///< Reported to VDR; M
 // === CONSTANTS ===
 // ============================================================================
 
+/// libavformat rw_timeout of the mediaplayer's opens: a network transfer that stalls this long fails, so an
+/// unattended playlist or slideshow moves on. Generous, as a slow server may take seconds to send its first byte.
+inline constexpr int64_t NETWORK_IO_TIMEOUT_US = 30'000'000;
 inline constexpr int SHUTDOWN_TIMEOUT_MS = 5000; ///< Bound on waiting for a worker thread to exit
 
 // --- VDR trick-speed model (vdr/dvbplayer.c, VDR's names) ---
@@ -413,6 +417,12 @@ struct FreeAVBufferRef {
 struct FreeAVCodecContext {
     /// Closes the codec before freeing the context.
     auto operator()(AVCodecContext *ctx) const noexcept -> void { avcodec_free_context(&ctx); }
+};
+
+/// Deleter for AVCodecParameters (avcodec_parameters_free)
+struct FreeAVCodecParameters {
+    /// Frees the parameters and their extradata.
+    auto operator()(AVCodecParameters *par) const noexcept -> void { avcodec_parameters_free(&par); }
 };
 
 /// Deleter for AVCodecParserContext (av_parser_close)

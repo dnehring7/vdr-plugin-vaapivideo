@@ -439,8 +439,9 @@ The `sustained` entry additionally carries the `avg=` (EMA) that triggered it;
 
 When catch-up *cycles* (e.g. a VVC SW decode that can't sustain real time), an
 entry within 2 s of the previous one is not logged; suppressed cycles fold into a
-periodic `catch-up cycling sustained: …` line every 10 s, and the run's total
-`catch-up cycling settled: …` line precedes the next isolated entry.
+periodic `catch-up cycling sustained -- cycles=… drops=… wall=…` line every
+10 s, and the run's remainder, `catch-up cycling settled -- …`, precedes the
+next isolated entry.
 
 The entry (−100 ms) and exit (−50 ms) thresholds give `CORRIDOR` of hysteresis.
 The exit at `−CORRIDOR` is also the **highest threshold guaranteed reachable**:
@@ -983,7 +984,7 @@ reserve cap). `aq` is ~0 live, at most ~10 in dvbplayer replay and pegged at
 the mediaplayer highwater (32) during file replay — see
 [Audio packet queue](#audio-packet-queue-aq).
 
-Both this line and the per-event lines below require [tracing](#tracing).
+This line needs no [tracing](#tracing); the per-event lines below do.
 
 Each soft / hard event also emits a per-event `tsyslog` line naming the cause
 (`soft-ahead`, `soft-behind`, `hard-ahead live`, `hard-ahead replay`,
@@ -1051,7 +1052,7 @@ ALSA start threshold — nothing is paced before it); the
 still-frame hold, and `A/V locked` is when motion starts in sync (see
 [Stream start](#stream-start)). `after N packet(s)` on the first decoded frame
 exposes the decoder's reorder delay; `filter to build` means the VPP graph was
-built for this frame (the `filter initialized` line follows).
+built for this frame (the `filter: graph built` line follows).
 
 `A/V locked` marks the first frame the audio-clock gate released — everything
 before it was freerun:
