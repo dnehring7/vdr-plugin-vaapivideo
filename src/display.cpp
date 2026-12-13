@@ -1688,8 +1688,12 @@ auto cVaapiDisplay::PerformDisplayModeChange() -> void {
         // clearing it afterward would swallow a request that landed in between.
         const cMutexLock lock(&modeRequestMutex);
         wanted = modeRequest;
-        modeRequestPending.store(false, std::memory_order_release);
         alreadyActive = IsSameOutputMode(wanted, activeMode);
+        // Gate the producer so nothing sized for the outgoing mode queues up. Not isClearing: a modeset
+        // finishing inside a stream switch would clear a gate it never armed and let pre-switch frames through.
+        // Set first, so IsModeChangePending() sees no gap.
+        modesetActive.store(!alreadyActive, std::memory_order_release);
+        modeRequestPending.store(false, std::memory_order_release);
     }
     // A request back to the programmed mode (canceling one still queued): skipping the commit spares the
     // sink a pointless link retrain. The canceled request may already have set the rate of a VPP build
@@ -1699,9 +1703,6 @@ auto cVaapiDisplay::PerformDisplayModeChange() -> void {
         return;
     }
 
-    // Gate the producer so nothing sized for the outgoing mode queues up. Not isClearing: a modeset
-    // finishing inside a stream switch would clear a gate it never armed and let pre-switch frames through.
-    modesetActive.store(true, std::memory_order_release);
     scanoutPhaseUs.store(0, std::memory_order_relaxed); // the old mode's vblank grid is void
     {
         const cMutexLock lock(&bufferMutex);

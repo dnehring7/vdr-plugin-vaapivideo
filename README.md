@@ -17,12 +17,12 @@ the plugin refuses to start without it.
 
 | Component   | Capabilities                                                                                       |
 |-------------|----------------------------------------------------------------------------------------------------|
-| Decode      | MPEG-2, H.264 (incl. High 10), HEVC (incl. Main 10), AV1 Main / Main 10, VP9 (incl. Profile 2), VVC — hardware (VAAPI) with per-profile software fallback |
+| Decode      | MPEG-2, H.264 (incl. High 10), HEVC (incl. Main 10), AV1 Main / Main 10, VP9 (incl. Profile 2), VVC — hardware (VAAPI) with per-profile software fallback (MPEG-2 4:2:2, as in XDCAM HD422, always decodes in software) |
 | Filters     | Deinterlace and DAR-preserving scale — hardware (VAAPI VPP) or software (bwdif, swscale); opt-in denoise and sharpen, hardware or software (hqdn3d, unsharp) |
 | Audio       | PCM decode/downmix with sink-driven multichannel output; IEC61937 passthrough (AC-3, E-AC-3, DTS, DTS-HD, TrueHD) |
 | Display     | DRM atomic mode-setting, double-buffered page-flip, BT.709 SDR + BT.2020 HDR10/HLG passthrough, optional runtime resolution / refresh-rate matching |
 | OSD         | True-color hardware overlay on a dedicated DRM plane, alpha-blended over the video plane           |
-| Mediaplayer | Local files (MP4, MKV, TS, WebM, …), music with cover art, pictures and slideshows (incl. HDR AVIF/JXL/PNG), http(s)/ftp URLs, m3u/m3u8 playlists, trick play (fast/slow, forward/backward), audio-track switching, text and bitmap (DVB, PGS, VobSub) subtitles, resume bookmarks — see [Mediaplayer](#mediaplayer) |
+| Mediaplayer | Local files (MP4, MKV, TS, MPG, MXF, WebM, raw H.265, …), music with cover art, pictures and slideshows (incl. HEIC/HEIF and HDR AVIF/JXL/PNG), http(s)/ftp URLs, m3u/m3u8 playlists, trick play (fast/slow, forward/backward), audio-track switching, text and bitmap (DVB, PGS, VobSub) subtitles, resume bookmarks — see [Mediaplayer](#mediaplayer) |
 | DVD         | Output for the dvd plugin: menus, still frames, DVD subtitles, AC-3/DTS/LPCM/MPEG audio — see [DVD plugin](#dvd-plugin) |
 | Ambient light | The video on screen, scaled down on the GPU, sent to a Hyperion.ng server, or one of Hyperion's effects picked by remote — see [Ambient light](#ambient-light) |
 | A/V sync    | Audio-mastered, EMA-smoothed, proportional with hard-transient bypass — see [AVSYNC.md](AVSYNC.md) |
@@ -552,10 +552,14 @@ identically.
   deleted, and folders only when it is not `/`, which would put the whole
   system in reach. Symlinks are removed, never followed, and a delete stops at
   a mount point. The browser lists video (`.mp4 .mkv .avi .mov .ts .m4v
-  .webm`), music (`.mp3 .flac .ogg .oga .opus .m4a .m4b .aac .ac3 .eac3 .dts
-  .wav .aif .aiff .wma .mka .ape .wv .mpc`), pictures (`.jpg .jpeg .jfif .png
-  .webp .bmp .gif .tif .tiff`, plus `.avif` and `.jxl` when FFmpeg has a
-  software decoder for them) and `.m3u/.m3u8`, but no hidden (dot) entries.
+  .webm .mpg .mpeg .mxf .h265`), music (`.mp3 .flac .ogg .oga .opus .m4a
+  .m4b .aac .ac3 .eac3 .dts .wav .aif .aiff .wma .mka .ape .wv .mpc`),
+  pictures (`.jpg .jpeg .jfif .png .webp .bmp .gif .tif .tiff .heic .heif`,
+  plus `.avif` and `.jxl` when FFmpeg has a software decoder for them) and
+  `.m3u/.m3u8`, but no hidden (dot) entries. The extension only decides the
+  listing: FFmpeg recognizes the content, so a webcam's `.h265` that holds
+  H.264 or MPEG-TS plays too. A raw stream has no timestamps; its frames are
+  timed by the frame rate its headers declare, else 25 fps.
   `OK` on a song or a picture plays the folder's files of that kind, starting
   at the one under the cursor. `Blue` lists the resume bookmarks (position,
   file, folder relative to `--media-dir`). For a file the browser lists,
@@ -621,9 +625,11 @@ not end the album.
 ### Pictures
 
 Pictures are decoded in software, so every format FFmpeg reads works the
-same: JPEG, PNG, WebP, BMP, GIF (first frame), TIFF, AVIF and JPEG XL. Each
-picture is converted once into a master of at most 3840×2160 and fitted to
-the screen from there, so a mode change only repaints it.
+same: JPEG, PNG, WebP, BMP, GIF (first frame), TIFF, HEIC/HEIF, AVIF and JPEG
+XL. The tile grids that cameras write to HEIF and AVIF are put back together at
+the file's bit depth. Each picture is converted once into a master of at most
+3840×2160 and fitted to the screen from there, so a mode change only repaints
+it.
 
 - **Upright** — the EXIF orientation (all eight cases) is applied.
 - **Correct colors** — tagged pictures keep their matrix and range, and a

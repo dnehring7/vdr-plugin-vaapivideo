@@ -283,6 +283,8 @@ class cVaapiMediaSource final : public IMediaSource {
     /// anchors at the requested position, not at the earlier keyframe libavformat lands on.
     int64_t discardAudioBefore90k{AV_NOPTS_VALUE};
     int64_t discardVideoBefore90k{AV_NOPTS_VALUE}; ///< Preroll discard bound; see DiscardVideoPrerollBefore()
+    /// DTS the next packet of a raw video stream (no timestamps) gets, in videoTimeBase: decode order, by duration.
+    int64_t nextRawVideoDts{0};
     /// Later start of video and the chosen audio in 90 kHz (else formatCtx->start_time, else the first
     /// packet's PTS); subtracted from every emitted PTS so the replay bar and Seek() share a zero-based timeline.
     int64_t ptsOrigin90k{AV_NOPTS_VALUE};

@@ -190,12 +190,12 @@ constexpr std::array<std::string_view, 19> MEDIAPLAYER_AUDIO_EXTENSIONS{
 constexpr std::array<std::string_view, 3> MEDIAPLAYER_COVER_STEMS{{"cover", "folder", "front"}};
 
 /// Video files.
-constexpr std::array<std::string_view, 7> MEDIAPLAYER_MEDIA_EXTENSIONS{
-    {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".webm"}};
+constexpr std::array<std::string_view, 11> MEDIAPLAYER_MEDIA_EXTENSIONS{
+    {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".webm", ".mpg", ".mpeg", ".mxf", ".h265"}};
 
 /// Pictures: decoded in software and shown as stills. AVIF and JPEG XL only where their decoder is built in.
-constexpr std::array<std::string_view, 11> MEDIAPLAYER_PICTURE_EXTENSIONS{
-    {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif", ".jxl", ".jfif"}};
+constexpr std::array<std::string_view, 13> MEDIAPLAYER_PICTURE_EXTENSIONS{
+    {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif", ".jxl", ".jfif", ".heic", ".heif"}};
 
 /// Listed as playlists; StartPlayback() expands them itself.
 constexpr std::array<std::string_view, 2> MEDIAPLAYER_PLAYLIST_EXTENSIONS{{".m3u", ".m3u8"}};
@@ -910,6 +910,7 @@ auto cVaapiMediaSource::Close() noexcept -> void {
     ptsOrigin90k = AV_NOPTS_VALUE;
     discardAudioBefore90k = AV_NOPTS_VALUE;
     discardVideoBefore90k = AV_NOPTS_VALUE;
+    nextRawVideoDts = 0;
     eofReached = false;
 }
 
@@ -1100,7 +1101,20 @@ auto cVaapiMediaSource::Close() noexcept -> void {
         // The duration in the same unit: a cue is shown by start and end, and the audio decoder trims priming
         // and padding by it. The tb check mirrors Rebase90k: a damaged tb would SIGFPE in av_rescale_q.
         constexpr AVRational k90kHz{.num = 1, .den = 90000};
-        if (out->duration > 0 && tb.num > 0 && tb.den > 0) {
+        if (stream == MediaPacketStream::Video && (formatCtx->iformat->flags & AVFMT_NOTIMESTAMPS) != 0 &&
+            out->pts == AV_NOPTS_VALUE && out->dts == AV_NOPTS_VALUE && tb.num > 0 && tb.den > 0) {
+            // A raw stream (webcam H.265) has no timestamps: number it in decode order by the VUI durations, as the
+            // ffmpeg CLI does, summed in its time base (59.94 fps is 1501.5 ticks at 90 kHz). Without a VUI a
+            // duration is one demuxer tick: then the frame rate steps. The decoder derives the PTS.
+            const AVRational period = videoInfo.fpsNum > 0 && videoInfo.fpsDen > 0
+                                          ? AVRational{.num = videoInfo.fpsDen, .den = videoInfo.fpsNum}
+                                          : AVRational{.num = 1, .den = 25};
+            const int64_t step =
+                av_rescale_q(out->duration, tb, k90kHz) > 0 ? out->duration : av_rescale_q(1, period, tb);
+            out->dts = av_rescale_q(nextRawVideoDts, tb, k90kHz);
+            nextRawVideoDts += std::max<int64_t>(1, step);
+            out->duration = av_rescale_q(nextRawVideoDts, tb, k90kHz) - out->dts;
+        } else if (out->duration > 0 && tb.num > 0 && tb.den > 0) {
             out->duration = av_rescale_q(out->duration, tb, k90kHz);
         }
         out->time_base = k90kHz;
@@ -1238,14 +1252,18 @@ auto cVaapiMediaSource::Close() noexcept -> void {
         return false;
     }
     // The image2 family (jpeg_pipe, png_pipe, webp_pipe, ...), the animated picture formats shown as their first
-    // frame, and AVIF, which is ISOBMFF and told from a film by its brand.
+    // frame, and AVIF and HEIF, which are ISOBMFF and told from a film by their brand (image sequences play).
     const std::string_view name = formatCtx->iformat->name;
     if (name.ends_with("_pipe") || name == "image2" || name == "image2pipe" || name == "gif" || name == "apng" ||
         name == "jpegxl_anim") {
         return true;
     }
     const AVDictionaryEntry *brand = av_dict_get(formatCtx->metadata, "major_brand", nullptr, 0);
-    return brand != nullptr && brand->value != nullptr && std::string_view{brand->value} == "avif";
+    if (brand == nullptr || brand->value == nullptr) {
+        return false;
+    }
+    const std::string_view major = brand->value;
+    return major == "avif" || major == "heic" || major == "heix" || major == "mif1";
 }
 
 [[nodiscard]] auto cVaapiMediaSource::LoadPicture(std::string_view uri) -> std::shared_ptr<const StillImage> {
@@ -1379,10 +1397,14 @@ auto cVaapiMediaSource::PopulateStreamInfo() -> void {
     if (videoStream != nullptr) {
         const AVStream *stream = videoStream;
         videoTimeBase = stream->time_base;
-        // avg_frame_rate is the most reliable; some MKV files have only r_frame_rate.
-        const AVRational fr = (stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0)
-                                  ? stream->avg_frame_rate
-                                  : stream->r_frame_rate;
+        // avg_frame_rate is the most reliable; some MKV files have only r_frame_rate. A raw stream's is only the
+        // demuxer's 25 fps default: the rate its VUI declares, where it declares one, is the real one.
+        AVRational fr = (stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0) ? stream->avg_frame_rate
+                                                                                           : stream->r_frame_rate;
+        if ((formatCtx->iformat->flags & AVFMT_NOTIMESTAMPS) != 0 && stream->codecpar->framerate.num > 0 &&
+            stream->codecpar->framerate.den > 0) {
+            fr = stream->codecpar->framerate;
+        }
         if (fr.num > 0 && fr.den > 0) {
             videoFps = av_q2d(fr);
             videoInfo.fpsNum = fr.num;
@@ -1393,6 +1415,7 @@ auto cVaapiMediaSource::PopulateStreamInfo() -> void {
         videoInfo.codedWidth = p->width;
         videoInfo.codedHeight = p->height;
         videoInfo.profile = p->profile;
+        videoInfo.mpeg2Chroma422 = p->codec_id == AV_CODEC_ID_MPEG2VIDEO && p->format == AV_PIX_FMT_YUV422P;
         videoInfo.level = p->level;
         videoInfo.primaries = p->color_primaries;
         videoInfo.transfer = p->color_trc;

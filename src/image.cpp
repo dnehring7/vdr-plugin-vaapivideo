@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -44,16 +45,20 @@ extern "C" {
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
+#include <libavformat/version.h>
 #include <libavutil/avutil.h>
+#include <libavutil/common.h>
 #include <libavutil/dict.h>
 #include <libavutil/display.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/rational.h>
+#include <libavutil/version.h>
 }
 #pragma GCC diagnostic pop
 
@@ -127,9 +132,9 @@ extern "C" auto InterruptStillLoad(void *opaque) -> int {
     return avcodec_find_decoder(codec);
 }
 
-/// Decode the single picture in @p packet; nullptr on failure (logged).
-[[nodiscard]] auto DecodePicture(const AVCodecParameters *codecpar, const AVPacket *packet)
-    -> std::unique_ptr<AVFrame, FreeAVFrame> {
+/// Software decoder context for the picture stream @p codecpar, opened; nullptr on failure (logged).
+[[nodiscard]] auto OpenStillDecoder(const AVCodecParameters *codecpar)
+    -> std::unique_ptr<AVCodecContext, FreeAVCodecContext> {
     // Checked here too: not every decoder applies max_pixels before its first allocation.
     if (static_cast<int64_t>(codecpar->width) * codecpar->height > IMAGE_DECODE_PIXELS_MAX) {
         esyslog("vaapivideo/image: %dx%d picture over the size limit", codecpar->width, codecpar->height);
@@ -140,7 +145,7 @@ extern "C" auto InterruptStillLoad(void *opaque) -> int {
         esyslog("vaapivideo/image: no software decoder for %s", avcodec_get_name(codecpar->codec_id));
         return nullptr;
     }
-    const std::unique_ptr<AVCodecContext, FreeAVCodecContext> ctx{avcodec_alloc_context3(codec)};
+    std::unique_ptr<AVCodecContext, FreeAVCodecContext> ctx{avcodec_alloc_context3(codec)};
     if (!ctx) [[unlikely]] {
         esyslog("vaapivideo/image: avcodec_alloc_context3 failed");
         return nullptr;
@@ -150,11 +155,22 @@ extern "C" auto InterruptStillLoad(void *opaque) -> int {
         return nullptr;
     }
     ctx->max_pixels = IMAGE_DECODE_PIXELS_MAX;
-    ctx->thread_count = 0; // auto: a large JPEG or AVIF decodes in slices or tiles
+    ctx->thread_count = 0; // auto: a large JPEG or AVIF decodes in slices or tiles, a grid's tiles in parallel
     if (const int ret = avcodec_open2(ctx.get(), codec, nullptr); ret < 0) {
         esyslog("vaapivideo/image: avcodec_open2(%s) failed: %s", codec->name, AvErr(ret).data());
         return nullptr;
     }
+    return ctx;
+}
+
+/// Decode the single picture in @p packet; nullptr on failure (logged).
+[[nodiscard]] auto DecodePicture(const AVCodecParameters *codecpar, const AVPacket *packet)
+    -> std::unique_ptr<AVFrame, FreeAVFrame> {
+    const auto ctx = OpenStillDecoder(codecpar);
+    if (!ctx) {
+        return nullptr;
+    }
+    const AVCodec *codec = ctx->codec;
     if (const int ret = avcodec_send_packet(ctx.get(), packet); ret < 0) {
         esyslog("vaapivideo/image: failed to decode %s: %s", codec->name, AvErr(ret).data());
         return nullptr;
@@ -517,6 +533,279 @@ auto FillPlane16(uint8_t *plane, int linesize, int rows, uint16_t sample) -> voi
     }
 }
 
+// ============================================================================
+// === TILE GRIDS ===
+// ============================================================================
+
+/// A tile grid: the stream group that holds the tiles and its layout.
+struct TileGrid {
+    const AVStreamGroup *group{nullptr};          ///< The tiles are its streams
+    const AVStreamGroupTileGrid *layout{nullptr}; ///< Placement of the tiles; nullptr = no grid
+};
+
+/// The tile grid a HEIF or AVIF file presents as its primary picture (phone cameras store 512x512 tiles); no
+/// layout for a single coded picture.
+[[nodiscard]] auto FindTileGrid(const AVFormatContext *formatCtx) noexcept -> TileGrid {
+    for (unsigned i = 0; i < formatCtx->nb_stream_groups; ++i) {
+        const AVStreamGroup *group = formatCtx->stream_groups[i];
+        if (group->type != AV_STREAM_GROUP_PARAMS_TILE_GRID || (group->disposition & AV_DISPOSITION_DEFAULT) == 0 ||
+            group->nb_streams == 0) {
+            continue;
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access) -- C-API: AVStreamGroup.params, tagged by type
+        const AVStreamGroupTileGrid *layout = group->params.tile_grid;
+        if (layout != nullptr && layout->nb_tiles > 0) {
+            return {.group = group, .layout = layout};
+        }
+    }
+    return {};
+}
+
+/// Read the packet of each coded tile of @p grid into @p packets, indexed like the group's streams (a tile placed
+/// twice is one stream); false if the file ends first (logged).
+[[nodiscard]] auto ReadTilePackets(AVFormatContext *formatCtx, const TileGrid &grid,
+                                   std::vector<std::unique_ptr<AVPacket, FreeAVPacket>> &packets,
+                                   const std::string &path) -> bool {
+    const AVStreamGroupTileGrid &layout = *grid.layout;
+    std::vector<size_t> tileOfStream(formatCtx->nb_streams, packets.size()); // packets.size() = not a tile
+    for (unsigned i = 0; i < layout.nb_tiles; ++i) {
+        const unsigned idx = layout.offsets[i].idx;
+        if (idx >= grid.group->nb_streams) [[unlikely]] {
+            esyslog("vaapivideo/image: cannot show '%s' -- broken tile grid", path.c_str());
+            return false;
+        }
+        tileOfStream.at(static_cast<size_t>(grid.group->streams[idx]->index)) = idx;
+    }
+    const std::unique_ptr<AVPacket, FreeAVPacket> packet{av_packet_alloc()};
+    if (!packet) [[unlikely]] {
+        return false;
+    }
+    // One packet per picture; other pictures (thumbnail, alpha, depth) may come first.
+    size_t missing = packets.size();
+    for (unsigned n = 0; missing > 0 && n < formatCtx->nb_streams + IMAGE_READ_PACKET_LIMIT; ++n) {
+        if (const int ret = av_read_frame(formatCtx, packet.get()); ret < 0) {
+            if (ret != AVERROR_EXIT) {
+                esyslog("vaapivideo/image: failed to read '%s': %s", path.c_str(), AvErr(ret).data());
+            }
+            return false;
+        }
+        const auto stream = static_cast<size_t>(packet->stream_index);
+        if (const size_t idx = stream < tileOfStream.size() ? tileOfStream.at(stream) : packets.size();
+            idx < packets.size() && !packets.at(idx)) {
+            packets.at(idx).reset(av_packet_clone(packet.get()));
+            if (!packets.at(idx)) [[unlikely]] {
+                return false;
+            }
+            --missing;
+        }
+        av_packet_unref(packet.get());
+    }
+    if (missing > 0) {
+        esyslog("vaapivideo/image: '%s' lacks %zu of its %zu tiles", path.c_str(), missing, packets.size());
+        return false;
+    }
+    return true;
+}
+
+/// Move every frame @p ctx has ready into @p tiles at the index its pts carries, each charged to @p pixelBudget;
+/// 0 once none is left, else the decode error.
+[[nodiscard]] auto ReceiveTiles(AVCodecContext *ctx, std::vector<std::unique_ptr<AVFrame, FreeAVFrame>> &tiles,
+                                int64_t &pixelBudget) -> int {
+    while (true) {
+        std::unique_ptr<AVFrame, FreeAVFrame> frame{av_frame_alloc()};
+        if (!frame) [[unlikely]] {
+            return AVERROR(ENOMEM);
+        }
+        if (const int ret = avcodec_receive_frame(ctx, frame.get()); ret < 0) {
+            return (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) ? 0 : ret;
+        }
+        if (frame->pts >= 0 && std::cmp_less(frame->pts, tiles.size())) {
+            // Cropped or overlapping tiles can hold far more pixels than the canvas shows.
+            pixelBudget -= static_cast<int64_t>(frame->width) * frame->height;
+            if (pixelBudget < 0) {
+                return AVERROR_INVALIDDATA;
+            }
+            tiles.at(static_cast<size_t>(frame->pts)) = std::move(frame);
+        }
+    }
+}
+
+/// Decode @p packets, one tile each, on one decoder for @p codecpar; frames in packet order, empty on failure
+/// (logged) or once @p abort fires (silent).
+[[nodiscard]] auto DecodeTiles(const AVCodecParameters *codecpar,
+                               std::vector<std::unique_ptr<AVPacket, FreeAVPacket>> &packets, StillLoadAbort &abort)
+    -> std::vector<std::unique_ptr<AVFrame, FreeAVFrame>> {
+    const auto ctx = OpenStillDecoder(codecpar);
+    if (!ctx) {
+        return {};
+    }
+    // Frame threading decodes the tiles in parallel and hands them out late; the pts names each one's tile.
+    std::vector<std::unique_ptr<AVFrame, FreeAVFrame>> tiles(packets.size());
+    int64_t pixelBudget = IMAGE_DECODE_PIXELS_MAX;
+    int ret = 0;
+    for (size_t i = 0; i < packets.size() && ret >= 0; ++i) {
+        // A large grid decodes for seconds: a skip or stop must not wait for all of it.
+        if (InterruptStillLoad(&abort) != 0) {
+            return {};
+        }
+        AVPacket *packet = packets.at(i).get();
+        packet->pts = static_cast<int64_t>(i);
+        packet->dts = AV_NOPTS_VALUE;
+        while ((ret = avcodec_send_packet(ctx.get(), packet)) == AVERROR(EAGAIN)) {
+            if (ret = ReceiveTiles(ctx.get(), tiles, pixelBudget); ret < 0) {
+                break;
+            }
+        }
+        if (ret >= 0) {
+            ret = ReceiveTiles(ctx.get(), tiles, pixelBudget);
+        }
+    }
+    if (ret >= 0) {
+        ret = avcodec_send_packet(ctx.get(), nullptr);
+    }
+    if (ret >= 0) {
+        ret = ReceiveTiles(ctx.get(), tiles, pixelBudget);
+    }
+    if (ret < 0) {
+        esyslog("vaapivideo/image: failed to decode %s tile: %s", ctx->codec->name, AvErr(ret).data());
+        return {};
+    }
+    if (!std::ranges::all_of(tiles, [](const auto &tile) noexcept -> bool { return tile != nullptr; })) {
+        esyslog("vaapivideo/image: failed to decode %s tile: no picture", ctx->codec->name);
+        return {};
+    }
+    return tiles;
+}
+
+/// Copy @p tile into @p canvas with its top-left corner at (@p x, @p y), clipped to the canvas. Both frames have
+/// the format @p desc describes; false if (@p x, @p y) splits its chroma subsampling.
+[[nodiscard]] auto PasteTile(const AVFrame &tile, const AVFrame &canvas, int x, int y, const AVPixFmtDescriptor *desc)
+    -> bool {
+    const int alignX = (1 << desc->log2_chroma_w) - 1;
+    const int alignY = (1 << desc->log2_chroma_h) - 1;
+    if ((x & alignX) != 0 || (y & alignY) != 0) {
+        return false;
+    }
+    const int x0 = std::max(x, 0);
+    const int y0 = std::max(y, 0);
+    const int x1 = std::min(av_sat_add32(x, tile.width), canvas.width); // offsets come from the file
+    const int y1 = std::min(av_sat_add32(y, tile.height), canvas.height);
+    if (x0 >= x1 || y0 >= y1) {
+        return true; // outside the presented area
+    }
+    const int planes = av_pix_fmt_count_planes(static_cast<AVPixelFormat>(tile.format));
+    for (int plane = 0; plane < planes; ++plane) {
+        // The first component in the plane gives its sample step and subsampling (NV12 carries U and V together).
+        int component = 0;
+        while (std::cmp_less(component, desc->nb_components) &&
+               std::cmp_not_equal(desc->comp[component].plane, plane)) {
+            ++component;
+        }
+        if (std::cmp_equal(component, desc->nb_components)) [[unlikely]] {
+            return false;
+        }
+        const bool chroma = component == 1 || component == 2;
+        const int shiftX = chroma ? desc->log2_chroma_w : 0;
+        const int shiftY = chroma ? desc->log2_chroma_h : 0;
+        const int step = desc->comp[component].step;
+        const int px0 = x0 >> shiftX;
+        const int py0 = y0 >> shiftY;
+        const int px1 = -((-x1) >> shiftX); // rounded up: an odd edge keeps its last chroma sample
+        const int py1 = -((-y1) >> shiftY);
+        av_image_copy_plane(canvas.data[plane] + (static_cast<ptrdiff_t>(py0) * canvas.linesize[plane]) +
+                                (static_cast<ptrdiff_t>(px0) * step),
+                            canvas.linesize[plane],
+                            tile.data[plane] + (static_cast<ptrdiff_t>(py0 - (y >> shiftY)) * tile.linesize[plane]) +
+                                (static_cast<ptrdiff_t>(px0 - (x >> shiftX)) * step),
+                            tile.linesize[plane], (px1 - px0) * step, py1 - py0);
+    }
+    return true;
+}
+
+/// The picture of @p grid: its tiles decoded and pasted onto the presented area, with the grid's orientation;
+/// nullptr on failure (logged) or once @p abort fires.
+[[nodiscard]] auto ComposeTileGrid(AVFormatContext *formatCtx, const TileGrid &grid, const std::string &path,
+                                   StillLoadAbort &abort) -> std::unique_ptr<AVFrame, FreeAVFrame> {
+    const AVStreamGroupTileGrid &layout = *grid.layout;
+    if (layout.width <= 0 || layout.height <= 0 ||
+        static_cast<int64_t>(layout.width) * layout.height > IMAGE_DECODE_PIXELS_MAX) {
+        esyslog("vaapivideo/image: %dx%d picture over the size limit", layout.width, layout.height);
+        return nullptr;
+    }
+    // One decoder serves every tile, so they must share codec and parameter sets, as cameras write them.
+    const AVCodecParameters *codecpar = grid.group->streams[0]->codecpar;
+    for (unsigned i = 1; i < grid.group->nb_streams; ++i) {
+        const AVCodecParameters *other = grid.group->streams[i]->codecpar;
+        if (other->codec_id != codecpar->codec_id || other->extradata_size != codecpar->extradata_size ||
+            (codecpar->extradata_size > 0 &&
+             std::memcmp(other->extradata, codecpar->extradata, static_cast<size_t>(codecpar->extradata_size)) != 0)) {
+            esyslog("vaapivideo/image: cannot show '%s' -- its tiles differ in codec or parameter sets", path.c_str());
+            return nullptr;
+        }
+    }
+    std::vector<std::unique_ptr<AVPacket, FreeAVPacket>> packets(grid.group->nb_streams);
+    if (!ReadTilePackets(formatCtx, grid, packets, path)) {
+        return nullptr;
+    }
+    const auto tiles = DecodeTiles(codecpar, packets, abort);
+    if (tiles.empty()) {
+        return nullptr;
+    }
+    const auto format = static_cast<AVPixelFormat>(tiles.front()->format);
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
+    if (desc == nullptr ||
+        (desc->flags & (AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL)) != 0 ||
+        !std::ranges::all_of(tiles, [format](const auto &tile) noexcept -> bool { return tile->format == format; }))
+        [[unlikely]] {
+        esyslog("vaapivideo/image: cannot show '%s' -- unusable tile format", path.c_str());
+        return nullptr;
+    }
+
+    std::unique_ptr<AVFrame, FreeAVFrame> canvas{av_frame_alloc()};
+    if (!canvas) [[unlikely]] {
+        return nullptr;
+    }
+    canvas->format = format;
+    canvas->width = layout.width;
+    canvas->height = layout.height;
+    if (const int ret = av_frame_get_buffer(canvas.get(), 0); ret < 0) [[unlikely]] {
+        esyslog("vaapivideo/image: av_frame_get_buffer failed: %s", AvErr(ret).data());
+        return nullptr;
+    }
+    // Color, range and pixel aspect from the first tile; a spot no tile covers stays black.
+    if (const int ret = av_frame_copy_props(canvas.get(), tiles.front().get()); ret < 0) [[unlikely]] {
+        return nullptr;
+    }
+    std::array<ptrdiff_t, 4> linesizes{};
+    std::ranges::copy(canvas->linesize, canvas->linesize + linesizes.size(), linesizes.begin());
+    if (const int ret = av_image_fill_black(canvas->data, linesizes.data(), format, canvas->color_range, canvas->width,
+                                            canvas->height);
+        ret < 0) [[unlikely]] {
+        return nullptr;
+    }
+    for (unsigned i = 0; i < layout.nb_tiles; ++i) {
+        if (!PasteTile(*tiles.at(layout.offsets[i].idx), *canvas,
+                       av_sat_sub32(layout.offsets[i].horizontal, layout.horizontal_offset),
+                       av_sat_sub32(layout.offsets[i].vertical, layout.vertical_offset), desc)) {
+            esyslog("vaapivideo/image: cannot show '%s' -- tile %u off the chroma grid", path.c_str(), i);
+            return nullptr;
+        }
+    }
+    // The grid, not its tiles, carries the rotation (HEIF irot/imir). FFmpeg 7 does not export it.
+#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(61, 9, 100)
+    if (const AVPacketSideData *sd =
+            av_packet_side_data_get(layout.coded_side_data, layout.nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+        sd != nullptr && sd->size > 0) {
+        av_frame_remove_side_data(canvas.get(), AV_FRAME_DATA_DISPLAYMATRIX);
+        if (const AVFrameSideData *copy = av_frame_new_side_data(canvas.get(), AV_FRAME_DATA_DISPLAYMATRIX, sd->size);
+            copy != nullptr) {
+            std::memcpy(copy->data, sd->data, sd->size);
+        }
+    }
+#endif
+    return canvas;
+}
+
 } // namespace
 
 // ============================================================================
@@ -601,6 +890,15 @@ auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, cons
                           const std::atomic<bool> *interrupt) -> std::shared_ptr<const StillImage> {
     const std::string path{uri};
     StillLoadAbort abort{.interrupt = interrupt, .stop = stop};
+    const auto slash = uri.find_last_of('/');
+    const std::string_view label = slash == std::string_view::npos ? uri : uri.substr(slash + 1);
+    if (const TileGrid grid = FindTileGrid(formatCtx); grid.layout != nullptr) {
+        const auto frame = ComposeTileGrid(formatCtx, grid, path, abort);
+        if (!frame || InterruptStillLoad(&abort) != 0) {
+            return nullptr;
+        }
+        return BuildMaster(frame.get(), grid.group->streams[0]->codecpar, label);
+    }
     const int index = av_find_best_stream(formatCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (index < 0) {
         esyslog("vaapivideo/image: no picture in '%s'", path.c_str());
@@ -636,8 +934,7 @@ auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, cons
     if (!frame || InterruptStillLoad(&abort) != 0) {
         return nullptr;
     }
-    const auto slash = uri.find_last_of('/');
-    return BuildMaster(frame.get(), codecpar, slash == std::string_view::npos ? uri : uri.substr(slash + 1));
+    return BuildMaster(frame.get(), codecpar, label);
 }
 
 auto RenderStillCanvas(const StillImage *image, const StillCanvasSpec &spec) -> std::unique_ptr<AVFrame, FreeAVFrame> {

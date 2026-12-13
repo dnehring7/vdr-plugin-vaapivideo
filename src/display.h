@@ -173,6 +173,11 @@ class cVaapiDisplay : public cThread {
     [[nodiscard]] auto HasFrameInFlight() const noexcept -> bool {
         return frameInFlight.load(std::memory_order_acquire);
     }
+    /// True from RequestDisplayMode() until the display thread has serviced it. Meanwhile the queue is dropped
+    /// and SubmitFrame() refuses frames, so the decoder holds them.
+    [[nodiscard]] auto IsModeChangePending() const noexcept -> bool {
+        return modeRequestPending.load(std::memory_order_acquire) || modesetActive.load(std::memory_order_acquire);
+    }
     /// Reference the latest committed video picture for the Hyperion client; `frame` stays null while the serial is
     /// still @p lastSerial. No download and no log, unlike GrabDisplayedFrame(), so polling is cheap. A picture kept
     /// up over a stream switch, a notice or black frame, a modeset and an off-screen window count as no video.

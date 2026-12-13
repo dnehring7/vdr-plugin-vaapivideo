@@ -203,7 +203,12 @@ In steady replay it sits near that cap, so a VPP stall up to ~1.3 s drains the
 reserve instead of the screen. It is the only cushion in synced play: the
 display prerender (below) holds at most one frame. The total depth is published as `publishedDecodedReserveSize` (read via
 `GetDecodedReserveSize()`) so both the decode thread's own backpressure and the
-mediaplayer's demux throttle gate on the *whole* reserve, not one stage.
+mediaplayer's demux throttle gate on the *whole* reserve, not one stage. The decode
+thread adds each batch as it hands it off, so the cap holds while the present thread
+sits in a VSync wait. The present thread republishes the total after every drained
+frame, not only per iteration: without a clock one drain runs a whole reserve out at
+VSync pace, and a total that stale would hold the decode thread back and make the
+EOS drain look stalled.
 
 ### Generation epochs
 
@@ -490,6 +495,7 @@ runaway guard: if jitterBuf > RESERVE_CAPACITY, drop oldest down to cap
 DropStaleJitterFrames(): bulk-drop heads more than HARD_THRESHOLD behind clock (not paused, not in trick)
 loop:
   if devicePaused and not head.stillPicture:    break                     // Freeze: hold, clock pinned
+  if display mode change pending:               break                     // display refuses frames meanwhile
   if trick || freerun || pendingDrops || !ap:   SyncAndSubmitFrame(head)  // due-gate bypassed
   if stillPicture:                              SyncAndSubmitFrame(head)  // submitted unsynced anyway
   clock = GetClock()
@@ -554,6 +560,12 @@ lifts the hold and the pin together. `devicePaused` is the presentation hold,
 not VDR's paused flag: VDR starts slow motion from a pause without `Play()`
 (`TrickSpeed()` lifts the hold) and pauses it again with a bare `Freeze()`,
 which must stop the picture — trick play included.
+
+A display mode change holds the drain the same way: from the request until the
+modeset is done (~250 ms) the display drops its queue and refuses frames. Submitted
+anyway, a clock-less stream (a video-only file) would lose them at decode speed and
+play fast; with a clock, the held heads that fell behind meet the due-gate. The
+decode thread waits too, as the display rejects frames sized for the outgoing mode.
 
 **Release into an empty queue only.** The display queue is past every sync
 decision and drains at the arrival rate, so extra depth would stay as lag

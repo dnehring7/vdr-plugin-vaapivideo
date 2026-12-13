@@ -45,6 +45,10 @@ auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool {
 }
 
 auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::* {
+    // MPEG-2 4:2:2 (XDCAM HD422, IMX): VA-API has no profile for it and FFmpeg offers no hwaccel for 4:2:2 chroma.
+    if (info.codecId == AV_CODEC_ID_MPEG2VIDEO && (info.mpeg2Chroma422 || info.profile == AV_PROFILE_MPEG2_422)) {
+        return nullptr;
+    }
     for (const auto &row : STREAM_VIDEO_BACKEND_TABLE) {
         if (row.codecId != info.codecId) {
             continue;
@@ -765,7 +769,7 @@ class BitReader {
 
 /// Parse the MPEG-2 sequence_header (ISO 13818-2 sec.6.2.2.1) for coded size and the following
 /// sequence_extension (0xB5) for progressive_sequence, the authoritative interlace verdict (see
-/// ShouldDeinterlaceFrame). Profile/level unused: DVB main profile is always 8-bit 4:2:0.
+/// ShouldDeinterlaceFrame), and chroma_format: 4:2:2 (contribution feeds) has no VA-API decode.
 [[nodiscard]] auto ParseMpeg2SequenceHeader(std::span<const uint8_t> data) noexcept -> VideoStreamInfo {
     VideoStreamInfo info;
     info.codecId = AV_CODEC_ID_MPEG2VIDEO;
@@ -810,6 +814,7 @@ class BitReader {
         if (p[headerPos] == 0xB5 && (p[headerPos + 1] >> 4) == 0x1) {
             info.hasStreamInterlaceInfo = true;
             info.streamInterlaced = (p[headerPos + 2] & 0x08) == 0;
+            info.mpeg2Chroma422 = (p[headerPos + 2] & 0x06) == 0x04; // chroma_format 2
         } else if (p[headerPos] != 0xB5) {
             info.hasStreamInterlaceInfo = true; // MPEG-1: no sequence_extension -> progressive
         }

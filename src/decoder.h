@@ -477,6 +477,7 @@ class cVaapiDecoder : public cThread {
     /// PTS of the last frame fed to the chain (codecMutex); plus one frame period, it labels a NOPTS frame. NOPTS
     /// after every codec flush.
     int64_t lastDecodedPts{AV_NOPTS_VALUE};
+    bool streamHasPts{false};     ///< A frame of the open stream carried its own PTS (codecMutex); false = DTS only
     bool streamInterlaced{false}; ///< Positive sequence-level hint; forces deinterlace at graph build.
 
     // --- Container hints ---
@@ -625,7 +626,8 @@ class cVaapiDecoder : public cThread {
     /// SyncAndSubmitFrame() call.
     int pendingDrops{};
     /// Cross-thread snapshot of the decoded reserve (jitterBuf + handoffQueue). Written by the present thread each
-    /// iteration (the decode thread adds an EOS-drain tail); read by the decode-thread backpressure and the device.
+    /// iteration and drained frame, and added to by the decode thread per batch; read by the decode-thread
+    /// backpressure and the device.
     std::atomic<size_t> publishedDecodedReserveSize{0};
     /// Presentation thread only. One-shot fast-start hint: the converged smoothedDelta carried across a FlushForSeek(),
     /// used as catch-up exit target and EMA seed, so playback resumes at the steady-state offset without the warmup.

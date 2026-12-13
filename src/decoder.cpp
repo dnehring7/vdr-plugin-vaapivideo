@@ -471,6 +471,7 @@ namespace {
         RecreateParser();
     }
     firstAuPending = true;
+    streamHasPts = false;
     resyncDropsLeft = 0;
 
     if (codecCtx && currentCodecId == info.codecId && !forceCodecReopen &&
@@ -1157,6 +1158,12 @@ auto cVaapiDecoder::Action() -> void {
                 break;
             }
 
+            // Mode change: the display rejects frames sized for the outgoing mode; wait for the new geometry.
+            if (display && display->IsModeChangePending()) [[unlikely]] {
+                packetCondition.TimedWait(packetMutex, 5);
+                continue;
+            }
+
             if (!packetQueue.empty()) {
                 packetGeneration = packetQueueGeneration.load(std::memory_order_relaxed);
                 queuedPacket.reset(packetQueue.front());
@@ -1260,8 +1267,7 @@ auto cVaapiDecoder::Action() -> void {
             // let the handoff pass the cap, so memory stays bounded.
             if (handoffQueue.size() > DECODER_RESERVE_CAPACITY) [[unlikely]] {
                 const size_t dropCount = handoffQueue.size() - DECODER_RESERVE_CAPACITY;
-                // Worst case for the EOS bridge below: assume the drops reach the just-pushed frames (unreachable in
-                // the EOS drain, which keeps the reserve below the cap).
+                // Worst case for the count below: assume the drops reach the just-pushed frames.
                 retainedNewFrames = (dropCount >= retainedNewFrames) ? 0 : retainedNewFrames - dropCount;
                 for (size_t i = 0; i < dropCount; ++i) {
                     handoffQueue.pop_front();
@@ -1274,10 +1280,9 @@ auto cVaapiDecoder::Action() -> void {
                     jitterOverflowLogGate.Set();
                 }
             }
-            // EOS-drain bridge: codecDrainActive clears below, but the present thread republishes the reserve total
-            // only next iteration, so an EOS poll in that gap could read a premature 0 and tear down before these
-            // frames show. Count them now (under handoffMutex, serialized with that store; an over-count is safe).
-            if (drainedCodecAtEof && retainedNewFrames > 0) {
+            // Count the batch now (under handoffMutex; an over-count is safe): the present thread may sit in a VSync
+            // wait, and neither backpressure nor an EOS poll may read its stale total.
+            if (retainedNewFrames > 0) {
                 publishedDecodedReserveSize.fetch_add(retainedNewFrames, std::memory_order_relaxed);
             }
             handoffCondition.Broadcast();
@@ -1474,6 +1479,12 @@ auto cVaapiDecoder::PresentAction() -> void {
                 lastDrainMs = 0;
                 break;
             }
+            // Mode change (~250 ms): the display refuses frames. Hold them, or a clock-less stream (video only)
+            // loses them at decode speed and runs fast; with a clock the due-gate drops the late ones.
+            if (display && display->IsModeChangePending()) [[unlikely]] {
+                lastDrainMs = 0;
+                break;
+            }
             const bool consumingDrop = pendingDrops > 0;
             const bool canFreerun = freerunFrames.load(std::memory_order_relaxed) > 0;
 
@@ -1566,6 +1577,14 @@ auto cVaapiDecoder::PresentAction() -> void {
             auto drainFrame = std::move(jitterBuf.front());
             jitterBuf.pop_front();
             (void)SyncAndSubmitFrame(std::move(drainFrame));
+            // Republish per frame, after the submit (no premature 0 for an EOS poll): without a clock one drain runs
+            // a whole reserve out at VSync pace, and a stale total would block backpressure and stall the EOS drain.
+            // The last frame is published at the end of the iteration.
+            if (!jitterBuf.empty()) {
+                const cMutexLock hl(&handoffMutex);
+                publishedDecodedReserveSize.store(jitterBuf.size() + handoffQueue.size(), std::memory_order_relaxed);
+                handoffNotFull.Broadcast();
+            }
         }
 
         // Sleep until the head is due or a handoff/control change wakes us (both broadcast handoffCondition, so the
@@ -1577,6 +1596,9 @@ auto cVaapiDecoder::PresentAction() -> void {
             // Freeze() pins GetClock() and the drain holds, so the clock path below would clamp waitMs to 1 and wake
             // at ~1 kHz for the whole pause; SetDevicePaused(false) wakes us anyway.
             waitMs = DECODER_IDLE_WAIT_MS;
+        } else if (!jitterBuf.empty() && display && display->IsModeChangePending()) {
+            // The modeset's end broadcasts nothing: poll, so the first frame on the new mode is not late.
+            waitMs = 5;
         } else if (!jitterBuf.empty()) {
             const bool consumingDrop = pendingDrops > 0;
             const bool canFreerun = freerunFrames.load(std::memory_order_relaxed) > 0;
@@ -2255,6 +2277,14 @@ auto cVaapiDecoder::DrainCodecAtEos(std::vector<std::unique_ptr<VaapiFrame>> &ou
 }
 
 auto cVaapiDecoder::FillMissingFramePts(AVFrame *frame) noexcept -> void {
+    // A stream that never carries a PTS (a raw H.265 file, numbered in decode order by the mediaplayer): FFmpeg's
+    // best-effort stamp follows those DTS through the reorder, one frame period apart. Streams with stamps keep
+    // the chain below for the odd frame without one.
+    if (frame->pts != AV_NOPTS_VALUE) {
+        streamHasPts = true;
+    } else if (!streamHasPts) {
+        frame->pts = frame->best_effort_timestamp;
+    }
     // The deinterlacers do arithmetic on NOPTS, turning neighboring stamps into garbage the presenter
     // drops as stale. Frames leave the codec in presentation order: previous label + one frame period.
     if (frame->pts == AV_NOPTS_VALUE && lastDecodedPts != AV_NOPTS_VALUE) {

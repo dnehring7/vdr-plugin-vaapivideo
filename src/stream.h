@@ -53,8 +53,8 @@ enum class BitDepth : uint8_t {
 /// Video elementary stream descriptor: everything the decoder needs to select a
 /// backend and configure the filter chain. Filled by ProbeVideoSps() (PES path) or
 /// from AVCodecParameters (mediaplayer). Numeric fields default to unknown/unspecified;
-/// hasSps tells a partial guess from authoritative values. Chroma subsampling is not
-/// tracked: the whole pipeline (VA surfaces, scale_vaapi, DRM scanout) is 4:2:0 only.
+/// hasSps tells a partial guess from authoritative values. Chroma subsampling is tracked
+/// only where it picks the backend: the VA-API pipeline is 4:2:0 only.
 struct VideoStreamInfo {
     // --- Codec and coded format ---
     BitDepth bitDepth{BitDepth::k8};     ///< Luma bit-depth (drives backend selection)
@@ -65,6 +65,7 @@ struct VideoStreamInfo {
     int extradataSize{0};                ///< Byte length of @c extradata
     bool hasSps{false};              ///< True iff authoritative: in-band parameter set parsed, or container-supplied
     int level{0};                    ///< Codec level (level_idc or general_level_idc)
+    bool mpeg2Chroma422{false};      ///< MPEG-2 with 4:2:2 chroma (422 or High profile): software decode only
     int profile{AV_PROFILE_UNKNOWN}; ///< Codec profile, such as AV_PROFILE_HEVC_MAIN_10
 
     // --- Frame rate, scan and 3D ---
