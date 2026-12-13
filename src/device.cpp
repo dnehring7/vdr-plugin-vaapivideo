@@ -1904,10 +1904,7 @@ auto cVaapiDevice::ResetDisplayModeToDefault() -> void {
     lastRequest = {};
     lastModeChangeMs = 0; // an explicit stop must not be swallowed by the rate limit
     // Ungated: RequestDisplayMode() ignores a repeat of the latest request, so this is free and overrides a
-    // still-queued one. Worded apart from RestoreDefaultModeLocked()'s log (the automatic policy edge): this
-    // is an explicit reset (setup change, mediaplayer teardown).
-    dsyslog("vaapivideo/device: display mode reset -- requesting default %ux%u@%.3fHz", defaultMode.hdisplay,
-            defaultMode.vdisplay, static_cast<double>(ModeRefreshMilliHz(defaultMode)) / 1000.0);
+    // still-queued one. Unlogged: it runs for every mediaplayer entry, and a real change logs "mode changed to".
     display->RequestDisplayMode(defaultMode);
 }
 
@@ -2480,7 +2477,7 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
             tsyslog("vaapivideo/device: trace +%lldms audio codec %s opened (%s, %s), first decodable pts=%lld",
                     static_cast<long long>(traceMs), avcodec_get_name(detectedCodec),
                     audioProcessor->IsPassthrough() ? "passthrough" : "PCM",
-                    chainedFastConfirm ? "chained 1-PES confirm" : "2-of-2 confirm", static_cast<long long>(firstPts));
+                    chainedFastConfirm ? "chained 1-PES" : "2-of-2", static_cast<long long>(firstPts));
         }
 
         // As in HandleAudioTrackChange(): re-arm freerun, so a cold-VPP stall (GPU firmware load on first use)
@@ -2623,13 +2620,12 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
         dsyslog("vaapivideo/device: video codec %s confirmed (%s)", avcodec_get_name(detectedCodec),
                 isLive ? "live" : "replay");
         if (const int64_t traceMs = startTrace.Fire(TRACE_VIDEO_CODEC); traceMs >= 0) [[unlikely]] {
-            // MPEG-2's sequence header carries no profile, so it stays AV_PROFILE_UNKNOWN (-99): print "?".
-            const std::string profileText =
-                streamInfo.profile < 0 ? std::string{"?"} : std::format("{}", streamInfo.profile);
+            // Named as the decoder's first-frame line names it; MPEG-2's sequence header carries no profile.
+            const char *profileName = avcodec_profile_name(detectedCodec, streamInfo.profile);
             tsyslog("vaapivideo/device: trace +%lldms video codec %s opened (profile=%s, %d-bit%s), first fed pts=%lld",
-                    static_cast<long long>(traceMs), avcodec_get_name(detectedCodec), profileText.c_str(),
-                    streamInfo.bitDepth == BitDepth::k10 ? 10 : 8, streamInfo.streamInterlaced ? ", interlaced" : "",
-                    static_cast<long long>(pes.pts));
+                    static_cast<long long>(traceMs), avcodec_get_name(detectedCodec),
+                    profileName != nullptr ? profileName : "unknown", streamInfo.bitDepth == BitDepth::k10 ? 10 : 8,
+                    streamInfo.streamInterlaced ? ", interlaced" : "", static_cast<long long>(pes.pts));
         }
     }
 
@@ -3536,7 +3532,7 @@ auto cVaapiDevice::HandleAudioTrackChange(const char *reason, bool enteringDolby
 
     // In mediaplayer mode cVaapiPlayer::SetAudioTrack owns audio; this PES reset would only fight it.
     if (mediaPlayerAudioActive.load(std::memory_order_acquire)) {
-        dsyslog("vaapivideo/device: %s ignored -- media-player audio is player-driven", reason);
+        dsyslog("vaapivideo/device: %s ignored -- the mediaplayer drives its own audio", reason);
         return;
     }
 
@@ -3608,10 +3604,20 @@ auto cVaapiDevice::HandleAudioTrackChange(const char *reason, bool enteringDolby
     }
     const char *const event = inSession ? "switched to" : "selected";
 
-    if (track != nullptr) {
-        isyslog("vaapivideo/device: %s %s %s track %d (lang=%s, desc=%s, PID=%u)", reason, event, kind,
-                static_cast<int>(type), (track->language[0] != '\0') ? track->language : "?",
-                (track->description[0] != '\0') ? track->description : "?", pid);
+    if (track != nullptr && pid == 0) {
+        // VDR's interim id-less slot (see above): the hook with the real PID follows once the PMT is in.
+        dsyslog("vaapivideo/device: %s %s %s track %d (no PID yet)", reason, event, kind, static_cast<int>(type));
+    } else if (track != nullptr) {
+        // Only the fields the channel carries: most have no description, some no language.
+        std::string detail = std::format("PID={}", pid);
+        if (track->description[0] != '\0') {
+            detail.insert(0, std::format("desc='{}', ", track->description));
+        }
+        if (track->language[0] != '\0') {
+            detail.insert(0, std::format("lang={}, ", track->language));
+        }
+        isyslog("vaapivideo/device: %s %s %s track %d (%s)", reason, event, kind, static_cast<int>(type),
+                detail.c_str());
     } else {
         // No or several populated dolby slots: the codec log on the next packet names it.
         isyslog("vaapivideo/device: %s %s %s %s track (codec re-detect on next packet)", reason, event,
@@ -4020,8 +4026,8 @@ auto cVaapiDevice::SubmitBlackFrame(std::string_view centerText) -> bool {
     while (!logCaption.empty() && logCaption.back() == ' ') {
         logCaption.pop_back();
     }
-    dsyslog("vaapivideo/device: black frame %dx%d caption=\"%s\" -> queued=%s", w, h,
-            logCaption.empty() ? "(none)" : logCaption.c_str(), queued ? "yes" : "no");
+    const std::string captionLabel = logCaption.empty() ? std::string{} : std::format(" caption='{}'", logCaption);
+    dsyslog("vaapivideo/device: black frame %dx%d%s %s", w, h, captionLabel.c_str(), queued ? "queued" : "not queued");
     return queued;
 }
 
@@ -4168,8 +4174,9 @@ auto cVaapiDevice::RepaintHeldStill() -> void {
     const bool queued = SubmitSoftwareFrame(canvas.get(), hdrOutput ? image->hdr : HdrStreamInfo{});
     // A failed submit stays dirty, so the next tick retries it.
     stillGeneration.store(queued ? generation : DEVICE_STILL_GENERATION_DIRTY, std::memory_order_release);
-    dsyslog("vaapivideo/device: still %dx%d%s%s -> queued=%s", w, h, image != nullptr ? "" : " (no picture)",
-            hdrOutput ? (image->hdr.kind == StreamHdrKind::Hlg ? " HLG" : " PQ") : "", queued ? "yes" : "no");
+    dsyslog("vaapivideo/device: still %dx%d%s%s %s", w, h, image != nullptr ? "" : " (caption only)",
+            hdrOutput ? (image->hdr.kind == StreamHdrKind::Hlg ? " HLG" : " PQ") : "",
+            queued ? "queued" : "not queued -- retried on the next tick");
     return queued;
 }
 

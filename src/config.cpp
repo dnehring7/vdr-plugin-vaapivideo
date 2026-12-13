@@ -411,7 +411,7 @@ auto RejectValue(const char *key, const char *value, std::string_view why) -> vo
     return out;
 }
 
-/// Parse "<positionMs> <escaped uri>", as FormatBookmarkValue() writes it.
+/// Parse "<positionMs> <escaped uri>", as FormatBookmarkValue() writes it; position 0 is no bookmark.
 [[nodiscard]] auto ParseBookmarkValue(std::string_view value) -> std::optional<MediaBookmark> {
     const auto space = value.find(' ');
     if (space == std::string_view::npos) [[unlikely]] {
@@ -419,7 +419,7 @@ auto RejectValue(const char *key, const char *value, std::string_view why) -> vo
     }
     const auto position = ParseWholeInt(std::string{value.substr(0, space)}.c_str());
     auto uri = UnescapeBookmarkUri(value.substr(space + 1));
-    if (!position || *position < 0 || !uri || uri->empty()) [[unlikely]] {
+    if (!position || *position <= 0 || !uri || uri->empty()) [[unlikely]] {
         return std::nullopt;
     }
     return MediaBookmark{.positionMs = *position, .uri = std::move(*uri)};
@@ -588,7 +588,7 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
             if (auto bm = ParseBookmarkValue(value)) {
                 bookmarks.at(static_cast<size_t>(slot)) = std::move(*bm);
             } else {
-                RejectValue(name, value, "is not '<positionMs> <uri>'");
+                RejectValue(name, value, "is not '<positionMs> <uri>' with a position above 0");
             }
             return true;
         }

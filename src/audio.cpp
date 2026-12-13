@@ -1246,11 +1246,11 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
     if (foundValidEld) {
         std::string rates;
         for (const int hz : sinkCaps.pcmRates) {
-            rates += std::format("{}{}", rates.empty() ? "" : ",", hz);
+            rates += std::format("{}{}Hz", rates.empty() ? "" : ",", hz);
         }
-        dsyslog("vaapivideo/audio: sink PCM caps: maxCh=%u rates=[%s] speakers=[%s] (0x%02x)", sinkCaps.pcmMaxChannels,
-                rates.empty() ? "48000(default)" : rates.c_str(), FormatSpeakerAlloc(sinkCaps.speakerAlloc).c_str(),
-                sinkCaps.speakerAlloc);
+        dsyslog("vaapivideo/audio: sink PCM capabilities: maxCh=%u rates=[%s] speakers=[%s] (0x%02x)",
+                sinkCaps.pcmMaxChannels, rates.empty() ? "48000Hz (default)" : rates.c_str(),
+                FormatSpeakerAlloc(sinkCaps.speakerAlloc).c_str(), sinkCaps.speakerAlloc);
     } else {
         // Don't cache the miss: an all-zero/absent ELD often means the receiver is off or asleep, and becomes valid
         // after a wake/hotplug. Re-probing on the next call lets multichannel light up without a VDR restart.
@@ -1957,7 +1957,7 @@ auto cAudioProcessor::CloseDecoder() -> void {
                                                 frameFmt, frame->sample_rate, 0, nullptr);
 
             if (ret < 0 || !swrCtx || swr_init(swrCtx) < 0) {
-                esyslog("vaapivideo/audio: swr_alloc_set_opts2 failed for %s %dch %dHz -> S16 %uch %dHz",
+                esyslog("vaapivideo/audio: swr_alloc_set_opts2 failed for %s %dch %dHz -> s16 %uch %dHz",
                         av_get_sample_fmt_name(frameFmt), frameCh, frame->sample_rate, outCh, outRate);
                 ResetResampler();
                 return false;
@@ -1971,7 +1971,7 @@ auto cAudioProcessor::CloseDecoder() -> void {
             swrInRate = frame->sample_rate;
             swrOutChannels = static_cast<int>(outCh);
             swrOutRate = outRate;
-            dsyslog("vaapivideo/audio: initialized swresample for %s %dch %dHz -> S16 %uch %dHz",
+            dsyslog("vaapivideo/audio: initialized swresample for %s %dch %dHz -> s16 %uch %dHz",
                     av_get_sample_fmt_name(frameFmt), frameCh, frame->sample_rate, outCh, outRate);
         }
 
@@ -2169,18 +2169,14 @@ auto cAudioProcessor::OpenDecoder() -> void {
     // Fresh codec era: failure evidence gathered against the previous codec is void.
     cascadeRecoveryCount.store(0, std::memory_order_relaxed);
     codecRedetectRequested.store(false, std::memory_order_relaxed);
-    // nb_channels is 0 until the first frame where the layout rides in the frame header (DVB MP2/AAC): log "?", not
-    // "0ch". Passthrough omits it: the carrier is fixed by stream and sink.
+    // The codec's name, not the decoder's ("mp3", not "mp3float"), as every other line names it. The channel count
+    // only when known: it is 0 until a frame header carries the layout (DVB MP2/AAC), and the swresample line names
+    // it then.
     const bool passthroughOpen = alsaPassthroughActive.load(std::memory_order_relaxed);
     const int openChannels = ctx->ch_layout.nb_channels;
-    std::string channelLabel;
-    if (openChannels > 0) {
-        channelLabel = std::format(" {}ch", openChannels);
-    } else if (!passthroughOpen) {
-        channelLabel = " ?ch";
-    }
-    isyslog("vaapivideo/audio: opened %s @ %dHz%s (%s)", codec->name, ctx->sample_rate, channelLabel.c_str(),
-            passthroughOpen ? "passthrough" : "PCM");
+    const std::string channelLabel = openChannels > 0 ? std::format(" {}ch", openChannels) : std::string{};
+    isyslog("vaapivideo/audio: opened %s @ %dHz%s (%s)", avcodec_get_name(ctx->codec_id), ctx->sample_rate,
+            channelLabel.c_str(), passthroughOpen ? "passthrough" : "PCM");
 }
 
 auto cAudioProcessor::RecreateParser() -> void {

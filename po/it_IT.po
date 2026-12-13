@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.9.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-10 19:19+0100\n"
+"POT-Creation-Date: 2026-12-12 19:54+0100\n"
 "PO-Revision-Date: 2026-10-04 09:40+0200\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Italian <vdr@linuxtv.org>\n"
@@ -195,6 +195,24 @@ msgstr "Eliminazione non riuscita: %s"
 
 msgid "Empty or unreadable playlist"
 msgstr "Playlist vuota o illeggibile"
+
+msgid "Position"
+msgstr "Posizione"
+
+msgid "File"
+msgstr "File"
+
+msgid "Path"
+msgstr "Percorso"
+
+msgid "Bookmarks"
+msgstr "Segnalibri"
+
+msgid "File not found"
+msgstr "File non trovato"
+
+msgid "Button$Bookmarks"
+msgstr "Segnalibri"
 
 #, c-format
 msgid "Resume at %s"

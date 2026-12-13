@@ -56,6 +56,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -102,6 +103,7 @@ extern "C" {
 #pragma GCC diagnostic ignored "-Wvariadic-macros"
 #include <vdr/config.h>
 #include <vdr/device.h>
+#include <vdr/font.h>
 #include <vdr/i18n.h>
 #include <vdr/interface.h>
 #include <vdr/keys.h>
@@ -556,8 +558,7 @@ auto PersistBookmark(const MediaBookmark &bm) -> void {
         if (!bm.uri.empty()) {
             const std::vector<MediaBookmark> list = ReadBookmarksLocked();
             std::vector<MediaBookmark> next = list;
-            // Cursor-only records (position 0) of older versions go too: a slot holds a resume position.
-            std::erase_if(next, [&bm](const MediaBookmark &e) -> bool { return e.uri == bm.uri || e.positionMs <= 0; });
+            std::erase_if(next, [&bm](const MediaBookmark &e) -> bool { return e.uri == bm.uri; });
             if (bm.positionMs > 0) {
                 next.insert(next.begin(), bm);
             }
@@ -3649,6 +3650,26 @@ namespace {
     return cString::sprintf("%ju MB", mib);
 }
 
+/// @p name with control bytes as spaces: a tab in a menu row starts a new column.
+[[nodiscard]] auto PrintableName(std::string name) -> std::string {
+    std::ranges::replace_if(name, [](unsigned char c) -> bool { return c < ' ' || c == 0x7f; }, ' ');
+    return name;
+}
+
+/// @p path relative to @p root ("." for the root); nullopt outside it or without a root. Component-wise, so
+/// /srv/mediafoo is not inside /srv/media; normalized, as a path canonical() failed on may hold ".."
+[[nodiscard]] auto RelativeToRoot(const std::string &path, const std::string &root)
+    -> std::optional<std::filesystem::path> {
+    if (root.empty()) {
+        return std::nullopt;
+    }
+    auto relative = std::filesystem::path(path).lexically_normal().lexically_relative(root);
+    if (relative.empty() || *relative.begin() == "..") {
+        return std::nullopt;
+    }
+    return relative;
+}
+
 // --- Descriptor-relative delete ---
 // By descriptor, never by path: a path is resolved anew on every call, so a component swapped for a symlink or
 // covered by a mount after the listing would steer the delete out of the media root or onto another filesystem.
@@ -3863,17 +3884,8 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
     if (mark.empty() && !bookmarks.empty()) {
         mark = bookmarks.front().uri;
     }
-    if (!mark.empty() && !HasUrlScheme(mark)) {
-        // The folder resolved like currentDir, the name as listed: a symlinked file keeps its own row.
-        std::error_code ec;
-        const std::string parent = NormalizeBookmarkUri(Dirname(mark));
-        if (std::filesystem::is_regular_file(mark, ec) && !ec && std::filesystem::is_directory(parent, ec) && !ec) {
-            LoadDirectory(parent);
-            if (SelectEntryByName(Basename(mark))) {
-                RefreshRowHints();
-                return;
-            }
-        }
+    if (!mark.empty() && ShowFile(mark)) {
+        return;
     }
     LoadDirectory(startDir);
 }
@@ -3883,6 +3895,16 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
 // ============================================================================
 
 [[nodiscard]] auto cVaapiFileBrowser::ProcessKey(eKeys Key) -> eOSState {
+    // Stop leaves the browser (osEnd -> live TV) from any depth, the bookmark list included; kBack only steps back.
+    if ((Key & ~k_Repeat) == kStop) {
+        return osEnd;
+    }
+
+    // Before the browser keys: none may act behind the list or repaint the buttons over it.
+    if (HasSubMenu()) {
+        return ProcessBookmarkListKey(Key);
+    }
+
     // Reap a finished folder delete. While one runs, NeedsFastResponse makes VDR call in every 10 ms, not every
     // second, so the relist follows at once.
     if (auto &job = FolderDeleteJob(); job && job->HasExited()) {
@@ -3901,11 +3923,6 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
         return osBack;
     }
 
-    // Stop leaves the browser outright (osEnd -> live TV) from any depth, where kBack walks up a level.
-    if ((Key & ~k_Repeat) == kStop) {
-        return osEnd;
-    }
-
     // Navigation keys go to the base menu; the switch below sees only what it returned osUnknown for.
     const eOSState state = cOsdMenu::ProcessKey(Key);
     if (state != osUnknown) {
@@ -3918,6 +3935,12 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
             // Held key: one prompt per press, never a chain of deletes down the list.
             if ((Key & k_Repeat) == 0) {
                 DeleteSelected();
+            }
+            return osContinue;
+        case kBlue:
+            // Not during a folder delete: only the browser reaps it, never the list (as the button).
+            if ((Key & k_Repeat) == 0 && !bookmarks.empty() && !IsFolderDeleteRunning()) {
+                OpenBookmarkList();
             }
             return osContinue;
         case kOk: {
@@ -3966,6 +3989,57 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
 }
 
 // ============================================================================
+// === BOOKMARK LIST ===
+// ============================================================================
+
+auto cVaapiFileBrowser::OpenBookmarkList() -> void {
+    // Rows return osUser1 on kOk; row i + 1 is bookmarks[i]. Position first, at its pixel width (negative
+    // SetCols()), so a long name cannot push it off screen.
+    std::vector<std::array<std::string, 2>> rows{{tr("Position"), std::format("{} ({})", tr("File"), tr("Path"))}};
+    for (const MediaBookmark &bm : bookmarks) {
+        std::string label = Basename(bm.uri);
+        const std::string folder = Dirname(bm.uri);
+        const auto relative = RelativeToRoot(folder, mediaRoot);
+        if (!relative || *relative != ".") { // nothing for the media root itself
+            label += std::format(" ({})", relative ? relative->string() : folder);
+        }
+        rows.push_back({*FormatHms(bm.positionMs), PrintableName(std::move(label))});
+    }
+    const cFont *font = cFont::GetFont(fontOsd);
+    int positionWidth = 0;
+    for (const auto &[position, label] : rows) {
+        positionWidth = std::max(positionWidth, font->Width(position.c_str()));
+    }
+    auto *list = new cOsdMenu(*cString::sprintf("%s: %s", tr("Mediaplayer"), tr("Bookmarks")),
+                              -(positionWidth + font->Width("  ")));
+    for (const auto &[position, label] : rows) {
+        auto *item = new cOsdItem(*cString::sprintf("%s\t%s", position.c_str(), label.c_str()), osUser1);
+        item->SetSelectable(list->Count() > 0); // row 0 is the header
+        list->Add(item);
+    }
+    AddSubMenu(list); // takes ownership
+}
+
+[[nodiscard]] auto cVaapiFileBrowser::ProcessBookmarkListKey(eKeys Key) -> eOSState {
+    const int row = SubMenu()->Current() - 1; // before the base closes the list on kBack
+    const eOSState state = cOsdMenu::ProcessKey(Key);
+    if (state != osUser1) {
+        return state == osUnknown ? osContinue : state; // keys the list ignores must not reach the browser
+    }
+    if (row < 0 || static_cast<size_t>(row) >= bookmarks.size()) [[unlikely]] {
+        return osContinue;
+    }
+    const std::string uri = bookmarks.at(static_cast<size_t>(row)).uri;
+    CloseSubMenu(false);
+    if (!ShowFile(uri)) {
+        // Offline media (PruneBookmarks() keeps it) or a file the browser hides; the old listing stays.
+        Display();
+        Skins.Message(mtError, tr("File not found"));
+    }
+    return osContinue;
+}
+
+// ============================================================================
 // === DIRECTORY LISTING ===
 // ============================================================================
 
@@ -3979,29 +4053,25 @@ cVaapiFileBrowser::cVaapiFileBrowser(std::string startDir) : cOsdMenu("") {
     return currentDir + (currentDir.back() == '/' ? "" : "/") + entry.name;
 }
 
-auto cVaapiFileBrowser::LoadDirectory(const std::string &dir) -> void {
+[[nodiscard]] auto cVaapiFileBrowser::ListDirectory(const std::string &dir, std::string_view focus) -> bool {
     // Menu order, as in typical file managers:
     //   [..]            parent (except at "/")
     //   [<dir>]         subdirectories, alphabetical
     //   # <playlist>    .m3u/.m3u8 files, alphabetical
     //   <file>          video, audio and picture files, alphabetical
     // On an opendir failure only [..] remains, so the user can still leave an unreadable directory.
-    entries.clear();
-    Clear();
-
+    // Built aside: a missing focus row must leave the shown listing intact.
     std::error_code ec;
     const auto canonical = std::filesystem::canonical(dir, ec);
-    currentDir = ec ? dir : canonical.string();
-
-    SetTitle(cString::sprintf("%s: %s", tr("Mediaplayer"), currentDir.c_str()));
-
-    if (currentDir != "/") {
-        entries.push_back({.kind = EntryKind::Parent, .name = ".."});
+    std::string listedDir = ec ? dir : canonical.string();
+    std::vector<BrowserEntry> listed;
+    if (listedDir != "/") {
+        listed.push_back({.kind = EntryKind::Parent, .name = ".."});
     }
 
-    DIR *d = ::opendir(currentDir.c_str());
+    DIR *d = ::opendir(listedDir.c_str());
     if (d == nullptr) {
-        esyslog("vaapivideo/mediaplayer: opendir('%s') failed: %s", currentDir.c_str(), std::strerror(errno));
+        esyslog("vaapivideo/mediaplayer: opendir('%s') failed: %s", listedDir.c_str(), std::strerror(errno));
     } else {
         std::vector<BrowserEntry> dirs;
         std::vector<BrowserEntry> files;
@@ -4017,7 +4087,7 @@ auto cVaapiFileBrowser::LoadDirectory(const std::string &dir) -> void {
             if (name.empty() || name.front() == '.') {
                 continue;
             }
-            std::string full = currentDir;
+            std::string full = listedDir;
             if (full.back() != '/') {
                 full += '/';
             }
@@ -4048,10 +4118,10 @@ auto cVaapiFileBrowser::LoadDirectory(const std::string &dir) -> void {
         }
         // readdir returns nullptr at the end (errno untouched, reset before each call) and on error.
         if (errno != 0) {
-            esyslog("vaapivideo/mediaplayer: readdir('%s') failed: %s", currentDir.c_str(), std::strerror(errno));
+            esyslog("vaapivideo/mediaplayer: readdir('%s') failed: %s", listedDir.c_str(), std::strerror(errno));
         }
         if (::closedir(d) != 0) {
-            esyslog("vaapivideo/mediaplayer: closedir('%s') failed: %s", currentDir.c_str(), std::strerror(errno));
+            esyslog("vaapivideo/mediaplayer: closedir('%s') failed: %s", listedDir.c_str(), std::strerror(errno));
         }
 
         std::ranges::sort(dirs, {}, &BrowserEntry::name);
@@ -4059,39 +4129,62 @@ auto cVaapiFileBrowser::LoadDirectory(const std::string &dir) -> void {
         std::ranges::sort(files, {}, &BrowserEntry::name);
 
         for (auto &e : dirs) {
-            entries.push_back(std::move(e));
+            listed.push_back(std::move(e));
         }
         for (auto &e : playlists) {
-            entries.push_back(std::move(e));
+            listed.push_back(std::move(e));
         }
         for (auto &e : files) {
-            entries.push_back(std::move(e));
+            listed.push_back(std::move(e));
         }
     }
 
+    // A dot file or an extension the browser does not show has no row.
+    const auto focusRow = std::ranges::find_if(listed, [focus](const BrowserEntry &entry) -> bool {
+        return !focus.empty() && entry.kind != EntryKind::Parent && entry.kind != EntryKind::Directory &&
+               entry.name == focus;
+    });
+    if (!focus.empty() && focusRow == listed.end()) {
+        return false;
+    }
+    const int focusIndex = focusRow == listed.end() ? -1 : static_cast<int>(focusRow - listed.begin());
+
+    Clear();
+    currentDir = std::move(listedDir);
+    entries = std::move(listed);
+    SetTitle(cString::sprintf("%s: %s", tr("Mediaplayer"), currentDir.c_str()));
     for (const auto &entry : entries) {
+        const std::string name = PrintableName(entry.name);
         cString label;
         switch (entry.kind) {
             case EntryKind::Parent:
                 label = cString::sprintf("[..]");
                 break;
             case EntryKind::Directory:
-                label = cString::sprintf("[%s]", entry.name.c_str());
+                label = cString::sprintf("[%s]", name.c_str());
                 break;
             case EntryKind::Playlist:
-                label = cString::sprintf("# %s", entry.name.c_str());
+                label = cString::sprintf("# %s", name.c_str());
                 break;
             case EntryKind::Video:
             case EntryKind::Audio:
             case EntryKind::Picture:
                 // Inline, not a \t column: without SetCols the skin draws only the first tab column.
-                label = cString::sprintf("%s  (%s)", entry.name.c_str(), *FormatSizeMb(entry.size));
+                label = cString::sprintf("%s  (%s)", name.c_str(), *FormatSizeMb(entry.size));
                 break;
         }
         Add(new cOsdItem(label, osUnknown));
     }
+    if (focusIndex >= 0) {
+        SetCurrent(Get(focusIndex)); // before Display(): drawn once, cursor in place
+    }
     Display();
-    RefreshRowHints(); // after Display(): Clear() left no current row, Display() selects the first one
+    RefreshRowHints(); // after Display(), which picks the first row when none is current
+    return true;
+}
+
+auto cVaapiFileBrowser::LoadDirectory(const std::string &dir) -> void {
+    (void)ListDirectory(dir, {}); // cannot fail without a focus
 }
 
 auto cVaapiFileBrowser::ReloadKeepingRow() -> void {
@@ -4128,10 +4221,14 @@ auto cVaapiFileBrowser::ReloadKeepingRow() -> void {
 
 auto cVaapiFileBrowser::RefreshRowHints() -> void {
     // SetHelp() and SetStatus() repaint, so each is skipped while its content is unchanged.
-    const int keys = GetSelectedDeletableEntry() != nullptr ? 1 : 0;
+    constexpr int kDeleteKey = 1;
+    constexpr int kBookmarksKey = 2;
+    const int keys = (GetSelectedDeletableEntry() != nullptr ? kDeleteKey : 0) |
+                     (!bookmarks.empty() && !IsFolderDeleteRunning() ? kBookmarksKey : 0);
     if (keys != helpKeys) {
         helpKeys = keys;
-        SetHelp(nullptr, nullptr, keys != 0 ? trVDR("Button$Delete") : nullptr, nullptr);
+        SetHelp(nullptr, nullptr, (keys & kDeleteKey) != 0 ? trVDR("Button$Delete") : nullptr,
+                (keys & kBookmarksKey) != 0 ? tr("Button$Bookmarks") : nullptr);
     }
     if (const int resumeMs = GetSelectedResumeMs(); resumeMs != statusResumeMs) {
         // Clear before redrawing: LCARS saves the area under a message and restores it on clear, so text over
@@ -4146,16 +4243,13 @@ auto cVaapiFileBrowser::RefreshRowHints() -> void {
     }
 }
 
-auto cVaapiFileBrowser::SelectEntryByName(std::string_view name) -> bool {
-    // entries[] index == menu index (built in Add() order); Display() repaints the highlight.
-    for (size_t i = 0; i < entries.size(); ++i) {
-        if (entries.at(i).name == name) {
-            SetCurrent(Get(static_cast<int>(i)));
-            Display();
-            return true;
-        }
+[[nodiscard]] auto cVaapiFileBrowser::ShowFile(const std::string &uri) -> bool {
+    if (HasUrlScheme(uri)) {
+        return false;
     }
-    return false;
+    // The folder resolved like currentDir, the name as given: a symlinked file keeps its own row.
+    std::error_code ec;
+    return std::filesystem::is_regular_file(uri, ec) && !ec && ListDirectory(Dirname(uri), Basename(uri));
 }
 
 // ============================================================================
@@ -4225,13 +4319,7 @@ auto cVaapiFileBrowser::DeleteSelected() -> void {
 
 [[nodiscard]] auto cVaapiFileBrowser::GetSelectedDeletableEntry() const -> const BrowserEntry * {
     // One at a time: a second delete could reach into the tree being emptied.
-    if (mediaRoot.empty() || IsFolderDeleteRunning()) {
-        return nullptr;
-    }
-    // Component-wise, so /srv/mediafoo is not "inside" /srv/media; lexically_normal() folds any ".." a
-    // non-canonical currentDir (canonical() failed) could carry.
-    const auto relative = std::filesystem::path(currentDir).lexically_normal().lexically_relative(mediaRoot);
-    if (relative.empty() || *relative.begin() == "..") {
+    if (IsFolderDeleteRunning() || !RelativeToRoot(currentDir, mediaRoot)) {
         return nullptr;
     }
     const auto *entry = GetSelectedEntry();

@@ -557,7 +557,10 @@ identically.
   .webp .bmp .gif .tif .tiff`, plus `.avif` and `.jxl` when FFmpeg has a
   software decoder for them) and `.m3u/.m3u8`, but no hidden (dot) entries.
   `OK` on a song or a picture plays the folder's files of that kind, starting
-  at the one under the cursor.
+  at the one under the cursor. `Blue` lists the resume bookmarks (position,
+  file, folder relative to `--media-dir`). For a file the browser lists,
+  `OK` there opens its folder with the cursor on the file; a second `OK`
+  resumes it.
 - **SVDRP** — `PLUG vaapivideo PLAY <uri>` accepts any URI libavformat can
   open: video, music or a picture.
 - **Remote key** — bind `@vaapivideo Down Ok` to a key in `keymacros.conf`,

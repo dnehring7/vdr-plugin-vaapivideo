@@ -838,8 +838,8 @@ class cVaapiFileBrowser final : public cOsdMenu {
     // === cOsdMenu OVERRIDES ===
     // ========================================================================
     /// cOsdMenu hook: kOk enters a directory or starts playback (an audio file or picture with the folder's
-    /// others of its kind), kYellow deletes the file, playlist or folder under the cursor, kBack goes up one
-    /// level, kStop leaves the browser.
+    /// others of its kind), kYellow deletes the file, playlist or folder under the cursor, kBlue lists the
+    /// bookmarks, kBack goes up one level, kStop leaves the browser.
     [[nodiscard]] auto ProcessKey(eKeys Key) -> eOSState override;
 
   private:
@@ -857,11 +857,23 @@ class cVaapiFileBrowser final : public cOsdMenu {
     };
 
     // ========================================================================
+    // === BOOKMARK LIST ===
+    // ========================================================================
+    /// Open the bookmarks (position, file, folder relative to mediaRoot; newest first) as a submenu.
+    auto OpenBookmarkList() -> void;
+    /// Keys while the bookmark list is open (kStop is handled before): kOk shows the file in the browser,
+    /// kBack closes the list.
+    [[nodiscard]] auto ProcessBookmarkListKey(eKeys Key) -> eOSState;
+
+    // ========================================================================
     // === DIRECTORY LISTING ===
     // ========================================================================
     /// Absolute path of @p entry: currentDir joined with its name, or the parent directory for "..".
     [[nodiscard]] auto BuildFullPath(const BrowserEntry &entry) const -> std::string;
-    /// Read @p dir, rebuild @c entries (directories, playlists, media files) and repaint the menu.
+    /// Read @p dir, rebuild @c entries and repaint once, the cursor on the file @p focus if given. False when
+    /// @p focus has no row; the shown listing then stays.
+    [[nodiscard]] auto ListDirectory(const std::string &dir, std::string_view focus) -> bool;
+    /// ListDirectory() without a focus.
     auto LoadDirectory(const std::string &dir) -> void;
     /// Relist currentDir, cursor kept on its row: after a delete the next entry, as in VDR's recordings menu.
     auto ReloadKeepingRow() -> void;
@@ -876,8 +888,9 @@ class cVaapiFileBrowser final : public cOsdMenu {
     /// Show the Yellow "Delete" button only on a deletable row, and the saved position of the file under
     /// the cursor in the status line.
     auto RefreshRowHints() -> void;
-    /// Move the cursor to the entry whose basename matches @p name and redraw; false if none match.
-    [[nodiscard]] auto SelectEntryByName(std::string_view name) -> bool;
+    /// List the folder of the local file @p uri, cursor on it. False, listing unchanged, when the file is
+    /// unreachable or the browser does not list it.
+    [[nodiscard]] auto ShowFile(const std::string &uri) -> bool;
 
     // ========================================================================
     // === DELETE ===
@@ -894,10 +907,10 @@ class cVaapiFileBrowser final : public cOsdMenu {
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    std::vector<MediaBookmark> bookmarks; ///< Snapshot taken at open and after each delete; feeds the status line
+    std::vector<MediaBookmark> bookmarks; ///< Snapshot taken at open and after each delete; status line + list
     std::string currentDir;               ///< Directory being listed; the base for BuildFullPath()
     std::vector<BrowserEntry> entries;    ///< Rows in display order; index matches the cOsdMenu item index
-    int helpKeys{-1};                     ///< Help-button set on screen (-1 = none yet); SetHelp() repaints
+    int helpKeys{-1};                     ///< Buttons on screen: bit 0 Delete, bit 1 Bookmarks (-1 = none yet)
     std::string mediaRoot;                ///< Canonical --media-dir (empty if unresolvable); Delete stays inside it
     int statusResumeMs{0};                ///< Position in the status line (0 = none); SetStatus() repaints
 };

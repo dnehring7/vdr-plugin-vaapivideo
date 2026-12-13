@@ -2087,10 +2087,13 @@ auto cVaapiDecoder::DecodeOnePacket(AVPacket *pkt, std::vector<std::unique_ptr<V
                         fieldPictures                                                  ? " field-coded"
                         : ShouldDeinterlaceFrame(decodedFrame.get(), streamInterlaced) ? " interlaced"
                                                                                        : "");
-                dsyslog("vaapivideo/decoder: colorimetry -- primaries=%d trc=%d space=%d range=%d kind=%s",
-                        static_cast<int>(decodedFrame->color_primaries), static_cast<int>(decodedFrame->color_trc),
-                        static_cast<int>(decodedFrame->colorspace), static_cast<int>(decodedFrame->color_range),
-                        StreamHdrKindName(hdr.kind));
+                // FFmpeg's names (bt709), as the filter chain spells them; nullptr for an out-of-range value.
+                const auto colorName = [](const char *name) -> const char * { return name ? name : "unknown"; };
+                dsyslog("vaapivideo/decoder: colorimetry -- primaries=%s trc=%s space=%s range=%s kind=%s",
+                        colorName(av_color_primaries_name(decodedFrame->color_primaries)),
+                        colorName(av_color_transfer_name(decodedFrame->color_trc)),
+                        colorName(av_color_space_name(decodedFrame->colorspace)),
+                        colorName(av_color_range_name(decodedFrame->color_range)), StreamHdrKindName(hdr.kind));
                 if (hdr.hasMasteringDisplay) {
                     // AVRationals in cd/m^2 (typically over a 10000 denominator).
                     const double maxLuma = hdr.mastering.has_luminance ? av_q2d(hdr.mastering.max_luminance) : 0.0;

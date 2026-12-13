@@ -560,8 +560,8 @@ inline constexpr int CONFIG_BOOKMARK_CAPACITY = 5; ///< Resume bookmarks kept (s
 /// directly only in the single-threaded startup SetupParse(); a teardown on the SVDRP thread races everything
 /// later, so go through the locked accessors in mediaplayer.cpp.
 struct MediaBookmark {
-    int positionMs{0}; ///< Resume position; 0 = start point only (playlist / stream / played to the end)
-    std::string uri;   ///< Origin URI the user selected (file, .m3u path, or URL); empty = unused slot
+    int positionMs{0}; ///< Resume position, > 0 when stored; 0 from BuildBookmark() drops the URI's
+    std::string uri;   ///< Canonical path of the entry that was playing; empty = unused slot
 
     /// Lets a flush tell whether the list changed while it was saving.
     [[nodiscard]] auto operator==(const MediaBookmark &) const -> bool = default;

@@ -251,8 +251,8 @@ class cVaapiDummyOsd : public cOsd {
         return new cVaapiDummyOsd(left, top, level);
     }
 
-    dsyslog("vaapivideo/osd: CreateOsd() fbId=%u %dx%d at (%d,%d) level=%u", osd->GetFramebufferId(), osdWidth,
-            osdHeight, left, top, level);
+    // Size and position follow in display's "OSD show" line, once the skin has drawn.
+    dsyslog("vaapivideo/osd: created fbId=%u level=%u", osd->GetFramebufferId(), level);
     return osd;
 }
 
@@ -452,8 +452,6 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
         esyslog("vaapivideo/osd: failed to allocate the dumb buffer");
         return false;
     }
-
-    dsyslog("vaapivideo/osd: Allocate() %ux%u fbId=%u stride=%u", width_, height_, framebufferId_, stride_);
     return true;
 }
 
