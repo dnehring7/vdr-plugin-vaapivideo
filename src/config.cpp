@@ -247,11 +247,13 @@ namespace {
     };
     const DenoiseMode denoise = denoiseMode.load(std::memory_order_relaxed);
     const SharpenMode sharpen = sharpenMode.load(std::memory_order_relaxed);
-    const std::string postProc = std::format(
-        "deint={} denoise={} sharpen={} scale={}", DeinterlaceModeName(deinterlaceMode.load(std::memory_order_relaxed)),
-        withLevel(DenoiseModeName(denoise), denoise == DenoiseMode::Hw, denoiseLevel),
-        withLevel(SharpenModeName(sharpen), sharpen == SharpenMode::Hw, sharpenLevel),
-        ScaleModeName(scaleMode.load(std::memory_order_relaxed)));
+    const std::string postProc =
+        std::format("deint={} denoise={} deband={} sharpen={} scale={}",
+                    DeinterlaceModeName(deinterlaceMode.load(std::memory_order_relaxed)),
+                    withLevel(DenoiseModeName(denoise), denoise == DenoiseMode::Hw, denoiseLevel),
+                    deband.load(std::memory_order_relaxed) ? "on" : "off",
+                    withLevel(SharpenModeName(sharpen), sharpen == SharpenMode::Hw, sharpenLevel),
+                    ScaleModeName(scaleMode.load(std::memory_order_relaxed)));
     const std::string mark = marks.empty() ? std::string{"none"}
                                            : std::format("{} (latest: {} @ {}ms)", marks.size(), marks.front().uri,
                                                          marks.front().positionMs);
@@ -278,12 +280,13 @@ namespace {
                                          ? std::format("{} ({})", GetHyperionServer(), AmbientDescription(GetAmbient()))
                                          : std::string{"off"};
     return std::format("PCM Latency: {}ms, Passthrough Latency: {}ms, Passthrough: {}, PCM channels: {}, HDR: {}, "
-                       "Clear on channel switch: {}, Quick action: {}, Trace: {}, Post-proc: {}, Mode switch: {}, "
-                       "Zoom levels (0=off): {}, Hyperion: {}, Bookmarks: {}",
+                       "10-bit output: {}, Clear on channel switch: {}, Quick action: {}, Trace: {}, Post-proc: {}, "
+                       "Mode switch: {}, Zoom levels (0=off): {}, Hyperion: {}, Bookmarks: {}",
                        pcmLatency.load(std::memory_order_relaxed), passthroughLatency.load(std::memory_order_relaxed),
                        PassthroughModeName(passthroughMode.load(std::memory_order_relaxed)),
                        PcmChannelModeName(pcmChannelMode.load(std::memory_order_relaxed)),
                        HdrModeName(hdrMode.load(std::memory_order_relaxed)),
+                       DeepColorModeName(deepColor.load(std::memory_order_relaxed)),
                        clearOnChannelSwitch.load(std::memory_order_relaxed) ? "on" : "off",
                        QuickActionName(quickAction.load(std::memory_order_relaxed)),
                        trace.load(std::memory_order_relaxed) ? "on" : "off", postProc, modeSwitch, zoom, ambientLight,
@@ -493,6 +496,10 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         ParseEnumValue("HdrMode", value, hdrMode, CONFIG_HDR_MODE_COUNT);
         return true;
     }
+    if (strcasecmp(name, "DeepColor") == 0) {
+        ParseEnumValue("DeepColor", value, deepColor, CONFIG_DEEP_COLOR_MODE_COUNT);
+        return true;
+    }
     if (strcasecmp(name, "PcmChannelMode") == 0) {
         ParseEnumValue("PcmChannelMode", value, pcmChannelMode, CONFIG_PCM_CHANNEL_MODE_COUNT);
         return true;
@@ -507,6 +514,10 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
     }
     if (strcasecmp(name, "DeinterlaceMode") == 0) {
         ParseEnumValue("DeinterlaceMode", value, deinterlaceMode, CONFIG_DEINTERLACE_MODE_COUNT);
+        return true;
+    }
+    if (strcasecmp(name, "Deband") == 0) {
+        ParseBoolValue("Deband", value, deband);
         return true;
     }
     if (strcasecmp(name, "DenoiseMode") == 0) {

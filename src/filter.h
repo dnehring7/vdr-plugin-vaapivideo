@@ -132,7 +132,8 @@ class cVideoFilterChain {
         uint32_t outputRefreshMilliHz{0};
         uint32_t outputWidth{0}; ///< Target video rect width; VPP output is DAR-fitted for 1:1 KMS scanout
 
-        // --- HDR decisions (resolved by caller before Build) ---
+        // --- Output format decisions (resolved by caller before Build) ---
+        bool deepOutput{false};     ///< SDR as P010 (10-bit output): the VPP passes keep their in-between values
         HdrStreamInfo hdrInfo{};    ///< Picks the PQ or HLG transfer function in the scale_vaapi args
         bool hdrPassthrough{false}; ///< true -> emit P010 + BT.2020 color directives; false -> NV12 BT.709
 
@@ -142,6 +143,7 @@ class cVideoFilterChain {
         unsigned deinterlaceModeMask{};
 
         // --- Post-processing policies (resolved from config by caller) ---
+        bool deband{false};                     ///< Software gradfun before the scale (8-bit sources only)
         DenoiseMode denoise{DenoiseMode::Auto}; ///< Denoise: none, a software hqdn3d preset, or Hw
         int hwDenoiseLevel{0};                  ///< denoise_vaapi strength for Hw on a capable GPU; 0 = none
         int hwSharpenLevel{0};                  ///< sharpness_vaapi strength for Hw on a capable GPU; 0 = none

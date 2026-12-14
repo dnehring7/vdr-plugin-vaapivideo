@@ -221,6 +221,10 @@ constexpr const char *FILTER_SW_DENOISE_MINIMAL = "hqdn3d=1.0:1.0:2.0:2.0";
 constexpr const char *FILTER_SW_DENOISE_ENHANCED = "hqdn3d=2.0:1.5:4.0:3.5";
 ///@}
 
+/// Software debanding: gradfun dithers the 8-bit steps a broadcast encoder leaves in smooth gradients. At the
+/// source resolution, before the scale, so the scaler interpolates the dither instead of enlarging the steps.
+constexpr const char *FILTER_SW_DEBAND = "gradfun=strength=1.2:radius=16";
+
 ///@{
 /// Software sharpen (unsharp) presets.
 constexpr const char *FILTER_SW_SHARPEN_MILD = "unsharp=3:3:0.25:3:3:0.0";
@@ -259,6 +263,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // 1088, not 1080: MPEG-2/H.264 pad height to a 16-px macroblock boundary.
     const bool isUhd = (srcWidth > 1920 || srcHeight > 1088);
     const bool isSoftwareDecode = (srcPixFmt != AV_PIX_FMT_VAAPI);
+    // 10-bit output of a deeper source: every system-memory step keeps the low bits an NV12 hop would drop.
+    const bool keepDepth = params.deepOutput && IsFrameBitDepthAtLeast(firstFrame, 9);
 
     const uint32_t dstWidth = params.outputWidth;
     const uint32_t dstHeight = params.outputHeight;
@@ -350,9 +356,9 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
 
     // scale_vaapi's options after w/h; they follow ':' (resize) or '=' (no resize), so no leading separator.
     // The mode is always explicit, since scale_vaapi defaults to hq: fast for ScaleMode::HwFast and at 4K,
-    // where the HQ scaler costs too much GPU time. HDR keeps 10 bits through VPP in P010; NV12 would
-    // truncate to 8.
-    const char *pixFmt = params.hdrPassthrough ? "p010le" : "nv12";
+    // where the HQ scaler costs too much GPU time. P010 keeps 10 bits through the VPP: HDR needs them, and
+    // 10-bit output keeps the scaler's in-between values that NV12 would round back onto 8-bit steps.
+    const char *pixFmt = (params.hdrPassthrough || params.deepOutput) ? "p010le" : "nv12";
     const char *vppScaleMode = (isUhd || params.scale == ScaleMode::HwFast) ? "fast" : "hq";
     std::string scaleVaapiArgs;
     if (params.hdrPassthrough) {
@@ -377,17 +383,20 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const int gpuDenoiseLevel = (isUhd || minimalChain) ? 0 : params.hwDenoiseLevel;
     const int gpuSharpenLevel = (isUhd || minimalChain) ? 0 : params.hwSharpenLevel;
 
-    // Any effective sw-* choice pulls the needed pipeline prefix into one hwdownload..hwupload block.
+    // Any effective sw-* choice or debanding pulls the needed pipeline prefix into one hwdownload..hwupload block.
     // Never for HDR (no P010/BT.2020 in the SW chain), UHD (SW filters stutter at 4K) or trick/still.
     const bool swDeintRequested =
         params.userDeint == DeinterlaceMode::SwBwdif || params.userDeint == DeinterlaceMode::SwW3fdif;
     const bool swDenoiseRequested =
         params.denoise == DenoiseMode::SwMinimal || params.denoise == DenoiseMode::SwEnhanced;
+    // gradfun is 8-bit only, and a reduced FFmpeg build may lack it: an absent filter would fail the whole graph.
+    const bool swDebandRequested =
+        params.deband && !IsFrameBitDepthAtLeast(firstFrame, 9) && avfilter_get_by_name("gradfun") != nullptr;
     const bool swSharpenRequested = params.sharpen == SharpenMode::SwMild || params.sharpen == SharpenMode::SwMedium;
     const bool swScaleRequested = params.scale == ScaleMode::SwQuality || params.scale == ScaleMode::SwFast;
-    const bool useSwPost =
-        !minimalChain && !params.hdrPassthrough && !isUhd &&
-        ((swDeintRequested && isInterlaced) || swDenoiseRequested || swSharpenRequested || swScaleRequested);
+    const bool useSwPost = !minimalChain && !params.hdrPassthrough && !isUhd &&
+                           ((swDeintRequested && isInterlaced) || swDenoiseRequested || swDebandRequested ||
+                            swSharpenRequested || swScaleRequested);
 
     // VBR DVB streams (and some cable muxes) omit the frame rate; 50/1 is the DVB-S/T baseline (25i).
     // That fallback is already a FIELD rate, so fieldRateFactor doubles it again for an interlaced
@@ -436,8 +445,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // Filter chain (comma-joined; useSwPost picks the domain):
     //   GPU:    [deinterlace_vaapi], or for SW decode [bwdif|yadif] -> format -> [crop] -> hwupload;
     //           then [denoise_vaapi] -> [crop] -> scale_vaapi -> [sharpness_vaapi] -> [fps]
-    //   Hybrid: [hwdownload] -> [bwdif|w3fdif] -> [hqdn3d] -> [crop] -> [scale] -> [unsharp]
-    //           -> format=nv12,hwupload -> [denoise_vaapi] -> [crop] -> [scale_vaapi] -> [sharpness_vaapi]
+    //   Hybrid: [hwdownload] -> [bwdif|w3fdif] -> [hqdn3d] -> [gradfun] -> [crop] -> [scale] -> [unsharp]
+    //           -> format=nv12|p010le,hwupload -> [denoise_vaapi] -> [crop] -> [scale_vaapi] -> [sharpness_vaapi]
     //           -> [fps]
     // The hybrid has exactly one hwdownload and one hwupload and runs only the SW deinterlacer and the
     // explicit sw-* nodes in system memory. [crop] is the manual-zoom node; the final surface is always
@@ -452,15 +461,15 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
 
     if (useSwPost) {
         // --- Hybrid SW/HW post-processing: ONE hwdownload, ONE hwupload ---
-        // The SW segment is the pipeline prefix deinterlace -> denoise -> scale -> sharpen up to the last
-        // sw-* stage; the rest runs on the GPU after the one upload (the chain cannot go back to the GPU
+        // The SW segment is the pipeline prefix deinterlace -> denoise -> deband -> scale -> sharpen up to the
+        // last SW stage; the rest runs on the GPU after the one upload (the chain cannot go back to the GPU
         // and return). So the scale stays on the GPU unless sw scale is asked for, or a sw sharpen
         // (post-scale) pulls it into SW, where it must run as swscale.
         const bool scaleInSw = swScaleRequested || swSharpenRequested;
 
         // -- hwdownload: HW decode only; a SW-decoded frame is already in system memory --
         if (!isSoftwareDecode) {
-            filters.emplace_back("hwdownload,format=nv12");
+            filters.emplace_back(keepDepth ? "hwdownload,format=p010le" : "hwdownload,format=nv12");
         }
         // bwdif unless the user picked w3fdif; a HW selection forced into SW by another sw-* choice
         // lands on bwdif.
@@ -472,6 +481,9 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         if (swDenoiseRequested) {
             filters.emplace_back(params.denoise == DenoiseMode::SwEnhanced ? FILTER_SW_DENOISE_ENHANCED
                                                                            : FILTER_SW_DENOISE_MINIMAL);
+        }
+        if (swDebandRequested) {
+            filters.emplace_back(FILTER_SW_DEBAND);
         }
         // swscale only when it does real work: a resize, a manual-zoom crop, or BT.601->BT.709 / range
         // normalization.
@@ -492,11 +504,18 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             }
         }
         if (swSharpenRequested) {
+            // 10-bit output: unsharp and the swscale ahead of it work at 10 bits, so their in-between values survive.
+            if (params.deepOutput) {
+                filters.emplace_back("format=yuv420p10le");
+            }
             filters.emplace_back(params.sharpen == SharpenMode::SwMedium ? FILTER_SW_SHARPEN_MEDIUM
                                                                          : FILTER_SW_SHARPEN_MILD);
         }
         // -- hwupload --
-        filters.emplace_back("format=nv12,hwupload");
+        // An 8-bit picture the GPU still scales goes up as NV12: scale_vaapi widens it, the CPU need not.
+        // A SW scale has no VPP pass after it, so the upload is the final format.
+        const bool uploadP010 = keepDepth || (params.deepOutput && scaleInSw);
+        filters.emplace_back(uploadP010 ? "format=p010le,hwupload" : "format=nv12,hwupload");
 
         // -- GPU tail --
         // A VPP denoise belongs before the scale. With the scale in SW it would have to run between two
@@ -547,8 +566,9 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         }
 
         if (isSoftwareDecode) {
-            // Crop in system memory before the upload, so zoom adds no GPU readback.
-            filters.push_back(std::format("format={}", pixFmt));
+            // Crop in system memory before the upload, so zoom adds no GPU readback. An 8-bit source uploads
+            // as NV12 even for 10-bit output: scale_vaapi widens it, the CPU need not.
+            filters.push_back(std::format("format={}", (params.hdrPassthrough || keepDepth) ? "p010le" : "nv12"));
             if (wantCrop) {
                 appendCropFilter();
             }

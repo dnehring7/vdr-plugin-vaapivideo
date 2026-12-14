@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.9.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-12 19:54+0100\n"
+"POT-Creation-Date: 2026-12-13 19:29+0100\n"
 "PO-Revision-Date: 2026-10-04 09:40+0200\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: German <vdr@linuxtv.org>\n"
@@ -49,6 +49,9 @@ msgstr "Rauschunterdrückung"
 msgid "Denoising strength"
 msgstr "Stärke der Rauschunterdrückung"
 
+msgid "Debanding"
+msgstr "Banding-Unterdrückung"
+
 msgid "Scaling"
 msgstr "Skalierung"
 
@@ -60,6 +63,9 @@ msgstr "Stärke des Nachschärfens"
 
 msgid "HDR passthrough"
 msgstr "HDR-Passthrough"
+
+msgid "10-bit output"
+msgstr "10-Bit-Ausgabe"
 
 msgid "Display mode"
 msgstr "Anzeigemodus"

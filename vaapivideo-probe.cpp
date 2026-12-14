@@ -16,11 +16,13 @@
  *   VVC     (H.266 Main 10, 8-bit + 10-bit)         -- next-gen broadcast
  *
  * Each profile is tested against the surface format it requires (YUV420 for 8-bit, YUV420_10 for 10-bit, YUV420_12 for
- * Main 12), and one P010 -> NV12 VPP job runs, as an allocation alone does not prove the conversion. VPP filters, HDR
- * tone mapping (HDR->SDR and the H2H path that re-masters HLG to HDR10) and deinterlacers are reported too. Per
- * connector, the sink EDID is parsed for HDR10 (PQ) / HLG / BT.2020 / HDR10+ and the Dolby Vision VSVDB -- the display
- * half of the HDR decision (DV for information only; VAAPI cannot decode it) -- and for its VRR ranges (HDMI 2.1
- * game-VRR, AMD FreeSync, VESA range limits), next to the kernel's vrr_capable / VRR_ENABLED properties.
+ * Main 12), and one VPP job runs each way between P010 and NV12, as an allocation alone does not prove the conversion.
+ * VPP filters, HDR tone mapping (HDR->SDR and the H2H path that re-masters HLG to HDR10) and deinterlacers are reported
+ * too. Per connector, the sink EDID is parsed for HDR10 (PQ) / HLG / BT.2020 / HDR10+ and the Dolby Vision VSVDB -- the
+ * display half of the HDR decision (DV for information only; VAAPI cannot decode it) --, for its VRR ranges (HDMI 2.1
+ * game-VRR, AMD FreeSync, VESA range limits), next to the kernel's vrr_capable / VRR_ENABLED properties, and for its
+ * deep color and TMDS limits, from which the link depth of every mode follows. As root, an Intel GPU's debugfs adds the
+ * depth and clock the link runs at now.
  *
  * Usage:   ./vaapivideo-probe [DRM node]   (default: the card the plugin picks; a render node: VAAPI only)
  * Build:   make probe (make lint covers it too); standalone:
@@ -43,11 +45,14 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -360,8 +365,9 @@ struct HdrToneMapCaps {
 };
 
 /// Print the conversion paths the plugin can take with what was probed (10 -> 8 bit, HDR -> SDR, ...).
-/// @p converted: the P010 -> NV12 job ran, which every 10-bit path to an SDR output needs.
-auto PrintColorConversions(const DecodeSupport &dec, bool hasP010, bool hasNV12, bool converted,
+/// @p converted: the P010 -> NV12 job ran, which every 10-bit path to an SDR output needs; @p widened: the
+/// NV12 -> P010 job ran, which the 10-bit output setting needs for 8-bit sources.
+auto PrintColorConversions(const DecodeSupport &dec, bool hasP010, bool hasNV12, bool converted, bool widened,
                            const HdrToneMapCaps &toneMap) -> void {
     std::printf("\n--- Color Conversion Paths (GPU prerequisites) ---\n");
 
@@ -369,6 +375,7 @@ auto PrintColorConversions(const DecodeSupport &dec, bool hasP010, bool hasNV12,
     PrintCapability("BT.709 passthrough  (8-bit HD)", dec.eightBit && hasNV12);
     PrintCapability("BT.2020/P010      (HDR decode)", dec.tenBit && hasP010);
     PrintCapability("P010 -> NV12       (10->8 bit)", dec.tenBit && converted);
+    PrintCapability("NV12 -> P010       (8->10 bit)", dec.eightBit && widened);
     // HLG is SDR-compatible by design: an SDR display needs only the downconvert, no tone map.
     PrintCapability("HLG -> SDR    (no TM required)", dec.tenBit && converted);
     // PQ/HDR10: VAProcFilterHighDynamicRangeToneMapping with HDR->SDR, on the same P010 -> NV12 job.
@@ -498,9 +505,11 @@ auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
         return EXIT_FAILURE;
     }
 
+    // Each surface is a job's output once, so both are the context's render targets.
+    std::array<VASurfaceID, 2> targets{probeSurface, source};
     VAContextID vppContext = VA_INVALID_ID;
     if (const VAStatus st = vaCreateContext(vaDisplay, vppConfig, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0,
-                                            &probeSurface, 1, &vppContext);
+                                            targets.data(), hasP010 ? 2 : 1, &vppContext);
         st != VA_STATUS_SUCCESS) [[unlikely]] {
         (void)std::fprintf(stderr, "  WARNING: vaCreateContext failed (%s) -- cannot query filters\n", vaErrorStr(st));
         vaDestroySurfaces(vaDisplay, &probeSurface, 1);
@@ -512,16 +521,19 @@ auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
         return EXIT_FAILURE;
     }
 
-    // Both surfaces allocating does not prove the driver converts between them.
-    bool converted = false;
-    if (hasP010 && hasNV12) {
-        const VAStatus st = ConvertSurface(vaDisplay, vppContext, source, probeSurface);
-        converted = st == VA_STATUS_SUCCESS;
-        std::printf("  %-44s %s%s%s\n", "P010 -> NV12     (VPP job, 64x64)", YesNo(converted), converted ? "" : "  ",
-                    converted ? "" : vaErrorStr(st));
-    } else {
-        std::printf("  %-44s skipped (no NV12 or P010 surface)\n", "P010 -> NV12     (VPP job, 64x64)");
-    }
+    // Both surfaces allocating does not prove the driver converts between them, in either direction.
+    const auto runJob = [&](const char *label, VASurfaceID input, VASurfaceID output) -> bool {
+        if (!hasP010 || !hasNV12) {
+            std::printf("  %-44s skipped (no NV12 or P010 surface)\n", label);
+            return false;
+        }
+        const VAStatus st = ConvertSurface(vaDisplay, vppContext, input, output);
+        const bool ok = st == VA_STATUS_SUCCESS;
+        std::printf("  %-44s %s%s%s\n", label, YesNo(ok), ok ? "" : "  ", ok ? "" : vaErrorStr(st));
+        return ok;
+    };
+    const bool converted = runJob("P010 -> NV12     (VPP job, 64x64)", source, probeSurface);
+    const bool widened = runJob("NV12 -> P010     (VPP job, 64x64)", probeSurface, source);
 
     std::array<VAProcFilterType, VAProcFilterCount> filterBuf{};
     auto filterCount = static_cast<unsigned int>(filterBuf.size());
@@ -538,7 +550,7 @@ auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
 
     const HdrToneMapCaps toneMap = ProbeHdrToneMapping(vaDisplay, vppContext, filters);
 
-    PrintColorConversions(decodeSupport, hasP010, hasNV12, converted, toneMap);
+    PrintColorConversions(decodeSupport, hasP010, hasNV12, converted, widened, toneMap);
     ProbeDeinterlacing(vaDisplay, vppContext);
 
     vaDestroyContext(vaDisplay, vppContext);
@@ -793,8 +805,8 @@ auto PrintDrmClientCap(int fd, const char *name, uint64_t cap) -> void {
     PrintCapability(name, drmSetClientCap(fd, cap, 1) == 0);
 }
 
-/// Print the driver, the GPU hardware and the device and client caps the plugin relies on.
-auto ProbeDrmDeviceCaps(int fd) -> void {
+/// Print the driver, the GPU hardware and the device and client caps the plugin relies on; the driver's name.
+[[nodiscard]] auto ProbeDrmDeviceCaps(int fd) -> std::string {
     std::printf("\n--- DRM Driver ---\n");
     std::string driverName;
     if (drmVersionPtr v = drmGetVersion(fd); v != nullptr) {
@@ -820,6 +832,81 @@ auto ProbeDrmDeviceCaps(int fd) -> void {
     PrintDrmClientCap(fd, "UNIVERSAL_PLANES (overlay enumeration)", DRM_CLIENT_CAP_UNIVERSAL_PLANES);
     PrintDrmClientCap(fd, "ATOMIC           (atomic modeset)", DRM_CLIENT_CAP_ATOMIC);
     PrintDrmClientCap(fd, "ASPECT_RATIO     (mode aspect)", DRM_CLIENT_CAP_ASPECT_RATIO);
+    return driverName;
+}
+
+// ============================================================================
+// === KERNEL LINK STATE ===
+// ============================================================================
+
+/// What one CRTC drives now, from the Intel display debugfs: "max bpc" is only a cap, the kernel lowers the depth
+/// on its own when the clock does not fit.
+struct KernelLink {
+    uint32_t crtcId{};       ///< DRM CRTC object ID
+    unsigned pipeBpp{};      ///< Pipe bits per pixel (3x the link bpc); 0 = not reported
+    bool dither{};           ///< The pipe dithers its output (i915 does so only at 6 bpc)
+    uint32_t portClockKhz{}; ///< HDMI: TMDS character rate; DP: link symbol rate per lane
+    unsigned lanes{};        ///< DP lane count; 0 = not reported
+};
+
+/// The parsed debugfs report: one entry per CRTC, or why it could not be read.
+struct KernelLinks {
+    bool queried{};                ///< Intel GPU: the report exists for this driver
+    int error{};                   ///< errno of the failed read; 0 = read
+    std::vector<KernelLink> crtcs; ///< Every CRTC the report lists
+};
+
+/// The number after @p key in @p line, or nullopt.
+[[nodiscard]] auto ParseKeyedUint(const std::string &line, std::string_view key) -> std::optional<uint32_t> {
+    const size_t pos = line.find(key);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    uint32_t value = 0;
+    const char *const first = line.c_str() + pos + key.size();
+    if (std::from_chars(first, line.c_str() + line.size(), value).ec != std::errc{}) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/// Parse i915_display_info (i915 and xe) for the card open on @p fd. debugfs is root-only, so a normal user gets
+/// the error back. Blocks start with "[CRTC:<id>:<name>]:"; the pipe line carries "dither=" and "bpp=", the next
+/// one "port_clock=" and "lane_count=".
+[[nodiscard]] auto ReadIntelLinks(int fd) -> KernelLinks {
+    KernelLinks links{.queried = true, .error = 0, .crtcs = {}};
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        links.error = errno;
+        return links;
+    }
+    const std::string path = std::format("/sys/kernel/debug/dri/{}/i915_display_info", minor(st.st_rdev));
+    // ifstream keeps no errno; access() names the cause (EACCES for a normal user, ENOENT without debugfs).
+    if (access(path.c_str(), R_OK) != 0) {
+        links.error = errno;
+        return links;
+    }
+    std::ifstream file(path);
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.starts_with("[CRTC:")) {
+            links.crtcs.push_back({.crtcId = ParseKeyedUint(line, "[CRTC:").value_or(0)});
+            continue;
+        }
+        if (links.crtcs.empty()) {
+            continue;
+        }
+        KernelLink &link = links.crtcs.back();
+        if (const auto bpp = ParseKeyedUint(line, "bpp="); bpp && link.pipeBpp == 0) {
+            link.pipeBpp = *bpp;
+            link.dither = line.find("dither=yes") != std::string::npos;
+        }
+        if (const auto clock = ParseKeyedUint(line, "port_clock="); clock && link.portClockKhz == 0) {
+            link.portClockKhz = *clock;
+            link.lanes = ParseKeyedUint(line, "lane_count=").value_or(0);
+        }
+    }
+    return links;
 }
 
 // ============================================================================
@@ -883,9 +970,10 @@ struct PropEntry {
 // === SINK EDID ===
 // ============================================================================
 
-/// What the sink advertises in its EDID -- the display half of the HDR decision (the plugin's auto gate needs PQ +
-/// BT.2020 Y'CbCr). Mirrors src/caps.cpp plus luminance, the dynamic-HDR systems DVB broadcasts use (HDR10+,
-/// SL-HDR, Dolby Vision) and the VRR ranges (HDMI 2.1 game-VRR, AMD FreeSync, base-block range limits).
+/// What the sink advertises in its EDID -- the display half of the HDR and 10-bit output decisions (the plugin's
+/// auto gates need PQ + BT.2020 Y'CbCr, and 30-bit deep color within the TMDS limit). Mirrors src/caps.cpp plus
+/// luminance, the dynamic-HDR systems DVB broadcasts use (HDR10+, SL-HDR, Dolby Vision), the VRR ranges (HDMI 2.1
+/// game-VRR, AMD FreeSync, base-block range limits) and the link fields the plugin does not need.
 struct SinkHdrCaps {
     bool eotfSdr{};        ///< HDR Static Metadata EOTF bit 0 (traditional gamma SDR)
     bool eotfHdrGamma{};   ///< EOTF bit 1 (traditional gamma HDR)
@@ -909,11 +997,44 @@ struct SinkHdrCaps {
     bool continuousFreq{}; ///< Base-block feature bit 0: display supports continuous frequencies
     bool hasLuminance{};   ///< The HDR Static Metadata block carried the optional luminance bytes
     uint8_t maxLumaCode{}; ///< Desired content max luminance (CTA code; nits = 50 * 2^(code/32))
+    // --- link: deep color and clock limits ---
+    bool hdmiVsdb{};         ///< HDMI VSDB present: an HDMI sink, whose deep color its VSDB states
+    bool dc30{};             ///< HDMI VSDB DC_30bit: 10 bpc RGB
+    bool dc36{};             ///< HDMI VSDB DC_36bit: 12 bpc RGB
+    bool dc48{};             ///< HDMI VSDB DC_48bit: 16 bpc RGB
+    bool dcY444{};           ///< HDMI VSDB DC_Y444: the deep color depths in YCbCr 4:4:4 too
+    uint32_t hdmiTmdsKhz{};  ///< HDMI VSDB Max_TMDS_Clock; 0 = not declared
+    bool hdmiForum{};        ///< HDMI Forum HF-VSDB or HF-SCDB present (an HDMI 2.x sink)
+    uint32_t forumTmdsKhz{}; ///< HF-VSDB / HF-SCDB Max_TMDS_Character_Rate; 0 = nothing above 340 MHz
+    bool scdc{};             ///< HF-VSDB SCDC_Present: TMDS scrambling, which rates above 340 MHz need
+    uint8_t maxFrl{};        ///< HF-VSDB Max_FRL_Rate code; 0 = TMDS only, no HDMI 2.1 FRL
+    bool dc30Yuv420{};       ///< HF-VSDB DC_30bit_420: 10 bpc in YCbCr 4:2:0
+    bool dc36Yuv420{};       ///< HF-VSDB DC_36bit_420: 12 bpc in YCbCr 4:2:0
+    bool dc48Yuv420{};       ///< HF-VSDB DC_48bit_420: 16 bpc in YCbCr 4:2:0
+    bool yuv420Modes{};      ///< YCbCr 4:2:0 Video or Capability Map Data Block present
+    uint8_t edidDepthBpc{};  ///< EDID 1.4 digital color depth in bpc (the DP sink's statement); 0 = undefined
 };
 
 constexpr size_t EDID_BLOCK_BYTES = 128;            ///< One EDID block
 constexpr size_t EDID_CHECKSUM_OFFSET = 127;        ///< Last byte of every block: its checksum
 constexpr size_t EDID_EXTENSION_COUNT_OFFSET = 126; ///< Base-block byte: number of extension blocks
+constexpr uint32_t EDID_TMDS_STEP_KHZ = 5000;       ///< Unit of every Max_TMDS field (HDMI VSDB, HF-VSDB, HF-SCDB)
+
+/// HDMI 2.1 sec.10.3.2 Max_FRL_Rate codes 1..6 as lanes x rate; 0 = no FRL, 7+ reserved.
+constexpr auto EDID_FRL_RATES =
+    std::to_array<const char *>({"no (TMDS only)", "3 lanes x 3 Gbps", "3 lanes x 6 Gbps", "4 lanes x 6 Gbps",
+                                 "4 lanes x 8 Gbps", "4 lanes x 10 Gbps", "4 lanes x 12 Gbps"});
+
+/// The sink takes 10 bpc RGB: its HDMI VSDB says DC_30bit, or a sink without one (DisplayPort) states an EDID 1.4
+/// depth of 10 bpc or more. As DisplayCaps::sinkDeepColor30 in src/caps.cpp.
+[[nodiscard]] auto SinkTakes10Bpc(const SinkHdrCaps &caps) -> bool {
+    return caps.hdmiVsdb ? caps.dc30 : caps.edidDepthBpc >= 10;
+}
+
+/// Highest TMDS clock any HDMI block declares; 0 = none (no limit known). As DisplayCaps::sinkMaxTmdsKhz.
+[[nodiscard]] auto SinkTmdsLimitKhz(const SinkHdrCaps &caps) -> uint32_t {
+    return std::max(caps.hdmiTmdsKhz, caps.forumTmdsKhz);
+}
 
 /// Desired-content-luminance EDID code -> cd/m^2 (CTA-861-G sec.7.5.13).
 [[nodiscard]] auto LuminanceCodeToNits(uint8_t code) -> double { return 50.0 * std::pow(2.0, code / 32.0); }
@@ -993,14 +1114,29 @@ auto ParseCtaExtension(std::span<const uint8_t> ext, SinkHdrCaps &caps) -> void 
                 if (payload.size() >= 5) { // first data byte: bits 7..5 = VSVDB layout version
                     caps.dvBlockVer = static_cast<uint8_t>((payload[4] >> 5U) & 0x07U);
                 }
+            } else if (extTag == 0x0E || extTag == 0x0F) { // YCbCr 4:2:0 Video / Capability Map (sec.7.5.10/11)
+                caps.yuv420Modes = true;
             }
         }
-        // HDMI 2.1 game-VRR range, from the HDMI Forum VSDB (OUI C4-5D-D8 LSB-first) or the Sink Capability Data
-        // Block (extended tag 0x79, two reserved bytes): both prefixes are 3 bytes, then the same fields.
-        // payload[8] bits 5:0 = VRRmin, bits 7:6 = VRRmax[9:8], payload[9] = VRRmax[7:0]; both zero = no VRR.
-        if (payload.size() >= 10 &&
-            ((blockTag == 3 && payload[0] == 0xD8 && payload[1] == 0x5D && payload[2] == 0xC4) ||
-             (blockTag == 7 && payload[0] == 0x79))) {
+        // The HDMI Forum VSDB (OUI C4-5D-D8 LSB-first) and the Sink Capability Data Block (extended tag 0x79, two
+        // reserved bytes) share their fields after a 3-byte prefix (HDMI 2.1 sec.10.3.2): [4] = Max_TMDS_Character
+        // _Rate / 5 MHz, [5] bit 7 = SCDC_Present, [6] bits 7:4 = Max_FRL_Rate, bits 2:0 = DC_48/36/30bit_420,
+        // [8] bits 5:0 = VRRmin, bits 7:6 = VRRmax[9:8], [9] = VRRmax[7:0]; both VRR fields zero = no VRR.
+        const bool forumBlock =
+            (blockTag == 3 && payload.size() >= 3 && payload[0] == 0xD8 && payload[1] == 0x5D && payload[2] == 0xC4) ||
+            (blockTag == 7 && !payload.empty() && payload[0] == 0x79);
+        if (forumBlock && payload.size() >= 5) {
+            caps.hdmiForum = true;
+            caps.forumTmdsKhz = std::max(caps.forumTmdsKhz, payload[4] * EDID_TMDS_STEP_KHZ);
+        }
+        if (forumBlock && payload.size() >= 7) {
+            caps.scdc = caps.scdc || (payload[5] & 0x80U) != 0;
+            caps.maxFrl = std::max(caps.maxFrl, static_cast<uint8_t>(payload[6] >> 4U));
+            caps.dc30Yuv420 = caps.dc30Yuv420 || (payload[6] & 0x01U) != 0;
+            caps.dc36Yuv420 = caps.dc36Yuv420 || (payload[6] & 0x02U) != 0;
+            caps.dc48Yuv420 = caps.dc48Yuv420 || (payload[6] & 0x04U) != 0;
+        }
+        if (forumBlock && payload.size() >= 10) {
             caps.vrrMin = static_cast<uint8_t>(payload[8] & 0x3FU);
             caps.vrrMax = static_cast<uint16_t>(((payload[8] & 0xC0U) << 2U) | payload[9]);
         } else if (blockTag == 3 && payload.size() >= 7 && payload[0] == 0x1A && payload[1] == 0 && payload[2] == 0) {
@@ -1008,21 +1144,42 @@ auto ParseCtaExtension(std::span<const uint8_t> ext, SinkHdrCaps &caps) -> void 
             // Hz -- how FreeSync TVs and DP/eDP panels advertise VRR.
             caps.fsMin = payload[5];
             caps.fsMax = payload[6];
+        } else if (blockTag == 3 && payload.size() >= 3 && payload[0] == 0x03 && payload[1] == 0x0C &&
+                   payload[2] == 0x00) {
+            // HDMI VSDB (OUI 00-0C-03 LSB-first, HDMI 1.4b sec.8.3.2): [3..4] = physical address, [5] bits 6..3 =
+            // DC_48bit / DC_36bit / DC_30bit / DC_Y444, [6] = Max_TMDS_Clock / 5 MHz.
+            caps.hdmiVsdb = true;
+            if (payload.size() >= 6) {
+                caps.dc48 = caps.dc48 || (payload[5] & 0x40U) != 0;
+                caps.dc36 = caps.dc36 || (payload[5] & 0x20U) != 0;
+                caps.dc30 = caps.dc30 || (payload[5] & 0x10U) != 0;
+                caps.dcY444 = caps.dcY444 || (payload[5] & 0x08U) != 0;
+            }
+            if (payload.size() >= 7) {
+                caps.hdmiTmdsKhz = std::max(caps.hdmiTmdsKhz, payload[6] * EDID_TMDS_STEP_KHZ);
+            }
         }
         offset += 1 + payloadLen;
     }
 }
 
-/// Parse the EDID base block for the VRR-relevant bits: the continuous-frequency feature flag and the range-limits
-/// descriptor's vertical rate span (VESA EDID 1.4 sec.3.10.3.3). On DP/eDP the kernel folds exactly these into the
-/// connector's vrr_capable property.
+/// Parse the EDID base block for the VRR-relevant bits -- the continuous-frequency feature flag and the range-limits
+/// descriptor's vertical rate span (VESA EDID 1.4 sec.3.10.3.3); on DP/eDP the kernel folds exactly these into the
+/// connector's vrr_capable property -- and for the EDID 1.4 color depth (sec.3.6.1).
 auto ParseEdidBaseBlock(std::span<const uint8_t> base, SinkHdrCaps &caps) -> void {
     if (base.size() < EDID_BLOCK_BYTES) {
         return;
     }
+    constexpr size_t kRevisionOffset = 19;  // EDID revision; the color depth field exists from revision 4 on
+    constexpr size_t kInputOffset = 20;     // video input definition; bit 7 = digital, bits 6..4 = color depth
     constexpr size_t kFeatureOffset = 24;   // feature support byte; bit 0 = continuous frequency
     constexpr size_t kDescriptorStart = 54; // four 18-byte descriptors at 54/72/90/108
     constexpr size_t kDescriptorEnd = 126;
+    // Depth codes 1..6 = 6, 8, 10, 12, 14, 16 bpc; 0 = undefined, 7 = reserved.
+    if (const auto depth = static_cast<uint8_t>((base[kInputOffset] >> 4U) & 0x07U);
+        base[kRevisionOffset] >= 4 && (base[kInputOffset] & 0x80U) != 0 && depth >= 1 && depth <= 6) {
+        caps.edidDepthBpc = static_cast<uint8_t>(4 + (2 * depth));
+    }
     caps.continuousFreq = (base[kFeatureOffset] & 0x01U) != 0;
     for (size_t off = kDescriptorStart; off + 18 <= kDescriptorEnd; off += 18) {
         // Display descriptor (not a timing): bytes 0-2 zero, byte 3 = tag 0xFD (range limits).
@@ -1061,13 +1218,8 @@ auto ParseEdidBaseBlock(std::span<const uint8_t> base, SinkHdrCaps &caps) -> voi
     return true;
 }
 
-/// Print what the sink's EDID advertises (see SinkHdrCaps).
-auto PrintSinkHdrCaps(int fd, const std::vector<PropEntry> &props) -> void {
-    SinkHdrCaps caps;
-    if (!ParseConnectorEdid(fd, props, caps)) {
-        std::printf("    Sink HDR (EDID):          (no readable EDID)\n");
-        return;
-    }
+/// Print the HDR and VRR half of what the sink's EDID advertises (see SinkHdrCaps).
+auto PrintSinkHdrCaps(const SinkHdrCaps &caps) -> void {
     const auto yn = [](bool b) -> const char * { return b ? "yes" : "no"; };
     std::printf("    Sink HDR (EDID CTA-861):\n");
     std::printf("      HDR10 / PQ (ST 2084)    %s\n", yn(caps.hdr10Pq));
@@ -1109,6 +1261,166 @@ auto PrintSinkHdrCaps(int fd, const std::vector<PropEntry> &props) -> void {
     }
 }
 
+/// "30 36 bit" for the deep color depths set, "none" without one.
+[[nodiscard]] auto DeepColorDepths(bool bit30, bool bit36, bool bit48) -> std::string {
+    std::string out;
+    for (const auto &[set, label] :
+         std::to_array<std::pair<bool, const char *>>({{bit30, "30"}, {bit36, "36"}, {bit48, "48"}})) {
+        if (set) {
+            out += out.empty() ? label : std::format(" {}", label);
+        }
+    }
+    return out.empty() ? "none" : out + " bit";
+}
+
+/// Print the link half of the sink's EDID: the deep color depths it takes and the clock it can carry.
+auto PrintSinkLink(const SinkHdrCaps &caps) -> void {
+    std::printf("    Sink link (EDID):\n");
+    if (caps.hdmiVsdb) {
+        std::printf("      %-24s%s", "deep color RGB", DeepColorDepths(caps.dc30, caps.dc36, caps.dc48).c_str());
+        std::printf("%s\n", (caps.dcY444 && (caps.dc30 || caps.dc36 || caps.dc48)) ? ", also YCbCr 4:4:4" : "");
+        if (caps.hdmiTmdsKhz != 0) {
+            std::printf("      %-24s%u MHz\n", "HDMI max TMDS clock", caps.hdmiTmdsKhz / 1000U);
+        } else {
+            std::printf("      %-24s(not declared)\n", "HDMI max TMDS clock");
+        }
+    } else {
+        std::printf("      %-24sno (not an HDMI sink)\n", "HDMI VSDB");
+    }
+    if (caps.hdmiForum) {
+        // Without a rate above 340 MHz the Forum block still adds the 4:2:0 and FRL fields.
+        if (caps.forumTmdsKhz != 0) {
+            std::printf("      %-24s%u MHz (SCDC %s)\n", "HDMI 2.x TMDS rate", caps.forumTmdsKhz / 1000U,
+                        caps.scdc ? "yes" : "no");
+        } else {
+            std::printf("      %-24snone above 340 MHz\n", "HDMI 2.x TMDS rate");
+        }
+        std::printf("      %-24s%s\n", "HDMI 2.1 FRL",
+                    caps.maxFrl < EDID_FRL_RATES.size() ? EDID_FRL_RATES.at(caps.maxFrl) : "reserved code");
+        std::printf("      %-24s%s\n", "deep color 4:2:0",
+                    DeepColorDepths(caps.dc30Yuv420, caps.dc36Yuv420, caps.dc48Yuv420).c_str());
+    } else {
+        std::printf("      %-24sno (HDMI 1.x or not HDMI)\n", "HDMI Forum block");
+    }
+    std::printf("      %-24s%s\n", "YCbCr 4:2:0 modes", caps.yuv420Modes ? "yes" : "no");
+    if (caps.edidDepthBpc != 0) {
+        std::printf("      %-24s%u bpc%s\n", "EDID 1.4 color depth", caps.edidDepthBpc,
+                    caps.hdmiVsdb ? " (HDMI: the VSDB applies)" : "");
+    } else {
+        std::printf("      %-24s(undefined)\n", "EDID 1.4 color depth");
+    }
+}
+
+/// Refresh rate of @p mode in Hz from its timings, as the kernel's drm_mode_vrefresh() (field rate when interlaced),
+/// so 59.940 Hz does not read as 60.
+[[nodiscard]] auto ModeRefreshHz(const drmModeModeInfo &mode) -> double {
+    if (mode.htotal == 0 || mode.vtotal == 0 || mode.clock == 0) {
+        return mode.vrefresh;
+    }
+    double hz = (1000.0 * mode.clock) / (static_cast<double>(mode.htotal) * mode.vtotal);
+    if ((mode.flags & DRM_MODE_FLAG_INTERLACE) != 0) {
+        hz *= 2;
+    }
+    if ((mode.flags & DRM_MODE_FLAG_DBLSCAN) != 0) {
+        hz /= 2;
+    }
+    return hz / std::max<uint16_t>(1, mode.vscan);
+}
+
+/// "59.94" for 59.940 Hz, "50" for 50.000 Hz.
+[[nodiscard]] auto FormatRefreshHz(double hz) -> std::string {
+    std::string out = std::format("{:.3f}", hz);
+    while (out.ends_with('0')) {
+        out.pop_back();
+    }
+    if (out.ends_with('.')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+/// The refresh rates of one resolution, split by the link depth they get.
+struct ResolutionDepths {
+    uint16_t width{};                                    ///< Mode width
+    uint16_t height{};                                   ///< Mode height
+    std::vector<std::pair<double, std::string>> deep;    ///< Rates at 10 bpc: (Hz, label)
+    std::vector<std::pair<double, std::string>> shallow; ///< Rates at 8 bpc: (Hz, label)
+    uint32_t shallowClockKhz{};                          ///< Highest pixel clock among the 8 bpc rates
+};
+
+/// Print, per resolution, which modes reach the sink at 10 bpc when "max bpc" asks for 10, as HDR passthrough and
+/// the 10-bit output setting do. Mirrors DisplayCaps::SupportsDeepColor() in src/caps.cpp: RGB at 10 bpc raises the
+/// TMDS clock by 10/8, and above the sink's limit the kernel falls back to 8 bpc. The source port's own limit is not
+/// exposed (i915: about 600 MHz on HDMI 2.0 ports). Interlaced and 3D modes are left out, as the plugin never
+/// picks them.
+auto PrintLinkDepthByMode(const drmModeConnector &c, const SinkHdrCaps &sink, const PropEntry *maxBpc) -> void {
+    const uint32_t limitKhz = SinkTmdsLimitKhz(sink);
+    const char *flat = nullptr;
+    if (maxBpc == nullptr) {
+        flat = "no \"max bpc\" property";
+    } else if (maxBpc->range && maxBpc->range->second < 10) {
+        flat = "\"max bpc\" ends below 10";
+    } else if (!SinkTakes10Bpc(sink)) {
+        flat = "the sink declares no 30-bit deep color";
+    }
+    if (flat != nullptr) {
+        std::printf("    Link depth by mode:       8 bpc in every mode (%s)\n", flat);
+        return;
+    }
+    std::vector<ResolutionDepths> rows;
+    for (const auto &mode : std::span{c.modes, static_cast<size_t>(std::max(c.count_modes, 0))}) {
+        if ((mode.flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK)) != 0) {
+            continue;
+        }
+        ResolutionDepths *row = nullptr;
+        if (const auto it = std::ranges::find_if(rows,
+                                                 [&mode](const ResolutionDepths &r) -> bool {
+                                                     return r.width == mode.hdisplay && r.height == mode.vdisplay;
+                                                 });
+            it != rows.end()) {
+            row = &*it;
+        } else {
+            row = &rows.emplace_back(ResolutionDepths{
+                .width = mode.hdisplay, .height = mode.vdisplay, .deep = {}, .shallow = {}, .shallowClockKhz = 0});
+        }
+        const bool deep = limitKhz == 0 || (static_cast<uint64_t>(mode.clock) * 10U) / 8U <= limitKhz;
+        auto &rates = deep ? row->deep : row->shallow;
+        const double hz = ModeRefreshHz(mode);
+        std::string label = FormatRefreshHz(hz);
+        if (std::ranges::none_of(rates, [&label](const auto &r) -> bool { return r.second == label; })) {
+            rates.emplace_back(hz, std::move(label));
+        }
+        if (!deep) {
+            row->shallowClockKhz = std::max(row->shallowClockKhz, mode.clock);
+        }
+    }
+    if (limitKhz != 0) {
+        std::printf("    Link depth by mode (max bpc 10, RGB; TMDS limit %u MHz):\n", limitKhz / 1000U);
+    } else {
+        std::printf("    Link depth by mode (max bpc 10, RGB; no TMDS limit declared):\n");
+    }
+    const auto printRates = [](const ResolutionDepths &row, unsigned bpc, auto rates) -> void {
+        if (rates.empty()) {
+            return;
+        }
+        std::ranges::sort(rates);
+        std::string list;
+        for (const auto &rate : rates) {
+            list += std::format(" {}", rate.second);
+        }
+        std::printf("      %-11s %2u bpc at%s Hz", std::format("{}x{}", row.width, row.height).c_str(), bpc,
+                    list.c_str());
+        if (bpc == 8) {
+            std::printf("  (10 bpc needs %.1f MHz)", row.shallowClockKhz * 10.0 / 8.0 / 1000.0);
+        }
+        std::putchar('\n');
+    };
+    for (const auto &row : rows) {
+        printRates(row, 10, row.deep);
+        printRates(row, 8, row.shallow);
+    }
+}
+
 // ============================================================================
 // === DRM CONNECTORS ===
 // ============================================================================
@@ -1147,28 +1459,45 @@ auto PrintSinkHdrCaps(int fd, const std::vector<PropEntry> &props) -> void {
     }
 }
 
-/// One mode as "WxH{p,i}@Hz", without a newline. The rate comes from the timings as in the kernel's
-/// drm_mode_vrefresh() (field rate when interlaced), so 59.940 Hz does not read as 60.
+/// One mode as "WxH{p,i}@Hz", without a newline (rate: ModeRefreshHz()), and its pixel clock.
 auto PrintMode(const char *label, const drmModeModeInfo &mode) -> void {
     const bool interlaced = (mode.flags & DRM_MODE_FLAG_INTERLACE) != 0;
     std::printf("    %-26s%ux%u%s", label, mode.hdisplay, mode.vdisplay, interlaced ? "i" : "p");
     if (mode.htotal != 0 && mode.vtotal != 0 && mode.clock != 0) {
-        double hz = (1000.0 * mode.clock) / (static_cast<double>(mode.htotal) * mode.vtotal);
-        if (interlaced) {
-            hz *= 2;
-        }
-        if ((mode.flags & DRM_MODE_FLAG_DBLSCAN) != 0) {
-            hz /= 2;
-        }
-        std::printf("@%.3f Hz", hz / std::max<uint16_t>(1, mode.vscan));
+        std::printf("@%.3f Hz, %.2f MHz", ModeRefreshHz(mode), mode.clock / 1000.0);
     } else if (mode.vrefresh != 0) {
         std::printf("@%u Hz", mode.vrefresh);
     }
 }
 
+/// Print what @p link drives now on connector type @p connectorType: the depth, dither and the port clock, as
+/// TMDS rate (HDMI) or link rate per lane (DP).
+auto PrintKernelLink(const KernelLinks &links, uint32_t crtcId, uint32_t connectorType) -> void {
+    if (!links.queried) {
+        return;
+    }
+    if (links.error != 0) {
+        std::printf("    link now (kernel)         unknown (i915_display_info: %s%s)\n", std::strerror(links.error),
+                    (links.error == EACCES || links.error == EPERM) ? " -- run as root" : "");
+        return;
+    }
+    const auto it = std::ranges::find(links.crtcs, crtcId, &KernelLink::crtcId);
+    if (it == links.crtcs.end() || it->pipeBpp == 0) {
+        return;
+    }
+    std::printf("    link now (kernel)         %u bpc (pipe %u bpp), dither %s", it->pipeBpp / 3, it->pipeBpp,
+                it->dither ? "on" : "off");
+    if (connectorType == DRM_MODE_CONNECTOR_DisplayPort || connectorType == DRM_MODE_CONNECTOR_eDP) {
+        // i915 keeps a DP port clock as a tenth of the per-lane link rate: 162000 is 1.62 Gbps.
+        std::printf(", DP %.2f Gbps x %u lanes\n", it->portClockKhz / 100000.0, it->lanes);
+    } else {
+        std::printf(", TMDS %.2f MHz\n", it->portClockKhz / 1000.0);
+    }
+}
+
 /// Print the mode the connector scans out now: the connector carries only its mode *list*, the live mode is on the
 /// CRTC behind its active encoder.
-auto PrintCurrentConnectorMode(int fd, const drmModeConnector *c) -> void {
+auto PrintCurrentConnectorMode(int fd, const drmModeConnector *c, const KernelLinks &links) -> void {
     uint32_t crtcId = 0;
     if (c->encoder_id != 0) {
         if (drmModeEncoder *enc = drmModeGetEncoder(fd, c->encoder_id); enc != nullptr) {
@@ -1187,6 +1516,7 @@ auto PrintCurrentConnectorMode(int fd, const drmModeConnector *c) -> void {
     if (crtc->mode_valid != 0) {
         PrintMode("current mode:", crtc->mode);
         std::printf(" (crtc %u)\n", crtcId);
+        PrintKernelLink(links, crtcId, c->connector_type);
     } else {
         std::printf("    current mode:             (crtc %u active, no mode programmed)\n", crtcId);
     }
@@ -1198,8 +1528,9 @@ auto PrintCurrentConnectorMode(int fd, const drmModeConnector *c) -> void {
     }
 }
 
-/// Print each connected connector: modes, HDR/VRR properties, sink EDID. Disconnected ones are only counted.
-auto ProbeDrmConnectors(int fd, const drmModeRes *res) -> void {
+/// Print each connected connector: modes, HDR/VRR properties, sink EDID, the link depth per mode and, from @p links,
+/// the one it runs at. Disconnected ones are only counted.
+auto ProbeDrmConnectors(int fd, const drmModeRes *res, const KernelLinks &links) -> void {
     std::printf("\n--- DRM Connectors ---\n");
     uint32_t disconnected = 0;
     for (int i = 0; i < res->count_connectors; ++i) {
@@ -1221,16 +1552,17 @@ auto ProbeDrmConnectors(int fd, const drmModeRes *res) -> void {
                 std::putchar('\n');
             }
         }
-        PrintCurrentConnectorMode(fd, c);
+        PrintCurrentConnectorMode(fd, c, links);
         const auto props = LoadObjectProps(fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR);
         std::printf("    HDR_OUTPUT_METADATA       %s\n",
                     FindProp(props, "HDR_OUTPUT_METADATA") != nullptr ? "yes" : "no");
         // The property is a cap the plugin requests; the link may still run below it.
-        if (const auto *p = FindProp(props, "max bpc"); p != nullptr) {
-            std::printf("    max bpc (requested)       %llu", static_cast<unsigned long long>(p->value));
-            if (p->range) {
-                std::printf(" (driver range %llu-%llu)", static_cast<unsigned long long>(p->range->first),
-                            static_cast<unsigned long long>(p->range->second));
+        const PropEntry *maxBpc = FindProp(props, "max bpc");
+        if (maxBpc != nullptr) {
+            std::printf("    max bpc (requested)       %llu", static_cast<unsigned long long>(maxBpc->value));
+            if (maxBpc->range) {
+                std::printf(" (driver range %llu-%llu)", static_cast<unsigned long long>(maxBpc->range->first),
+                            static_cast<unsigned long long>(maxBpc->range->second));
             }
             std::putchar('\n');
         }
@@ -1244,7 +1576,13 @@ auto ProbeDrmConnectors(int fd, const drmModeRes *res) -> void {
         } else {
             std::printf("    vrr_capable               no (property absent)\n");
         }
-        PrintSinkHdrCaps(fd, props);
+        if (SinkHdrCaps sink; ParseConnectorEdid(fd, props, sink)) {
+            PrintSinkHdrCaps(sink);
+            PrintSinkLink(sink);
+            PrintLinkDepthByMode(*c, sink, maxBpc);
+        } else {
+            std::printf("    Sink (EDID):              (no readable EDID)\n");
+        }
         drmModeFreeConnector(c);
     }
     if (disconnected != 0) {
@@ -1422,7 +1760,9 @@ auto ProbeDrmPlanes(int fd, const drmModeRes &res) -> void {
                 "DRM Capability Trace (%s)\n"
                 "================================================\n",
                 devicePath);
-    ProbeDrmDeviceCaps(fd);
+    const std::string driver = ProbeDrmDeviceCaps(fd);
+    // Only the Intel display code (i915, xe) writes this report.
+    const KernelLinks links = (driver == "i915" || driver == "xe") ? ReadIntelLinks(fd) : KernelLinks{};
     drmModeRes *res = drmModeGetResources(fd);
     if (res == nullptr) {
         std::printf("\n  (drmModeGetResources failed -- not a KMS device?)\n");
@@ -1431,7 +1771,7 @@ auto ProbeDrmPlanes(int fd, const drmModeRes &res) -> void {
     std::printf("\n--- DRM Resources ---\n");
     std::printf("  CRTCs: %d  Connectors: %d  Encoders: %d\n", res->count_crtcs, res->count_connectors,
                 res->count_encoders);
-    ProbeDrmConnectors(fd, res);
+    ProbeDrmConnectors(fd, res, links);
     ProbeDrmPlanes(fd, *res);
     drmModeFreeResources(res);
     return true;

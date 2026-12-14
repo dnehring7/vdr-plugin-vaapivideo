@@ -110,6 +110,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         // No clamping: cMenuEditIntItem's ctor (base of every cMenuEditStraItem here) clamps *value into range
         // before first use, so even a corrupt atomic cannot index past a label array.
         : editClearOnChannelSwitch(vaapiConfig.clearOnChannelSwitch.load(std::memory_order_relaxed) ? 1 : 0),
+          editDeband(vaapiConfig.deband.load(std::memory_order_relaxed) ? 1 : 0),
+          editDeepColor(static_cast<int>(vaapiConfig.deepColor.load(std::memory_order_relaxed))),
           editDeinterlaceMode(static_cast<int>(vaapiConfig.deinterlaceMode.load(std::memory_order_relaxed))),
           editDenoiseLevel(vaapiConfig.denoiseLevel.load(std::memory_order_relaxed)),
           editDenoiseMode(static_cast<int>(vaapiConfig.denoiseMode.load(std::memory_order_relaxed))),
@@ -214,6 +216,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
             Add(new cMenuEditIntItem(tr("Denoising strength"), &editDenoiseLevel, CONFIG_DENOISE_LEVEL_MIN,
                                      CONFIG_DENOISE_LEVEL_MAX));
         }
+        Add(new cMenuEditBoolItem(tr("Debanding"), &editDeband, off, on));
         Add(new cMenuEditStraItem(tr("Scaling"), &editScaleMode, kScaleCount, scaleLabels.data()));
         Add(new cMenuEditStraItem(tr("Sharpening"), &editSharpenMode, kSharpenCount, sharpenLabels.data()));
         if (editSharpenMode == static_cast<int>(SharpenMode::Hw)) {
@@ -221,6 +224,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
                                      CONFIG_SHARPEN_LEVEL_MAX));
         }
         Add(new cMenuEditStraItem(tr("HDR passthrough"), &editHdrMode, kHdrModeCount, hdrModeLabels.data()));
+        Add(new cMenuEditStraItem(tr("10-bit output"), &editDeepColor, kDeepColorCount, deepColorLabels.data()));
 
         // --- Display ---
         // Runtime CRTC mode switching. The match policies say WHAT to track, the source switches WHEN; all
@@ -283,6 +287,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         // strength counts only when its mode is Hw: the other modes ignore it, and an edit left behind after
         // switching away is just stored.
         const bool postProcChanged =
+            vaapiConfig.deband.load(std::memory_order_relaxed) != (editDeband != 0) ||
+            static_cast<int>(vaapiConfig.deepColor.load(std::memory_order_relaxed)) != editDeepColor ||
             static_cast<int>(vaapiConfig.deinterlaceMode.load(std::memory_order_relaxed)) != editDeinterlaceMode ||
             static_cast<int>(vaapiConfig.denoiseMode.load(std::memory_order_relaxed)) != editDenoiseMode ||
             (editDenoiseMode == static_cast<int>(DenoiseMode::Hw) &&
@@ -311,6 +317,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
             vaapiConfig.hdrMode.exchange(static_cast<HdrMode>(editHdrMode), std::memory_order_relaxed);
         vaapiConfig.clearOnChannelSwitch.store(editClearOnChannelSwitch != 0, std::memory_order_relaxed);
         vaapiConfig.quickAction.store(static_cast<QuickAction>(editQuickAction), std::memory_order_relaxed);
+        vaapiConfig.deband.store(editDeband != 0, std::memory_order_relaxed);
+        vaapiConfig.deepColor.store(static_cast<DeepColorMode>(editDeepColor), std::memory_order_relaxed);
         vaapiConfig.deinterlaceMode.store(static_cast<DeinterlaceMode>(editDeinterlaceMode), std::memory_order_relaxed);
         vaapiConfig.denoiseLevel.store(editDenoiseLevel, std::memory_order_relaxed);
         vaapiConfig.denoiseMode.store(static_cast<DenoiseMode>(editDenoiseMode), std::memory_order_relaxed);
@@ -329,6 +337,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         SetupStore("ClearOnChannelSwitch", editClearOnChannelSwitch);
         SetupStore("QuickAction", editQuickAction);
         // Post-processing policies; applied by the filter rebuild below, or any later rebuild.
+        SetupStore("Deband", editDeband);
+        SetupStore("DeepColor", editDeepColor);
         SetupStore("DeinterlaceMode", editDeinterlaceMode);
         SetupStore("DenoiseMode", editDenoiseMode);
         SetupStore("DenoiseLevel", editDenoiseLevel);
@@ -373,7 +383,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
                 }
             }
         }
-        // A post-processing change rebuilds only the filter graph: decoding stays on the GPU for every choice.
+        // A post-processing change rebuilds only the filter graph: decoding stays on the GPU for every choice. The
+        // 10-bit setting also moves the link depth, which the display applies with its next video commit.
         if (postProcChanged) {
             if (auto *device = dynamic_cast<cVaapiDevice *>(cDevice::PrimaryDevice()); device != nullptr) {
                 device->RefreshVideoFilters();
@@ -437,6 +448,16 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     };
     static constexpr int kHdrModeCount = static_cast<int>(kHdrModeLabels.size());
     static_assert(kHdrModeCount == CONFIG_HDR_MODE_COUNT, "menu labels out of sync with enum");
+    ///@}
+
+    ///@{
+    /// Same pattern as kPassthroughModeLabels; rooted in DeepColorModeName().
+    static constexpr std::array kDeepColorLabels{
+        DeepColorModeName(DeepColorMode::Off),
+        DeepColorModeName(DeepColorMode::Auto),
+    };
+    static constexpr int kDeepColorCount = static_cast<int>(kDeepColorLabels.size());
+    static_assert(kDeepColorCount == CONFIG_DEEP_COLOR_MODE_COUNT, "menu labels out of sync with enum");
     ///@}
 
     ///@{
@@ -508,6 +529,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     ///@{
     /// What the menu items point at: the arrays above, translated. Plain members, so they are built before
     /// the ctor body runs BuildMenu() and live exactly as long as the items that reference them.
+    MenuLabels<kDeepColorLabels.size()> deepColorLabels{TranslateLabels(kDeepColorLabels)};
     MenuLabels<kDeinterlaceLabels.size()> deinterlaceLabels{TranslateLabels(kDeinterlaceLabels)};
     MenuLabels<kDenoiseLabels.size()> denoiseLabels{TranslateLabels(kDenoiseLabels)};
     MenuLabels<kHdrModeLabels.size()> hdrModeLabels{TranslateLabels(kHdrModeLabels)};
@@ -525,6 +547,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     /// only in Store(), so Back discards everything. All int, as cMenuEdit*Item binds int: a bool is 0/1, an enum
     /// an index into its `k<Name>Labels` array.
     int editClearOnChannelSwitch;
+    int editDeband;
+    int editDeepColor;
     int editDeinterlaceMode;
     int editDenoiseLevel;
     int editDenoiseMode;

@@ -13,7 +13,7 @@
  *
  * Filters:
  *   Default: [bwdif|deinterlace_vaapi rate=field] -> scale_vaapi (NV12 BT.709 TV-range).
- *   Opt-in software denoise/sharpen run before the hwupload, the VPP ones around scale_vaapi;
+ *   Opt-in software denoise/deband/sharpen run before the hwupload, the VPP ones around scale_vaapi;
  *   AVSYNC.md "Filter pipeline" has both chains. VPP nodes probed per GPU at device init (caps.cpp).
  *
  * Sync (audio-master, four regimes):
@@ -2530,10 +2530,19 @@ auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrSt
     params.stereo3d = display->GetActiveMode().flags & DRM_MODE_FLAG_3D_MASK;
     params.hdrPassthrough = hdrPassthrough;
     params.hdrInfo = hdrInfo;
+    // 10-bit output where plane, link and sink carry P010 at the active mode; each modeset rebuilds, so a
+    // mode past the sink's TMDS limit at 10 bpc falls back to NV12. The display caps line names the gate.
+    if (!hdrPassthrough && vaapiConfig.deepColor.load(std::memory_order_relaxed) == DeepColorMode::Auto) {
+        params.deepOutput = vaapiContext->caps.vppP010 && display->SupportsDeepColorOutput();
+        if (!params.deepOutput && !compactLog) {
+            dsyslog("vaapivideo/decoder: 10-bit output unsupported at this mode -- NV12 output");
+        }
+    }
     params.deinterlaceMode = vaapiContext->caps.deinterlaceMode;
     params.deinterlaceModeMask = vaapiContext->caps.deinterlaceModeMask;
     // Post-processing policies; re-read on every filter-graph rebuild so a setup change applies live.
     params.userDeint = vaapiConfig.deinterlaceMode.load(std::memory_order_relaxed);
+    params.deband = vaapiConfig.deband.load(std::memory_order_relaxed);
     params.denoise = vaapiConfig.denoiseMode.load(std::memory_order_relaxed);
     params.scale = vaapiConfig.scaleMode.load(std::memory_order_relaxed);
     params.sharpen = vaapiConfig.sharpenMode.load(std::memory_order_relaxed);
@@ -2557,7 +2566,13 @@ auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrSt
         params.cropV = cropFraction;
     }
 
-    const bool built = filterChain.Build(firstFrame, params);
+    bool built = filterChain.Build(firstFrame, params);
+    if (!built && params.deepOutput) {
+        // The P010 probe allocates one small surface; the driver can still refuse the full graph.
+        isyslog("vaapivideo/decoder: 10-bit graph failed -- retrying with NV12 output");
+        params.deepOutput = false;
+        built = filterChain.Build(firstFrame, params);
+    }
     if (built) {
         filterBuiltInTrickMode = params.trickMode;
     }

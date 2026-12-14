@@ -297,7 +297,7 @@ class cVaapiDisplay : public cThread {
     auto WaitForOsdHidden(uint32_t fbId) -> void;
 
     // ========================================================================
-    // === HDR ===
+    // === HDR AND 10-BIT OUTPUT ===
     // ========================================================================
     /// True iff every KMS prerequisite for an HDR commit is present: P010 plane, BT.709 and BT.2020
     /// COLOR_ENCODING enums, HDR_OUTPUT_METADATA, a BT2020_YCC Colorspace and max bpc >= 10.
@@ -306,8 +306,14 @@ class cVaapiDisplay : public cThread {
     /// HDR classification of the stream currently programmed for scanout. GrabImage tonemaps by it:
     /// the AVFrame's color_trc is unreliable, as av_hwframe_transfer_data strips it on download.
     [[nodiscard]] auto GetActiveHdrKind() const noexcept -> StreamHdrKind;
+    /// Request a 10 bpc link for SDR (DeepColorMode::Auto); it takes effect only where the plane, connector and
+    /// sink can carry it. A change rides the next video commit with one link retrain. Thread-safe
+    /// (hdrStateMutex); callable before Initialize(), whose first modeset then programs it.
+    auto SetDeepColorLink(bool enable) -> void;
     /// Stage HDR signaling for the next atomic commit. Thread-safe (hdrStateMutex).
     auto SetHdrOutputState(const HdrStreamInfo &info) -> void;
+    /// True iff a P010 SDR picture reaches the sink at 10 bpc in the active mode (DisplayCaps::SupportsDeepColor()).
+    [[nodiscard]] auto SupportsDeepColorOutput() const -> bool;
     /// True iff the KMS stack and the sink EDID both support @p kind (HdrMode::Auto). False for Sdr,
     /// which needs no passthrough.
     [[nodiscard]] auto SupportsHdrPassthrough(StreamHdrKind kind) const noexcept -> bool;
@@ -343,6 +349,7 @@ class cVaapiDisplay : public cThread {
         // ====================================================================
         // === DATA ===
         // ====================================================================
+        bool deep{};          ///< P010 (10-bit) layout: the OSD bandwidth rule keys on it, not on HDR
         int drmFd{-1};        ///< Borrowed DRM fd (cVaapiDevice owns it)
         uint32_t fbId{};      ///< KMS FB object ID; 0 = invalid/unregistered
         AVFrame *frame{};     ///< Owned AVFrame keeping the VA surface ref alive for KMS scanout
@@ -423,6 +430,9 @@ class cVaapiDisplay : public cThread {
     /// @p blankPlanes also detaches both planes in the SAME commit, mandatory for a runtime change:
     /// a framebuffer larger than the incoming mode makes the kernel reject the whole request (EINVAL).
     [[nodiscard]] auto ApplyDisplayMode(const drmModeModeInfo &mode, bool blankPlanes) -> bool;
+    /// "max bpc" for SDR: 10 when @p deepRequested and a mode of @p clockKhz carries 10-bit SDR
+    /// (DisplayCaps::SupportsDeepColor()), else 8; clamped to the property's range.
+    [[nodiscard]] auto SdrLinkBpc(bool deepRequested, uint32_t clockKhz) const noexcept -> uint64_t;
     /// Service a pending RequestDisplayMode() on the display thread (never any other): drop the frame
     /// queue, run the ALLOW_MODESET commit and invalidate the cached plane properties; on success, also
     /// drop both framebuffers and republish the output geometry.
@@ -446,10 +456,10 @@ class cVaapiDisplay : public cThread {
     [[nodiscard]] auto CommitOsdOnly() -> bool;
     /// Submit an atomic commit. flags==0 selects the nonblocking page-flip path; pass
     /// DRM_MODE_ATOMIC_ALLOW_MODESET for a synchronous transition. EBUSY fails without a log.
-    /// @p osdHdrCommit marks a commit touching the OSD plane under HDR: a NONBLOCK EINVAL retries
-    /// under ALLOW_MODESET (CDCLK bump) and latches; if the modeset also fails (or the commit was
-    /// already ALLOW_MODESET, such as an HDR transition) it suppresses OSD enables while HDR is active.
-    [[nodiscard]] auto CommitRequest(AtomicRequest &req, uint32_t flags, bool osdHdrCommit = false) -> bool;
+    /// @p osdDeepCommit marks a commit touching the OSD plane over a P010 video plane: a NONBLOCK EINVAL
+    /// retries under ALLOW_MODESET (CDCLK bump) and latches; if the modeset also fails (or the commit was
+    /// already ALLOW_MODESET, such as an HDR transition) it suppresses OSD enables while the plane is P010.
+    [[nodiscard]] auto CommitRequest(AtomicRequest &req, uint32_t flags, bool osdDeepCommit = false) -> bool;
     /// Export a VAAPI surface as a KMS framebuffer via PRIME. Takes ownership of vaapiFrame;
     /// the AVFrame ref is transferred to the returned DrmFramebuffer to keep the surface alive.
     [[nodiscard]] auto MapVaapiFrame(std::unique_ptr<VaapiFrame> vaapiFrame) const -> DrmFramebuffer;
@@ -486,7 +496,8 @@ class cVaapiDisplay : public cThread {
     /// FreeFilterGraphLocked on any thread): one VADisplay may not be driven from two threads at once.
     /// Precedes only the leaf mutexes (see the class lock order); the token deleter takes it alone.
     mutable cMutex vaDriverMutex;
-    mutable cMutex hdrStateMutex; ///< Guards stagedHdrState (decoder writes) and appliedHdrState
+    /// Guards stagedHdrState (decoder writes), appliedHdrState, appliedLinkBpc and deepColorLinkRequested
+    mutable cMutex hdrStateMutex;
     /// Guards modeRequest, modeRequestRejected, modeRequestPending and activeMode (written by the display
     /// thread).
     mutable cMutex modeRequestMutex;
@@ -646,17 +657,20 @@ class cVaapiDisplay : public cThread {
     /// HDR state of the latest commit: promoted when staged, rolled back if the commit fails (guarded by
     /// hdrStateMutex). AppendHdrOutputState() compares it with stagedHdrState.
     HdrStreamInfo appliedHdrState{};
+    uint64_t appliedLinkBpc{};          ///< "max bpc" of the latest commit (hdrStateMutex); 0 = not written yet
+    bool deepColorLinkRequested{};      ///< SetDeepColorLink() request (hdrStateMutex)
     DisplayCaps displayCaps{};          ///< KMS + EDID capability snapshot; set by ProbeHdrCapabilities()
     HdrConnectorProps hdrProps{};       ///< Connector HDR prop IDs (HDR_OUTPUT_METADATA, Colorspace, max bpc)
     uint32_t pendingDestroyHdrBlobId{}; ///< Previous blob ID to destroy on the next successful flip
     HdrStreamInfo stagedHdrState{};     ///< HDR state staged by SetHdrOutputState(); consumed by AppendHdrOutputState
 
-    // --- OSD over HDR ---
-    // OSD-over-HDR commit policy (display thread only; see CommitRequest()). On bandwidth-limited GPUs the OSD
-    // plane beside a 4K 10-bpc video plane forces a clock-bump modeset; no static cap predicts it, so it is
-    // detected at runtime. Reset on Initialize() and every mode change.
-    bool osdHdrNeedsModeset{}; ///< OSD-over-HDR commits must use ALLOW_MODESET (CDCLK bump needed).
-    bool osdHdrSuppressed{};   ///< Modeset fails too (bandwidth ceiling): block OSD enables under HDR.
+    // --- OSD over a 10-bit video plane ---
+    // OSD-over-P010 commit policy (display thread only; see CommitRequest()). On bandwidth-limited GPUs the OSD
+    // plane beside a 4K P010 video plane (HDR or 10-bit SDR) forces a clock-bump modeset; no static cap predicts
+    // it, so it is detected at runtime. Reset on Initialize() and every mode change.
+    bool osdDeepNeedsModeset{}; ///< OSD-over-P010 commits must use ALLOW_MODESET (CDCLK bump needed).
+    bool osdDeepSuppressed{};   ///< Modeset fails too (bandwidth ceiling): block OSD enables over P010.
+    bool videoPlaneDeep{};      ///< The video plane scans out a P010 fb; read by CommitOsdOnly()
 };
 
 #endif // VDR_VAAPIVIDEO_DISPLAY_H

@@ -11,7 +11,7 @@
  * display, audio). The pure byte-blob parsers are here and unit-testable; the live-handle I/O
  * that feeds them stays with the resource owner:
  *  - GpuCaps: ProbeGpuCaps() opens its own throwaway VADisplay, entirely here.
- *  - DisplayCaps: ParseEdidHdrCaps() (pure EDID) here; cVaapiDisplay's DRM connector/plane walk
+ *  - DisplayCaps: ParseEdidSinkCaps() (pure EDID) here; cVaapiDisplay's DRM connector/plane walk
  *    supplies the EDID blob and plane formats (it is interleaved with DRM property-ID capture,
  *    which must stay there).
  *  - AudioSinkCaps: ParseEldSinkCaps() (pure ELD) here; cAudioProcessor's ALSA control read
@@ -115,9 +115,13 @@ struct DisplayCaps {
     // ========================================================================
     // === EDID CTA-861 SINK FLAGS ===
     // ========================================================================
-    bool sinkBt2020Ycc{}; ///< Colorimetry Data Block advertises BT.2020 Y'CbCr
-    bool sinkHdr10Pq{};   ///< HDR Static Metadata block advertises EOTF SMPTE ST 2084 (HDR10)
-    bool sinkHlg{};       ///< HDR Static Metadata block advertises EOTF ARIB STD-B67 (HLG)
+    bool sinkBt2020Ycc{};   ///< Colorimetry Data Block advertises BT.2020 Y'CbCr
+    bool sinkDeepColor30{}; ///< Takes 10 bpc RGB: HDMI VSDB DC_30bit, or EDID 1.4 depth >= 10 without one
+    bool sinkHdmi{};        ///< HDMI VSDB present: its deep-color flags apply, not the EDID 1.4 depth
+    bool sinkHdr10Pq{};     ///< HDR Static Metadata block advertises EOTF SMPTE ST 2084 (HDR10)
+    bool sinkHlg{};         ///< HDR Static Metadata block advertises EOTF ARIB STD-B67 (HLG)
+    /// Highest TMDS clock the HDMI VSDB, HF-VSDB or HF-SCDB declares, in kHz; 0 = none declared (no limit known)
+    uint32_t sinkMaxTmdsKhz{};
 
     // ========================================================================
     // === QUERIES ===
@@ -129,13 +133,19 @@ struct DisplayCaps {
     /// True iff both the display hardware and the sink declare support for @p kind.
     /// Used by HdrMode::Auto; HdrMode::On skips this and relies on CanDriveHdrPlane().
     [[nodiscard]] auto SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool;
+
+    /// True iff 10-bit SDR reaches the sink in a mode of @p modeClockKhz: a P010 video plane with the BT.709
+    /// COLOR_ENCODING, a "max bpc" that reaches 10, a sink that declares 30-bit deep color, and a 10 bpc TMDS
+    /// clock (1.25x the pixel clock) within its declared limit. Beyond that limit the kernel falls back to
+    /// 8 bpc on its own, and a P010 plane would only cost bandwidth.
+    [[nodiscard]] auto SupportsDeepColor(uint32_t modeClockKhz) const noexcept -> bool;
 };
 
-/// OR the sink HDR bits (sinkHdr10Pq, sinkHlg, sinkBt2020Ycc) from a raw EDID blob into @p caps.
-/// Pure (no DRM dependency, unit-testable): walks every CTA-861 extension block for the HDR Static
-/// Metadata (EOTF) and Colorimetry data blocks. Every other field of @p caps is left alone; the
-/// live DRM walk in cVaapiDisplay fills those.
-auto ParseEdidHdrCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcept -> void;
+/// OR the sink bits (HDR EOTFs, BT.2020 YCC, deep color, TMDS limit) from a raw EDID blob into @p caps.
+/// Pure (no DRM dependency, unit-testable): reads the EDID 1.4 color depth of the base block and walks
+/// every CTA-861 extension block for the HDR Static Metadata, Colorimetry, HDMI and HDMI Forum blocks.
+/// Every other field of @p caps is left alone; the live DRM walk in cVaapiDisplay fills those.
+auto ParseEdidSinkCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcept -> void;
 
 // ============================================================================
 // === AUDIO SINK CAPABILITIES ===

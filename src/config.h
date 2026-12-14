@@ -148,6 +148,32 @@ inline constexpr int CONFIG_HDR_MODE_COUNT = static_cast<int>(HdrMode::Off) + 1;
 }
 
 // ============================================================================
+// === 10-BIT OUTPUT ===
+// ============================================================================
+
+/// User policy for 10-bit SDR output. Numeric values are part of the setup.conf wire format -- do not renumber.
+/// Auto widens the VPP output to P010 and raises the link to 10 bpc where the video plane, the connector and the
+/// sink EDID allow it. The link depth follows this setting, not the stream: a stream change never retrains HDMI.
+enum class DeepColorMode : uint8_t {
+    Off = 0,  ///< NV12 output and an 8 bpc link for SDR (the default)
+    Auto = 1, ///< P010 output and a 10 bpc link where the display can carry them
+};
+
+/// Derived from the last enumerator so it cannot drift
+inline constexpr int CONFIG_DEEP_COLOR_MODE_COUNT = static_cast<int>(DeepColorMode::Auto) + 1;
+
+/// Lowercase label for a DeepColorMode; same contract as PassthroughModeName().
+[[nodiscard]] constexpr auto DeepColorModeName(DeepColorMode mode) noexcept -> const char * {
+    switch (mode) {
+        case DeepColorMode::Off:
+            return trNOOP("off");
+        case DeepColorMode::Auto:
+            return "auto";
+    }
+    return "?"; // unreachable; keeps -Wreturn-type quiet
+}
+
+// ============================================================================
 // === VAAPI VPP DEINTERLACE MODES (internal, NOT a user option) ===
 // ============================================================================
 
@@ -585,8 +611,10 @@ struct VaapiConfig {
     /// Most recent first; an empty uri is an unused slot. Locked access only, see MediaBookmark.
     std::array<MediaBookmark, CONFIG_BOOKMARK_CAPACITY> bookmarks;
     std::atomic<bool> clearOnChannelSwitch{false}; ///< Black frame on channel switch instead of leaving the last frame
-    DisplayConfig display;                         ///< Default output mode; written only before threads start
-    std::atomic<HdrMode> hdrMode{HdrMode::Auto};   ///< Re-read on every codec change / filter-graph rebuild
+    /// 10-bit SDR output; re-read on every filter-graph rebuild, the link depth by the display (SetDeepColorLink())
+    std::atomic<DeepColorMode> deepColor{DeepColorMode::Off};
+    DisplayConfig display;                                  ///< Default output mode; written only before threads start
+    std::atomic<HdrMode> hdrMode{HdrMode::Auto};            ///< Re-read on every codec change / filter-graph rebuild
     std::atomic<QuickAction> quickAction{QuickAction::Off}; ///< Main-menu hook behavior; read by the VDR main thread
     /// Diagnostic tracing (-t / --trace, SVDRP TRACE on|off); never persisted. Hot paths read it relaxed via
     /// IsTraceEnabled().
@@ -623,6 +651,7 @@ struct VaapiConfig {
     std::atomic<uint32_t> hyperionTest{0};
 
     // --- Post-processing policies (re-read on every filter-graph rebuild) ---
+    std::atomic<bool> deband{false};                                     ///< Software debanding (gradfun)
     std::atomic<DeinterlaceMode> deinterlaceMode{DeinterlaceMode::Auto}; ///< Deinterlacer selection
     std::atomic<int> denoiseLevel{CONFIG_DENOISE_LEVEL_DEFAULT};         ///< Strength for DenoiseMode::Hw
     std::atomic<DenoiseMode> denoiseMode{DenoiseMode::Auto};             ///< Denoise selection

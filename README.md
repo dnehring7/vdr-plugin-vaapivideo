@@ -212,13 +212,19 @@ If this line is missing, the plugin will not start — verify the driver
 (step 4) and the render-node permissions (step 3).
 
 For deeper diagnostics, a standalone probe tool reports decode profiles (with
-the driver's maximum picture size), VPP filters, surface formats, a real
-64×64 P010 → NV12 conversion (allocating both surfaces does not prove the
-10-bit → 8-bit path), HDR tone mapping (including the HLG → HDR10 H2H path),
-variable refresh rate support (kernel `vrr_capable` / `VRR_ENABLED` plus the
-sink's advertised VRR ranges: HDMI 2.1 game-VRR, AMD FreeSync, and VESA range
-limits), the sink's EDID HDR capabilities, and per DRM plane its video/OSD
-formats and the CRTCs it can scan out on.
+the driver's maximum picture size), VPP filters, surface formats, real 64×64
+conversions between P010 and NV12 in both directions (allocating both surfaces
+does not prove the 10-bit → 8-bit or the 8-bit → 10-bit path), HDR tone mapping
+(including the HLG → HDR10 H2H path), variable refresh rate support (kernel
+`vrr_capable` / `VRR_ENABLED` plus the sink's advertised VRR ranges: HDMI 2.1
+game-VRR, AMD FreeSync, and VESA range limits), the sink's EDID HDR
+capabilities, and per DRM plane its video/OSD formats and the CRTCs it can scan
+out on.
+For the link, it shows the deep color depths and TMDS limits from the sink's
+EDID, and which modes get 10 bpc once `max bpc` asks for 10 (which HDR and
+10-bit output do). Above the TMDS limit the kernel falls back to 8 bpc on its
+own. Run as root on an Intel GPU, it also shows the depth and clock the link
+runs at now, read from the kernel's debugfs.
 It is built on demand:
 
     make probe
@@ -296,10 +302,12 @@ Defaults are in **bold**.
 | `Deinterlacing`                  | **auto** / hardware: motion adaptive / weave / bob / software: bwdif / w3fdif | Deinterlacer policy (see [Post-processing](#post-processing)) |
 | `Denoising`                      | **auto** / off / software: light / medium / hardware | Denoise policy                                                                   |
 | `Denoising strength`             | 1 … 64 (**4**)   | Strength of `hardware` denoising; listed only while it is selected                                   |
+| `Debanding`                      | **off** / on     | Dither away the steps of 8-bit gradients (see [Post-processing](#post-processing))                   |
 | `Scaling`                        | **auto (hardware, HQ)** / hardware: fast / software: lanczos (HQ) / bilinear (fast) | Scaler selection                                  |
 | `Sharpening`                     | **auto** / off / software: light / medium / hardware | Sharpen policy                                                                   |
 | `Sharpening strength`            | 1 … 64 (**20**)  | Strength of `hardware` sharpening; listed only while it is selected                                  |
 | `HDR passthrough`                | **auto** / on / off | HDR10 / HLG output policy (see [HDR](#hdr))                                                       |
+| `10-bit output`                  | **off** / auto   | 10-bit SDR output where the display carries it (see [Post-processing](#post-processing))             |
 | **Display mode** | | |
 | `Match refresh rate`             | **off** / on     | Track the source frame rate with the display refresh rate                                            |
 | `Match resolution`               | **off** / on     | Track the source coded size with the display resolution                                              |
@@ -389,9 +397,9 @@ a residual offset remains after the sync controller has settled. See
 
 ### Post-processing
 
-Deinterlace, denoise, scaling, and sharpen are four independent policies. They
-all default to **auto**: the GPU deinterlaces and scales on the zero-copy VAAPI
-VPP path, with no denoise and no sharpening. Each option's label says where it
+Deinterlace, denoise, debanding, scaling, and sharpen are independent
+policies. By default the GPU deinterlaces and scales on the zero-copy VAAPI VPP
+path, with no denoise, no debanding, and no sharpening. Each option's label says where it
 runs: `auto`, `off`, and `hardware` choices stay on the GPU; a `software:`
 choice moves the frame to system memory once, runs the software filters there,
 and uploads the result for the GPU to finish. Because there is only that one
@@ -413,6 +421,22 @@ a rebuild would lose the pictures the deinterlacer still holds.
   scenes then band, SD and HD alike. For sources noisy enough to be worth that,
   `hardware` runs the GPU denoiser at `Denoising strength`, and
   `software: light / medium` are `hqdn3d` presets.
+- **Debanding** — broadcast encoders leave visible steps in smooth 8-bit
+  gradients (skies, sunsets, dark fades); the steps are in the stream, not in
+  the GPU's processing. `on` smooths and dithers them with `gradfun` in
+  software, before the scaler, so the scaler interpolates the dither instead
+  of enlarging the steps. It helps on an 8-bit display too. It is a software
+  filter like the `software:` choices, with the same round trip; it runs on
+  8-bit SD and HD sources (an HD source upscaled to 4K included), not on UHD
+  sources, deeper sources, HDR, trick play, or stills.
+- **10-bit output** — `auto` makes the GPU output 10 bits (P010) for SDR and
+  allows the link 10 bpc where the video plane, the connector, and the sink
+  EDID support it in the current mode. It keeps the in-between levels that
+  scaling and debanding produce, which 8-bit output would round back onto the
+  source's steps; on its own it cannot remove the steps a source already has.
+  SDR stream changes keep the link depth. The bandwidth check assumes RGB over
+  HDMI TMDS, so HDMI 2.0 keeps 4K at 50/60 Hz at 8 bits. HDR passthrough is
+  independent of this setting.
 - **Sharpening** — `auto` and `off` leave the picture alone: a sharpener puts
   dark rims around text and edges and lifts compression noise, and at native
   resolution it only loses detail. For those who prefer a crisper look,

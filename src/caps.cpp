@@ -430,6 +430,15 @@ auto DisplayCaps::SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool {
     return false;
 }
 
+auto DisplayCaps::SupportsDeepColor(uint32_t modeClockKhz) const noexcept -> bool {
+    if (!planeSupportsP010 || !planeColorEncodingBt709 || !hasMaxBpc || maxBpcSupported < 10 || !sinkDeepColor30) {
+        return false;
+    }
+    // 10 bpc RGB raises the TMDS clock by 10/8. 64-bit: a 4K mode's 594000 kHz times 10 still fits 32 bits, but
+    // the product of a bogus EDID clock may not.
+    return sinkMaxTmdsKhz == 0 || (static_cast<uint64_t>(modeClockKhz) * 10U) / 8U <= sinkMaxTmdsKhz;
+}
+
 namespace {
 
 // CTA-861-G sec.7.5.13 HDR Static Metadata Data Block (extended tag 0x06):
@@ -443,11 +452,31 @@ constexpr size_t EDID_BLOCK_BYTES = 128;                 ///< Every EDID block i
 constexpr size_t EDID_CHECKSUM_OFFSET = 127;             ///< Byte 127 is the block checksum (not a data block)
 constexpr size_t EDID_EXTENSION_COUNT_OFFSET = 126;      ///< Byte 126 of base block: number of extension blocks
 
-/// Parse one 128-byte CTA-861 extension block (tag 0x02) for HDR EOTF and BT.2020 YCC. Per
-/// CTA-861-G sec.7.3 a DTD offset of 0 means "no DTDs"; data blocks then span [4, checksum).
-/// Malformed blocks are ignored. Results are OR'd into @p caps, so several extension blocks
-/// accumulate.
+// EDID 1.4 sec.3.6.1 Video Input Definition (base block byte 20), digital input (bit 7): bits 6..4 = color bit
+// depth, 1 = 6, 2 = 8, 3 = 10 ... 6 = 16 bpc; 0 undefined, 7 reserved. Only from revision 4 on.
+constexpr size_t EDID_REVISION_OFFSET = 19;  ///< Base block byte 19: EDID revision (4 for EDID 1.4)
+constexpr size_t EDID_INPUT_OFFSET = 20;     ///< Base block byte 20: video input definition
+constexpr uint8_t EDID_INPUT_DIGITAL = 0x80; ///< Video input definition: digital input
+constexpr uint8_t EDID_DEPTH_10_BPC = 3;     ///< Color bit depth code for 10 bpc
+constexpr uint8_t EDID_DEPTH_16_BPC = 6;     ///< Highest defined color bit depth code (16 bpc)
+
+// HDMI 1.4b sec.8.3.2 HDMI Vendor-Specific Data Block (tag 3, OUI 00-0C-03, little-endian in the block); payload
+// offsets count from the byte after the block header: [5] bit 4 = DC_30bit, [6] = Max_TMDS_Clock / 5 MHz.
+// HDMI 2.1 sec.10.3.2 HF-VSDB (tag 3, OUI C4-5D-D8) and HF-SCDB (extended tag 0x79, two bytes after the tag
+// where the HF-VSDB has its OUI): [4] = Max_TMDS_Character_Rate / 5 MHz, 0 = no rate above 340 MHz.
+constexpr std::array<uint8_t, 3> CEA_OUI_HDMI{0x03, 0x0C, 0x00};       ///< HDMI Licensing OUI, block byte order
+constexpr std::array<uint8_t, 3> CEA_OUI_HDMI_FORUM{0xD8, 0x5D, 0xC4}; ///< HDMI Forum OUI, block byte order
+constexpr uint8_t CEA_EXT_TAG_HF_SCDB = 0x79;                          ///< HDMI Forum Sink Capability Data Block
+constexpr uint8_t CEA_HDMI_DC_30BIT = 1U << 4;                         ///< HDMI VSDB byte 6: 10 bpc deep color
+constexpr uint32_t CEA_TMDS_STEP_KHZ = 5000;                           ///< Unit of every Max_TMDS field
+
+/// Parse one 128-byte CTA-861 extension block (tag 0x02) for HDR EOTF, BT.2020 YCC, deep color and the TMDS
+/// limit. Per CTA-861-G sec.7.3 a DTD offset of 0 means "no DTDs"; data blocks then span [4, checksum).
+/// Malformed blocks are ignored. Results are OR'd into @p caps, so several extension blocks accumulate.
 auto ParseCtaExtension(std::span<const uint8_t> ext, DisplayCaps &caps) noexcept -> void {
+    const auto raiseTmds = [&caps](uint8_t field) noexcept -> void {
+        caps.sinkMaxTmdsKhz = std::max(caps.sinkMaxTmdsKhz, field * CEA_TMDS_STEP_KHZ);
+    };
     if (ext.size() < 4 || ext[0] != 0x02) {
         return;
     }
@@ -475,6 +504,21 @@ auto ParseCtaExtension(std::span<const uint8_t> ext, DisplayCaps &caps) noexcept
             } else if (extTag == 0x05 && payload.size() >= 2) {
                 // Colorimetry Data Block (sec.7.5.6): payload[1] = colorimetry bitmap.
                 caps.sinkBt2020Ycc = caps.sinkBt2020Ycc || (payload[1] & EDID_COLORIMETRY_BT2020_YCC) != 0;
+            } else if (extTag == CEA_EXT_TAG_HF_SCDB && payload.size() >= 5) {
+                raiseTmds(payload[4]);
+            }
+        } else if (blockTag == 3 && payload.size() >= 3) {
+            const auto oui = payload.first<3>();
+            if (std::ranges::equal(oui, CEA_OUI_HDMI)) {
+                caps.sinkHdmi = true;
+                if (payload.size() >= 6) {
+                    caps.sinkDeepColor30 = caps.sinkDeepColor30 || (payload[5] & CEA_HDMI_DC_30BIT) != 0;
+                }
+                if (payload.size() >= 7) {
+                    raiseTmds(payload[6]);
+                }
+            } else if (std::ranges::equal(oui, CEA_OUI_HDMI_FORUM) && payload.size() >= 5) {
+                raiseTmds(payload[4]);
             }
         }
         offset += 1 + payloadLen;
@@ -483,7 +527,7 @@ auto ParseCtaExtension(std::span<const uint8_t> ext, DisplayCaps &caps) noexcept
 
 } // namespace
 
-auto ParseEdidHdrCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcept -> void {
+auto ParseEdidSinkCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcept -> void {
     if (edid.size() < EDID_BLOCK_BYTES) {
         return;
     }
@@ -495,6 +539,12 @@ auto ParseEdidHdrCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcept
             break;
         }
         ParseCtaExtension(edid.subspan(extOffset, EDID_BLOCK_BYTES), caps);
+    }
+    // An HDMI sink states deep color in its VSDB alone (the kernel reads it there too); the EDID 1.4 depth is
+    // the DisplayPort sink's statement.
+    if (!caps.sinkHdmi && edid[EDID_REVISION_OFFSET] >= 4 && (edid[EDID_INPUT_OFFSET] & EDID_INPUT_DIGITAL) != 0) {
+        const auto depth = static_cast<uint8_t>((edid[EDID_INPUT_OFFSET] >> 4U) & 0x07U);
+        caps.sinkDeepColor30 = depth >= EDID_DEPTH_10_BPC && depth <= EDID_DEPTH_16_BPC;
     }
 }
 

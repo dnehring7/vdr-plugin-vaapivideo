@@ -248,8 +248,8 @@ GPU VPP domain (default; every auto / off / hardware choice):
   SW decode: [bwdif|yadif] → format=nv12|p010le → [crop] → hwupload → [denoise_vaapi] → scale_vaapi [→ sharpness_vaapi] [→ fps]
   HW decode: [deinterlace_vaapi=rate=field] → [denoise_vaapi] → [crop] → scale_vaapi [→ sharpness_vaapi] [→ fps]
 
-Hybrid SW/HW domain (a sw-* preset is active) — HW decode adds one hwdownload; all paths end with one hwupload:
-  [hwdownload (HW decode only)] → [bwdif|w3fdif] → [hqdn3d] → [crop → swscale] → [unsharp] → hwupload → [denoise_vaapi] → [crop] → [scale_vaapi] [→ sharpness_vaapi] [→ fps]
+Hybrid SW/HW domain (a sw-* preset or debanding is active) — HW decode adds one hwdownload; all paths end with one hwupload:
+  [hwdownload (HW decode only)] → [bwdif|w3fdif] → [hqdn3d] → [gradfun] → [crop → swscale] → [unsharp] → hwupload → [denoise_vaapi] → [crop] → [scale_vaapi] [→ sharpness_vaapi] [→ fps]
 ```
 
 Frames leave the chain with the filters' own timestamps, rescaled from the
@@ -263,14 +263,16 @@ ghost-field drop recognizes the first output by that stamp.
 
 Bracketed nodes are conditional. In the GPU VPP domain the chain forks again on
 decode path (`isSoftwareDecode`): a SW-decoded frame is uploaded mid-chain
-(`format=nv12|p010le`, `p010le` under HDR, then `hwupload`), while a HW-decoded
-frame deinterlaces and scales natively. The deinterlacer runs on interlaced
-input at field rate; trick mode swaps in one at frame rate (`yadif`, or
-`deinterlace_vaapi` bob), and a still picture skips it, since a temporal
-deinterlacer would hold the lone frame back. `[hqdn3d]` / `[unsharp]` run only
-for a `sw-*` preset and `[denoise_vaapi]` / `[sharpness_vaapi]` only for a
-hardware strength — nothing denoises or sharpens by default, because removing
-the grain lets 8-bit gradients band and sharpening rims edges. The VPP pair
+(`format=nv12|p010le`, `p010le` under HDR or for a 10-bit source with 10-bit
+output, then `hwupload`), while a HW-decoded frame deinterlaces and scales
+natively. The deinterlacer runs on interlaced input at field rate; trick mode
+swaps in one at frame rate (`yadif`, or `deinterlace_vaapi` bob), and a still
+picture skips it, since a temporal deinterlacer would hold the lone frame back.
+`[gradfun]` runs only with debanding on, `[hqdn3d]` / `[unsharp]` only for a
+`sw-*` preset, and `[denoise_vaapi]` / `[sharpness_vaapi]` only for a hardware
+strength — nothing denoises, debands, or sharpens by default: removing the
+grain lets 8-bit gradients band, sharpening rims edges, and debanding costs the
+CPU round trip. The VPP pair
 skips UHD and the trick / still chain, and `denoise_vaapi` drops out when
 scaling runs in software, whose segment then holds its slot. `[crop]` is active
 only while a manual-zoom preset is, and `[fps]` per invariant 3. In the GPU VPP

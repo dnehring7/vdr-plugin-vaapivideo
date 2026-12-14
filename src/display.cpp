@@ -281,9 +281,10 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     PublishOutputGeometry(displayMode);
     // The first commit must rewrite every stateful property, whatever a prior session left in the kernel.
     ResetPlaneStateCaches();
-    // Re-arm the OSD-over-HDR commit-path probe (see CommitRequest).
-    osdHdrNeedsModeset = false;
-    osdHdrSuppressed = false;
+    // Re-arm the OSD-over-P010 commit-path probe (see CommitRequest).
+    osdDeepNeedsModeset = false;
+    osdDeepSuppressed = false;
+    videoPlaneDeep = false;
     // Re-arm lifecycle flags: Shutdown() leaves stopping/isClearing latched and hasExited set,
     // so a re-Initialize()'d consumer thread would otherwise exit immediately.
     hasExited.store(false, std::memory_order_release);
@@ -887,10 +888,25 @@ auto cVaapiDisplay::WaitForOsdHidden(uint32_t fbId) -> void {
     return appliedHdrState.kind;
 }
 
+auto cVaapiDisplay::SetDeepColorLink(bool enable) -> void {
+    const cMutexLock lock(&hdrStateMutex);
+    deepColorLinkRequested = enable;
+}
+
 auto cVaapiDisplay::SetHdrOutputState(const HdrStreamInfo &info) -> void {
     // The lock keeps the display thread from reading a torn mastering / content-light struct.
     const cMutexLock lock(&hdrStateMutex);
     stagedHdrState = info;
+}
+
+[[nodiscard]] auto cVaapiDisplay::SupportsDeepColorOutput() const -> bool {
+    return displayCaps.SupportsDeepColor(GetActiveMode().clock);
+}
+
+[[nodiscard]] auto cVaapiDisplay::SdrLinkBpc(bool deepRequested, uint32_t clockKhz) const noexcept -> uint64_t {
+    // The decoder's P010 check: where it keeps NV12, a deeper link would carry nothing and cost a retrain.
+    const bool deep = deepRequested && displayCaps.SupportsDeepColor(clockKhz);
+    return std::clamp<uint64_t>(deep ? 10U : 8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax);
 }
 
 [[nodiscard]] auto cVaapiDisplay::SupportsHdrPassthrough(StreamHdrKind kind) const noexcept -> bool {
@@ -1155,7 +1171,7 @@ cVaapiDisplay::DrmFramebuffer::~DrmFramebuffer() noexcept {
 }
 
 cVaapiDisplay::DrmFramebuffer::DrmFramebuffer(DrmFramebuffer &&other) noexcept
-    : drmFd(other.drmFd), fbId(other.fbId), frame(other.frame), gemHandle(other.gemHandle),
+    : deep(other.deep), drmFd(other.drmFd), fbId(other.fbId), frame(other.frame), gemHandle(other.gemHandle),
       graphToken(std::move(other.graphToken)), height(other.height), modifier(other.modifier), width(other.width) {
     other.drmFd = -1; // prevents double-release in moved-from destructor
     other.fbId = 0;
@@ -1175,6 +1191,7 @@ auto cVaapiDisplay::DrmFramebuffer::operator=(DrmFramebuffer &&other) noexcept -
             drm_gem_close closeArgs{.handle = gemHandle, .pad = 0};
             drmIoctl(drmFd, DRM_IOCTL_GEM_CLOSE, &closeArgs);
         }
+        deep = other.deep;
         drmFd = other.drmFd;
         fbId = other.fbId;
         frame = other.frame;
@@ -1516,7 +1533,7 @@ namespace {
 
 auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     // The DRM I/O lives here because hdrProps belongs to cVaapiDisplay; the pure EDID parse is
-    // ParseEdidHdrCaps() (caps.cpp). Clear first: a re-probe must not inherit bits from the previous sink.
+    // ParseEdidSinkCaps() (caps.cpp). Clear first: a re-probe must not inherit bits from the previous sink.
     hdrProps = HdrConnectorProps{};
     displayCaps = DisplayCaps{};
 
@@ -1570,7 +1587,7 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     }
 
     if (!edidBlob.empty()) {
-        ParseEdidHdrCaps(std::span<const uint8_t>{edidBlob.data(), edidBlob.size()}, displayCaps);
+        ParseEdidSinkCaps(std::span<const uint8_t>{edidBlob.data(), edidBlob.size()}, displayCaps);
     }
     // P010 and COLOR_ENCODING flags come from BindDrmPlane(NV12).
     displayCaps.planeSupportsP010 = (videoPlaneId != 0) && videoProps.supportsP010;
@@ -1583,11 +1600,12 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     displayCaps.maxBpcSupported = static_cast<uint8_t>(std::clamp<uint64_t>(hdrProps.maxBpcMax, 8U, 16U));
 
     isyslog("vaapivideo/display: HDR caps -- connector: metadata=%s colorspace=%s max_bpc=%s[%lu..%lu]; "
-            "sink: pq=%s hlg=%s bt2020ycc=%s; plane: p010=%s bt2020enc=%s",
+            "sink: pq=%s hlg=%s bt2020ycc=%s deepcolor30=%s tmds=%uMHz; plane: p010=%s bt2020enc=%s",
             hdrProps.hdrOutputMetadata ? "yes" : "no", hdrProps.colorspaceValid ? "yes" : "no",
             hdrProps.maxBpc ? "yes" : "no", static_cast<unsigned long>(hdrProps.maxBpcMin),
             static_cast<unsigned long>(hdrProps.maxBpcMax), displayCaps.sinkHdr10Pq ? "yes" : "no",
             displayCaps.sinkHlg ? "yes" : "no", displayCaps.sinkBt2020Ycc ? "yes" : "no",
+            displayCaps.sinkDeepColor30 ? "yes" : "no", displayCaps.sinkMaxTmdsKhz / 1000U,
             displayCaps.planeSupportsP010 ? "yes" : "no", displayCaps.planeColorEncodingBt2020 ? "yes" : "no");
 }
 
@@ -1628,15 +1646,21 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     req.AddProperty(connectorId, modesetProps.connectorCrtcId, crtcId);
     // SDR baseline for the HDR connector properties in this same commit, clearing what a previous client
     // left (BT.2020 / 10 bpc). A separate ALLOW_MODESET would retrain the HDMI link again, and an AVR locked
-    // onto an IEC61937 bitstream then drops out of passthrough and plays the payload as PCM noise.
+    // onto an IEC61937 bitstream then drops out of passthrough and plays the payload as PCM noise. The SDR
+    // depth is the 10-bit setting's, so its first frame needs no second retrain either.
     if (hdrProps.hdrOutputMetadata != 0) {
         req.AddProperty(connectorId, hdrProps.hdrOutputMetadata, 0);
     }
     if (hdrProps.colorspaceValid) {
         req.AddProperty(connectorId, hdrProps.colorspace, hdrProps.colorspaceDefault);
     }
+    bool deepRequested = false;
+    {
+        const cMutexLock lock(&hdrStateMutex);
+        deepRequested = deepColorLinkRequested;
+    }
+    const uint64_t sdrBpc = hdrProps.maxBpc != 0 ? SdrLinkBpc(deepRequested, mode.clock) : 0;
     if (hdrProps.maxBpc != 0) {
-        const uint64_t sdrBpc = std::clamp<uint64_t>(8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax);
         req.AddProperty(connectorId, hdrProps.maxBpc, sdrBpc);
     }
 
@@ -1663,6 +1687,7 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     {
         const cMutexLock lock(&hdrStateMutex);
         appliedHdrState = HdrStreamInfo{};
+        appliedLinkBpc = sdrBpc;
     }
     // The commit wrote HDR_OUTPUT_METADATA=0, so the kernel dropped its infoframe blob reference: destroy
     // the blobs, as merely zeroing the ids would leak one per mode change during HDR playback.
@@ -1674,9 +1699,12 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
             *blobId = 0;
         }
     }
-    // Fresh CDCLK headroom: re-probe so a smaller HDR mode isn't needlessly forced onto sync commits.
-    osdHdrNeedsModeset = false;
-    osdHdrSuppressed = false;
+    // Fresh CDCLK headroom: re-probe so a smaller P010 mode isn't needlessly forced onto sync commits.
+    osdDeepNeedsModeset = false;
+    osdDeepSuppressed = false;
+    if (blankPlanes) {
+        videoPlaneDeep = false;
+    }
     return true;
 }
 
@@ -1930,16 +1958,29 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
     // decoder's SetHdrOutputState().
     HdrStreamInfo staged;
     HdrStreamInfo applied;
+    bool deepRequested = false;
+    uint64_t appliedBpc = 0;
+    const uint32_t clockKhz = GetActiveMode().clock;
     {
         const cMutexLock lock(&hdrStateMutex);
         staged = stagedHdrState;
         applied = appliedHdrState;
+        deepRequested = deepColorLinkRequested;
+        appliedBpc = appliedLinkBpc;
     }
-    if (IsSameHdrOutputState(staged, applied)) {
-        return false; // also an SDR first frame: ApplyDisplayMode() pre-programmed the SDR baseline
-    }
-
     const bool wantActive = (staged.kind != StreamHdrKind::Sdr);
+    // 10 bpc for HDR, the 10-bit setting's depth for SDR, clamped to the advertised range: some HDR-only
+    // displays expose a minimum above 8 bpc and would reject an unconditional 8.
+    uint64_t linkBpc = 0;
+    if (hdrProps.maxBpc != 0) {
+        linkBpc = wantActive ? std::clamp<uint64_t>(10U, hdrProps.maxBpcMin, hdrProps.maxBpcMax)
+                             : SdrLinkBpc(deepRequested, clockKhz);
+    }
+    // A changed 10-bit setting moves the link depth alone. Unchanged also covers an SDR first frame, whose
+    // baseline ApplyDisplayMode() pre-programmed.
+    if (IsSameHdrOutputState(staged, applied) && linkBpc == appliedBpc) {
+        return false;
+    }
     uint32_t newBlobId = 0;
 
     if (wantActive && hdrProps.hdrOutputMetadata != 0) {
@@ -1965,11 +2006,7 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
         appended = true;
     }
     if (hdrProps.maxBpc != 0) {
-        // 10 bpc for HDR, 8 for SDR, clamped to the advertised range: some HDR-only displays expose a
-        // minimum above 8 bpc and would reject an unconditional 8.
-        const uint64_t requestedBpc = wantActive ? 10U : 8U;
-        const uint64_t bpc = std::clamp(requestedBpc, hdrProps.maxBpcMin, hdrProps.maxBpcMax);
-        req.AddProperty(connectorId, hdrProps.maxBpc, bpc);
+        req.AddProperty(connectorId, hdrProps.maxBpc, linkBpc);
         appended = true;
     }
 
@@ -1980,10 +2017,11 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
     {
         const cMutexLock lock(&hdrStateMutex);
         appliedHdrState = staged;
+        appliedLinkBpc = linkBpc;
     }
     if (appended) {
-        dsyslog("vaapivideo/display: HDR state -- committing kind=%s blob=%u", StreamHdrKindName(staged.kind),
-                newBlobId);
+        dsyslog("vaapivideo/display: HDR state -- committing kind=%s blob=%u bpc=%llu", StreamHdrKindName(staged.kind),
+                newBlobId, static_cast<unsigned long long>(linkBpc));
     }
     return appended;
 }
@@ -2048,14 +2086,13 @@ auto cVaapiDisplay::AppendOsdPlane(AtomicRequest &req, const OsdOverlay &osd) co
     bool osdCommitted = false;
     uint32_t osdFbId = 0;
     uint64_t osdCommitGeneration = 0;
-    const bool hdrActive = GetActiveHdrKind() != StreamHdrKind::Sdr;
     {
         const cMutexLock lock(&osdMutex);
         if (!osdDirty) {
             return false;
         }
-        // PresentBuffer()'s rule: hides always land; enables wait while osdHdrSuppressed is latched under HDR.
-        if (currentOsd.fbId != 0 && osdHdrSuppressed && hdrActive) {
+        // PresentBuffer()'s rule: hides always land; enables wait while osdDeepSuppressed is latched over P010.
+        if (currentOsd.fbId != 0 && osdDeepSuppressed && videoPlaneDeep) {
             return false;
         }
         osdCommitGeneration = osdGeneration;
@@ -2076,7 +2113,7 @@ auto cVaapiDisplay::AppendOsdPlane(AtomicRequest &req, const OsdOverlay &osd) co
         return false;
     }
 
-    if (!CommitRequest(req, 0, /*osdHdrCommit=*/hdrActive)) {
+    if (!CommitRequest(req, 0, /*osdDeepCommit=*/videoPlaneDeep)) {
         return false;
     }
     const cMutexLock lock(&osdMutex);
@@ -2100,7 +2137,7 @@ namespace {
 
 } // namespace
 
-[[nodiscard]] auto cVaapiDisplay::CommitRequest(AtomicRequest &req, uint32_t flags, bool osdHdrCommit) -> bool {
+[[nodiscard]] auto cVaapiDisplay::CommitRequest(AtomicRequest &req, uint32_t flags, bool osdDeepCommit) -> bool {
     if (!req.GetHandle() || req.HasFailed()) [[unlikely]] {
         // Incomplete request: reporting success would let PresentBuffer() release the fb KMS still scans
         // out. No errno: the failure was at build time.
@@ -2119,7 +2156,7 @@ namespace {
     //   size, so SRC == CRTC and no plane scaler is involved.
     // flags==DRM_MODE_ATOMIC_ALLOW_MODESET: synchronous, no event, blocks the display thread. For
     //   ApplyDisplayMode(), the shutdown CRTC disable, HDR connector changes that may retrain the link,
-    //   and (osdHdrCommit fallback below) OSD-over-HDR frames on GPUs that need a CDCLK bump.
+    //   and (osdDeepCommit fallback below) OSD-over-P010 frames on GPUs that need a CDCLK bump.
     // The async page-flip flag is unused: it requires linear buffers, and VAAPI surfaces are tiled.
     const uint32_t commitFlags = (flags == 0) ? DISPLAY_PAGE_FLIP_COMMIT_FLAGS : flags;
     // The serial lets the event name its commit: one the watchdog gave up on can still deliver late.
@@ -2142,29 +2179,32 @@ namespace {
         return false;
     }
 
-    // OSD-over-HDR EINVAL on bandwidth-limited GPUs: the OSD plane beside the 4K 10-bpc video plane needs a
+    // OSD-over-P010 EINVAL on bandwidth-limited GPUs: the OSD plane beside a 4K P010 video plane needs a
     // clock bump only a modeset can apply, so every NONBLOCK flip is rejected. Retry the same req (a failed
     // commit leaves it intact) under ALLOW_MODESET: parts without cdclk squash may briefly retrain the link
-    // at OSD show/hide, but the menu is otherwise unusable over HDR. Latch so later frames skip NONBLOCK.
-    if (origErrno == EINVAL && osdHdrCommit) [[unlikely]] {
+    // at OSD show/hide, but the menu is otherwise unusable. Latch so later frames skip NONBLOCK.
+    if (origErrno == EINVAL && osdDeepCommit) [[unlikely]] {
         if ((commitFlags & DRM_MODE_ATOMIC_ALLOW_MODESET) == 0) {
-            if (!osdHdrNeedsModeset) {
-                isyslog("vaapivideo/display: OSD over HDR needs a modeset on this GPU -- synchronous commits while the "
-                        "OSD is shown (brief A/V interruptions possible)");
-                osdHdrNeedsModeset = true;
+            if (!osdDeepNeedsModeset) {
+                isyslog("vaapivideo/display: OSD over 10-bit video needs a modeset on this GPU -- synchronous commits "
+                        "while the OSD is shown (brief A/V interruptions possible)");
+                osdDeepNeedsModeset = true;
             }
             scanoutPhaseUs.store(0, std::memory_order_relaxed);
             if (CommitAtomic(drmFd, req.GetHandle(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0) {
                 return true; // sync path carries no PAGE_FLIP_EVENT -> isFlipPending stays clear
             }
+            if (errno != EINVAL) {
+                return false; // a transient failure says nothing about the bandwidth
+            }
         }
         // The modeset failed too: the config exceeds the bandwidth ceiling, which no flag can fix. Drop the
         // OSD plane (PresentBuffer() honors the latch) rather than spin on a doomed sync commit that also
         // stalls video: menu hidden, video plays.
-        if (!osdHdrSuppressed) {
-            isyslog("vaapivideo/display: OSD over HDR exceeds the display bandwidth on this GPU -- OSD hidden while "
-                    "HDR is active");
-            osdHdrSuppressed = true;
+        if (!osdDeepSuppressed) {
+            isyslog("vaapivideo/display: OSD over 10-bit video exceeds the display bandwidth on this GPU -- OSD "
+                    "hidden while the video is 10-bit");
+            osdDeepSuppressed = true;
         }
         return false;
     }
@@ -2290,6 +2330,7 @@ namespace {
     }
 
     DrmFramebuffer fb;
+    fb.deep = (format == DRM_FORMAT_P010);
     fb.drmFd = drmFd;
     fb.fbId = fbId;
     fb.gemHandle = gemHandle;
@@ -2377,9 +2418,11 @@ namespace {
     // HDR connector state before the plane color-space write, so each commit is one coherent HDR picture.
     // Snapshot for rollback on commit failure.
     HdrStreamInfo previousHdrState;
+    uint64_t previousLinkBpc = 0;
     {
         const cMutexLock lock(&hdrStateMutex);
         previousHdrState = appliedHdrState;
+        previousLinkBpc = appliedLinkBpc;
     }
     const uint32_t previousHdrBlobId = appliedHdrBlobId;
     bool hdrStateFailed = false;
@@ -2427,9 +2470,10 @@ namespace {
 
     // The OSD plane rides the same commit: separate commits let one plane lag a vblank and tear over
     // moving video. osdFbId is what the kernel scans out once this commit lands (0 when AppendOsdPlane()
-    // hides it). osdHdrSuppressed blocks only enables; hides always land (they only reduce plane load, and
-    // a plane enabled before HDR must stay closable). Blocked enables stay dirty and land once HDR ends.
-    const bool osdHidden = osdHdrSuppressed && hdrActive;
+    // hides it). osdDeepSuppressed blocks enables and detaches an OSD still attached (an omitted plane keeps
+    // scanning out); hides always land. Blocked enables stay dirty and land once the video plane leaves P010.
+    const bool deepScanout = fb.deep && !hidden;
+    const bool osdHidden = osdDeepSuppressed && deepScanout;
     bool osdCommitted = false;
     uint32_t osdFbId = 0;
     uint64_t osdCommitGeneration = 0;
@@ -2438,10 +2482,11 @@ namespace {
         const cMutexLock lock(&osdMutex);
         prevOsdFbId = lastCommittedOsdFbId;
         osdFbId = prevOsdFbId;
-        if (osdDirty && (currentOsd.fbId == 0 || !osdHidden)) {
+        const bool detach = osdHidden && prevOsdFbId != 0;
+        if (detach || (osdDirty && (currentOsd.fbId == 0 || !osdHidden))) {
             osdCommitted = true;
             osdCommitGeneration = osdGeneration;
-            if (currentOsd.fbId != 0) {
+            if (!osdHidden && currentOsd.fbId != 0) {
                 osdFbId = AppendOsdPlane(req, currentOsd) ? currentOsd.fbId : 0;
             } else if (osdPlaneId != 0) {
                 req.AddProperty(osdPlaneId, osdProps.fbId, 0);
@@ -2451,16 +2496,20 @@ namespace {
         }
     }
 
-    // Nonblocking page flip, except ALLOW_MODESET for HDR connector changes (they may retrain the link) and,
-    // once latched, OSD plane transitions over HDR that need a CDCLK bump (see CommitRequest()). Steady OSD
-    // repaints keep their data rate and stay on the flip path. HDR-transition commits carry osdHdrCommit as
-    // well, so a GPU at its bandwidth ceiling gets suppressed instead of spinning forever.
-    const bool osdHdrCommit = hdrActive && osdCommitted;
-    const bool osdTransition = osdFbId != prevOsdFbId;
-    const uint32_t commitFlags =
-        (hdrStateChanged || (osdHdrCommit && osdTransition && osdHdrNeedsModeset)) ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0U;
-    const bool success = CommitRequest(req, commitFlags, osdHdrCommit);
+    // Nonblocking page flip, except ALLOW_MODESET for HDR/link-depth connector changes (they may retrain the
+    // link) and, once latched, OSD plane transitions over P010 that need a CDCLK bump (see CommitRequest()).
+    // Steady OSD repaints keep their data rate and stay on the flip path. The first P010 frame under a shown
+    // OSD raises the plane load like an OSD enable, though the OSD itself is unchanged. Connector-change commits
+    // carry osdDeepCommit as well, so a GPU at its bandwidth ceiling gets suppressed instead of spinning forever.
+    const bool enteringDeepWithOsd = deepScanout && !videoPlaneDeep && osdFbId != 0;
+    const bool osdDeepCommit = enteringDeepWithOsd || (deepScanout && osdCommitted);
+    const bool osdTransition = enteringDeepWithOsd || osdFbId != prevOsdFbId;
+    const uint32_t commitFlags = (hdrStateChanged || (osdDeepCommit && osdTransition && osdDeepNeedsModeset))
+                                     ? DRM_MODE_ATOMIC_ALLOW_MODESET
+                                     : 0U;
+    const bool success = CommitRequest(req, commitFlags, osdDeepCommit);
     if (success) {
+        videoPlaneDeep = deepScanout;
         if (promoteVideoRect) {
             const cMutexLock lock(&videoRectMutex);
             videoRect = promoteRect;
@@ -2489,7 +2538,7 @@ namespace {
             const cMutexLock lock(&osdMutex);
             lastCommittedOsdFbId = osdFbId;
             if (osdGeneration == osdCommitGeneration) {
-                osdDirty = false;
+                osdDirty = osdHidden && currentOsd.fbId != 0; // a detached OSD returns once P010 ends
             }
             if (osdFbId != 0) {
                 lastOsdPixelBlendMode = 1; // AppendOsdPlane wrote it iff it differed.
@@ -2516,6 +2565,7 @@ namespace {
             {
                 const cMutexLock lock(&hdrStateMutex);
                 appliedHdrState = previousHdrState;
+                appliedLinkBpc = previousLinkBpc;
             }
             esyslog(
                 "vaapivideo/display: atomic commit failed during the HDR transition -- retrying with the next frame");

@@ -1550,6 +1550,9 @@ auto cVaapiDevice::RefreshVideoFilters() -> void {
     // re-reads vaapiConfig.
     if (IsHardwareReady() && decoder) { // acquire-gate the decoder read against an in-flight ATTA
         dsyslog("vaapivideo/device: filter policy refresh (rebuild)");
+        // Link depth before the rebuild, so the first P010 frame lands on the deeper link; unchanged is a no-op.
+        display->SetDeepColorLink(vaapi.caps.vppP010 &&
+                                  vaapiConfig.deepColor.load(std::memory_order_relaxed) == DeepColorMode::Auto);
         decoder->RequestFilterRebuild();
     }
 }
@@ -2895,6 +2898,9 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
     }
 
     display = std::make_unique<cVaapiDisplay>();
+    // Before Initialize(): its first modeset already programs the link depth, so 10-bit costs no second retrain.
+    display->SetDeepColorLink(vaapi.caps.vppP010 &&
+                              vaapiConfig.deepColor.load(std::memory_order_relaxed) == DeepColorMode::Auto);
     if (!display->Initialize(drmFd, vaapi.hwDeviceRef, crtcId, connectorId, activeMode)) [[unlikely]] {
         esyslog("vaapivideo/device: failed to initialize the display");
         display.reset();
