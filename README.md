@@ -375,6 +375,19 @@ DTS stream (it carries no profile) and an HD carrier the device refuses get
 the DTS core, which every DTS decoder plays. DTS Express and other streams
 without a core are decoded to PCM.
 
+**PCM precision:** Each HDMI ELD LPCM descriptor retains its channel, rate and
+bit-depth relationship. For an explicitly advertised 24-bit mode, decoded
+PCM first tries S32_LE on a fresh non-converting ALSA handle and requires at
+least 24 significant bits. Unknown or refused modes fall back to S16_LE;
+IEC61937 passthrough stays S16_LE. If ELD becomes valid after startup, the
+PCM output is renegotiated once, without retrying on every packet after a
+refusal. The optional `VDR-Lpcm24-v1.0` service reports DVD LPCM decode
+compatibility of the ready primary device, not physical sink precision.
+Packed stereo S16 remainder packets are promoted to S32 before resampling
+so mixed 16/24-bit packets retain the same filter history. On yaVDR with a
+24-bit-capable HDMI sink, S32_LE and S32-to-S32 conversion were observed
+with a 24-bit stereo FLAC source; this is not a bit-perfect HDMI capture.
+
 **`PCM channels`** — applies whenever audio is decoded to PCM (no passthrough,
 or a codec without IEC61937 framing such as AAC or MP2):
 
