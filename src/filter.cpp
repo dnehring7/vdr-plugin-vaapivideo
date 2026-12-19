@@ -215,20 +215,23 @@ constexpr const char *FILTER_SW_DEINT_BWDIF = "bwdif=deint=interlaced";
 constexpr const char *FILTER_SW_DEINT_W3FDIF = "w3fdif=filter=simple:deint=interlaced";
 ///@}
 
+// Option values are integers or fractions, never decimals: FFmpeg reads them with strtod(), which follows VDR's
+// locale, so under a decimal comma "1.2" stops at the '.' and the graph fails with EINVAL.
+
 ///@{
 /// Software denoise (hqdn3d luma_spatial:chroma_spatial:luma_tmp:chroma_tmp) presets.
-constexpr const char *FILTER_SW_DENOISE_MINIMAL = "hqdn3d=1.0:1.0:2.0:2.0";
-constexpr const char *FILTER_SW_DENOISE_ENHANCED = "hqdn3d=2.0:1.5:4.0:3.5";
+constexpr const char *FILTER_SW_DENOISE_MINIMAL = "hqdn3d=1:1:2:2";
+constexpr const char *FILTER_SW_DENOISE_ENHANCED = "hqdn3d=2:3/2:4:7/2";
 ///@}
 
 /// Software debanding: gradfun dithers the 8-bit steps a broadcast encoder leaves in smooth gradients. At the
 /// source resolution, before the scale, so the scaler interpolates the dither instead of enlarging the steps.
-constexpr const char *FILTER_SW_DEBAND = "gradfun=strength=1.2:radius=16";
+constexpr const char *FILTER_SW_DEBAND = "gradfun=strength=6/5:radius=16";
 
 ///@{
 /// Software sharpen (unsharp) presets.
-constexpr const char *FILTER_SW_SHARPEN_MILD = "unsharp=3:3:0.25:3:3:0.0";
-constexpr const char *FILTER_SW_SHARPEN_MEDIUM = "unsharp=5:5:0.5:5:5:0.0";
+constexpr const char *FILTER_SW_SHARPEN_MILD = "unsharp=3:3:1/4:3:3:0";
+constexpr const char *FILTER_SW_SHARPEN_MEDIUM = "unsharp=5:5:1/2:5:5:0";
 ///@}
 
 } // namespace

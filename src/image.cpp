@@ -966,10 +966,11 @@ auto RenderStillCanvas(const StillImage *image, const StillCanvasSpec &spec) -> 
         // Tone-mapped at the output size, so the costly float stages see only shown pixels. Linear 1.0 is diffuse
         // white; mobius stays linear up to 60% of it and rolls the rest into the top, up to the picture's own peak,
         // so highlights keep their detail (hable with peak=1 clips them). desat=0 keeps a photo's highlight colors.
+        // Fractions, not decimals: FFmpeg's strtod() follows VDR's locale (see the filter presets).
         chain = std::format("zscale=w={}:h={}:f=lanczos,zscale=t=linear:npl={},format=gbrpf32le,zscale=p=bt709,"
-                            "tonemap=mobius:param=0.6:desat=0:peak={:.3f},zscale=t=bt709:m=bt709:r=limited",
+                            "tonemap=mobius:param=3/5:desat=0:peak={:.0f}/1000,zscale=t=bt709:m=bt709:r=limited",
                             placement.width, placement.height, IMAGE_HDR_WHITE_NITS,
-                            std::max(1.0, image->peakNits / IMAGE_HDR_WHITE_NITS));
+                            1000.0 * std::max(1.0, image->peakNits / IMAGE_HDR_WHITE_NITS));
     }
     // A new reference: the graph takes a non-const frame, the master is shared and must stay untouched.
     const std::unique_ptr<AVFrame, FreeAVFrame> input{av_frame_clone(master)};

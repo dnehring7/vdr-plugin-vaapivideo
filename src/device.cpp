@@ -1025,14 +1025,15 @@ constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
     // HDR-to-SDR tonemap (FFmpeg wiki shape; zscale needs libzimg): PQ/HLG -> linear (npl=200, about
     // BT.2408 graphics white) -> gbrpf32le (linear samples need RGB) -> BT.709 gamut -> hable -> BT.709
     // gamma/matrix, PC range -> yuv420p (RunOneShotFilter appends rgb24).
-    //   peak=1.0 must be EXPLICIT: the default 0 derives the peak from MaxCLL/mastering metadata (~5 for
-    //     1000-nit HDR10) and grays the whites. 1.0 clips >= npl to white, right for an SDR grab.
+    //   peak=1 must be EXPLICIT: the default 0 derives the peak from MaxCLL/mastering metadata (~5 for
+    //     1000-nit HDR10) and grays the whites. 1 clips >= npl to white, right for an SDR grab. An integer:
+    //     FFmpeg's strtod() follows VDR's locale and rejects "1.0" under a decimal comma.
     //   r=pc (not tv) avoids swscale's TV->PC expansion clamping max RGB near Y=235.
     //   desat=1: the default 2 over-desaturates toward white.
     std::string videoChain;
     if (isHdr) {
         videoChain = "zscale=t=linear:npl=200,format=gbrpf32le,zscale=p=bt709,"
-                     "tonemap=hable:desat=1:peak=1.0,"
+                     "tonemap=hable:desat=1:peak=1,"
                      "zscale=t=bt709:m=bt709:r=pc,format=yuv420p";
     }
     if (const std::string layoutChain = BuildGrabLayoutChain(srcFrame.get(), *display); !layoutChain.empty()) {
