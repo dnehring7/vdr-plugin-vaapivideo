@@ -440,6 +440,8 @@ class cVaapiDisplay : public cThread {
     /// Publish @p mode's geometry to the lock-free getters and remap the scanout rects into the
     /// new mode. Shared by Initialize() and PerformDisplayModeChange().
     auto PublishOutputGeometry(const drmModeModeInfo &mode) -> void;
+    /// Display thread only: re-commit our mode blob after another client replaced it. True after a restore.
+    [[nodiscard]] auto RestoreDisplayMode() -> bool;
 
     // ========================================================================
     // === PRESENTATION ===
@@ -548,9 +550,12 @@ class cVaapiDisplay : public cThread {
     /// thread only): KMS never scales, so a stale-sized fb would be cropped, not shrunk. Cleared by the
     /// first fitting fb or the DISPLAY_MODE_RESIZE_WAIT_MS watchdog.
     bool awaitingResizedFb{};
+    /// Foreign MODE_ID (0: CRTC off) RestoreDisplayMode() failed on, so it is not retried (display thread only).
+    std::optional<uint64_t> foreignModeBlobId;
     /// Set by PerformDisplayModeChange() when the decoder must rebuild its VPP graph for the output mode (new
     /// size, or a rate to re-target); consumed by TakeGeometryChange().
     std::atomic<bool> geometryChanged{false};
+    cTimeMs modeCheckTimer{0};               ///< Paces RestoreDisplayMode() (display thread only)
     std::atomic<uint64_t> modeGeneration{0}; ///< Incremented after every successful runtime mode change
     /// Latest RequestDisplayMode() mode, kept once serviced (guarded by modeRequestMutex).
     drmModeModeInfo modeRequest{};

@@ -105,6 +105,8 @@ constexpr uint64_t DISPLAY_PAGE_FLIP_STUCK_MS = 200;
 constexpr uint32_t DISPLAY_PAGE_FLIP_TIMEOUT_VSYNCS = 2;
 
 // --- Runtime mode change ---
+/// RestoreDisplayMode() cadence: nothing signals the console taking the CRTC.
+constexpr int DISPLAY_MODE_CHECK_INTERVAL_MS = 1000;
 /// Watchdog on awaitingResizedFb: past it the video plane shows again even without an fb of the new size,
 /// so a filter chain that never delivers that size cannot strand the screen on black.
 constexpr uint64_t DISPLAY_MODE_RESIZE_WAIT_MS = 2000;
@@ -969,15 +971,24 @@ auto cVaapiDisplay::Action() -> void {
         // popped is on screen. Cleared before the pop below may set it again for the next frame.
         frameInFlight.store(false, std::memory_order_release);
 
-        // Runtime mode change, serviced here only: this thread owns every DRM commit and event, so the
-        // inline ALLOW_MODESET needs no extra lock and cannot stall the VDR main loop. After the flip gate,
-        // so the previous flip has completed before the CRTC is reprogrammed.
+        // Runtime mode change and RestoreDisplayMode(), serviced here only: this thread owns every DRM commit
+        // and event, so the inline ALLOW_MODESET needs no extra lock and cannot stall the VDR main loop. After
+        // the flip gate, so the previous flip has completed before the CRTC is reprogrammed.
         if (modeRequestPending.load(std::memory_order_acquire)) [[unlikely]] {
             PerformDisplayModeChange();
             gapStartMs = 0;
             peakGapMs = 0;
             warmupGraceUntil.Set(DISPLAY_WARMUP_GRACE_MS);
             continue;
+        }
+        if (modeCheckTimer.TimedOut()) [[unlikely]] {
+            modeCheckTimer.Set(DISPLAY_MODE_CHECK_INTERVAL_MS);
+            if (RestoreDisplayMode()) {
+                gapStartMs = 0;
+                peakGapMs = 0;
+                warmupGraceUntil.Set(DISPLAY_WARMUP_GRACE_MS);
+                continue;
+            }
         }
 
         // Yield importMutex to BeginStreamSwitch(). The counter reset keeps post-switch pre-roll re-presents
@@ -1674,6 +1685,7 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     }
 
     modeBlobId = newBlobId;
+    foreignModeBlobId.reset(); // freed blob IDs are reused: the next takeover may bring it back
     if (previousBlobId != 0 && drmModeDestroyPropertyBlob(drmFd, previousBlobId) != 0) [[unlikely]] {
         esyslog("vaapivideo/display: failed to destroy previous mode blob: %s", std::strerror(errno));
     }
@@ -1789,6 +1801,70 @@ auto cVaapiDisplay::PerformDisplayModeChange() -> void {
     }
 
     modesetActive.store(false, std::memory_order_release);
+}
+
+[[nodiscard]] auto cVaapiDisplay::RestoreDisplayMode() -> bool {
+    // fbcon restores its mode by force, DRM master or not, when the foreground VT returns to text mode: it takes
+    // every plane and swaps our blob (kept only for a byte-identical mode) or disables the CRTC. Flips that still
+    // fit keep landing, so nothing else brings our mode back before the next mode change.
+    const std::unique_ptr<drmModeObjectProperties, FreeDrmObjectProperties> crtcProps{
+        drmModeObjectGetProperties(drmFd, crtcId, DRM_MODE_OBJECT_CRTC)};
+    if (!crtcProps) [[unlikely]] {
+        return false;
+    }
+    uint64_t liveBlobId = modeBlobId;
+    for (uint32_t i = 0; i < crtcProps->count_props; ++i) {
+        if (crtcProps->props[i] == modesetProps.crtcModeId) {
+            liveBlobId = crtcProps->prop_values[i];
+            break;
+        }
+    }
+    if (liveBlobId == modeBlobId || liveBlobId == foreignModeBlobId) [[likely]] {
+        return false;
+    }
+
+    // Our own blob, still held by this fd. fbcon leaves the connector alone, so HDR and link depth stay out of
+    // the commit (no second retrain). Planes blanked: the console's fb may not fit our mode.
+    AtomicRequest req;
+    if (videoPlaneId != 0) {
+        req.AddProperty(videoPlaneId, videoProps.fbId, 0);
+        req.AddProperty(videoPlaneId, videoProps.crtcId, 0);
+    }
+    if (osdPlaneId != 0) {
+        req.AddProperty(osdPlaneId, osdProps.fbId, 0);
+        req.AddProperty(osdPlaneId, osdProps.crtcId, 0);
+    }
+    req.AddProperty(crtcId, modesetProps.crtcActive, 1);
+    req.AddProperty(crtcId, modesetProps.crtcModeId, modeBlobId);
+    req.AddProperty(connectorId, modesetProps.connectorCrtcId, crtcId);
+    atomicFailureLogCooldown.Set(0); // one try per foreign mode: always log its cause
+    const bool restored = CommitRequest(req, DRM_MODE_ATOMIC_ALLOW_MODESET);
+    // Either way fbcon took every plane: the next commit rewrites them all.
+    ResetPlaneStateCaches();
+    {
+        const cMutexLock lock(&osdMutex);
+        lastCommittedOsdFbId = 0;
+        osdDirty = true;
+        ++osdGeneration;
+    }
+    drmModeModeInfo mode{};
+    {
+        const cMutexLock lock(&modeRequestMutex);
+        mode = activeMode;
+    }
+    const double rateHz = static_cast<double>(ModeRefreshMilliHz(mode)) / 1000.0;
+    if (!restored) {
+        foreignModeBlobId = liveBlobId; // or this would retry every second
+        esyslog("vaapivideo/display: cannot restore %ux%u@%.3fHz%s after another DRM client set a mode -- not retried "
+                "until the mode changes",
+                mode.hdisplay, mode.vdisplay, rateHz, Stereo3dLabel(mode.flags));
+        return false;
+    }
+    foreignModeBlobId.reset(); // see ApplyDisplayMode()
+    videoPlaneDetached.store(true, std::memory_order_release);
+    isyslog("vaapivideo/display: another DRM client set a mode -- restored %ux%u@%.3fHz%s", mode.hdisplay,
+            mode.vdisplay, rateHz, Stereo3dLabel(mode.flags));
+    return true;
 }
 
 auto cVaapiDisplay::PublishOutputGeometry(const drmModeModeInfo &mode) -> void {
