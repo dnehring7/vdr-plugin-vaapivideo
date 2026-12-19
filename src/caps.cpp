@@ -630,6 +630,21 @@ constexpr std::array<std::pair<uint8_t, int>, 7> CEA_LPCM_RATE_BITS{{
 
 } // namespace
 
+auto AudioSinkCaps::SupportsPcm24(unsigned channels, unsigned rate) const noexcept -> bool {
+    if (!hasEld || channels == 0 || channels > 8) {
+        return false;
+    }
+    for (const auto &[bit, hz] : CEA_LPCM_RATE_BITS) {
+        if (rate == static_cast<unsigned>(hz)) {
+            return std::ranges::any_of(pcmProfiles, [channels, bit](const PcmProfile &profile) {
+                return channels <= profile.maxChannels && (profile.rateMask & bit) != 0 &&
+                       (profile.depthMask & 0x04U) != 0;
+            });
+        }
+    }
+    return false;
+}
+
 auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<AudioSinkCaps> {
     if (eld.size() < ELD_HEADER_BYTES) {
         return std::nullopt;
@@ -677,6 +692,8 @@ auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<Au
             case CEA_LPCM: {
                 // Stays within 2..8 without a clamp: the field starts at 2, and channels is at most 8.
                 caps.pcmMaxChannels = static_cast<uint8_t>(std::max<unsigned>(caps.pcmMaxChannels, channels));
+                caps.pcmProfiles.push_back({channels, static_cast<uint8_t>(sadByte1 & 0x7FU),
+                                            static_cast<uint8_t>(eld[sadAt + 2] & 0x07U)});
                 for (const auto &[bit, hz] : CEA_LPCM_RATE_BITS) {
                     if ((sadByte1 & bit) != 0) {
                         caps.pcmRates.push_back(hz);

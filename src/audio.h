@@ -82,7 +82,7 @@ struct PassthroughCarrier {
 
 /// Threaded ALSA audio renderer with IEC61937 passthrough and FFmpeg PCM decode fallback. Action() dequeues
 /// compressed packets and either wraps them as IEC61937 (the sink's ELD advertises the codec, or PassthroughMode::On)
-/// or decodes them to S16LE PCM. All public methods are thread-safe; audio.cpp describes the threading model.
+/// or decodes them to negotiated PCM. All public methods are thread-safe; audio.cpp describes the threading model.
 class cAudioProcessor : public cThread {
   public:
     cAudioProcessor();                    ///< Idle until Initialize() opens the device and starts the thread.
@@ -276,7 +276,7 @@ class cAudioProcessor : public cThread {
     // === PCM DECODE ===
     // ========================================================================
     auto CloseDecoder() -> void; ///< Frees decoder, parser and swr once an in-flight DecodeToPcm() is done
-    /// Decodes one compressed packet and forwards S16LE PCM to WritePcmToAlsa(); a null @p packet flushes the codec
+    /// Decodes one compressed packet and forwards negotiated PCM to WritePcmToAlsa(); a null @p packet flushes the codec
     /// and resampler tails (EOS). The packet's skip-samples side data trims the encoder delay and end padding.
     /// @p expectedGeneration is clearGeneration at dequeue: a mismatch marks an earlier codec era's packet, dropped to
     /// avoid an INVALIDDATA cascade.
@@ -284,7 +284,7 @@ class cAudioProcessor : public cThread {
     /// DecodeToPcm() of a bare payload (parser output) stamped with @p pts; an empty @p data is the EOS flush.
     [[nodiscard]] auto DecodeToPcm(std::span<const uint8_t> data, int64_t pts, uint32_t expectedGeneration) -> bool;
     [[nodiscard]] auto EmitConvertedPcm(std::span<uint8_t> pcm, unsigned frames, unsigned outCh,
-                                        uint32_t expectedGeneration)
+                                        unsigned rate, unsigned sampleBytes, uint32_t expectedGeneration)
         -> bool; ///< Device channel-order permute + WritePcmToAlsa() of swr output, with DecodeToPcm()'s
                  ///< decoderMutex released (held again on return); false = write failed or the decoder may be gone.
     auto FlushDecoderState() -> void;       ///< avcodec_flush_buffers + resampler, error-counter and log-grace reset
@@ -314,7 +314,8 @@ class cAudioProcessor : public cThread {
     auto ResetPlaybackClock() -> void; ///< Clears playbackPts, lastClockUpdateMs, pcmNextPts and the pause pin;
                                        ///< caller holds mutex (seqlock single-writer invariant).
     [[nodiscard]] auto WritePcmToAlsa(std::span<const uint8_t> data, int64_t startPts90k, unsigned frames,
-                                      uint32_t expectedGeneration)
+                                      uint32_t expectedGeneration, unsigned pcmChannels = 0,
+                                      unsigned pcmRate = 0, unsigned pcmSampleBytes = 0)
         -> bool; ///< Writes PCM/burst to ALSA and publishes the updated playbackPts under the seqlock.
                  ///< Gated by @p expectedGeneration: old-era writes are skipped so they cannot resurrect a
                  ///< stale playbackPts after a Clear() or codec swap.
@@ -353,6 +354,7 @@ class cAudioProcessor : public cThread {
     std::string alsaDeviceName;                         ///< ALSA PCM device name, such as "plughw:0,3"
     std::atomic<int> alsaErrorCount{0};                 ///< Consecutive snd_pcm_writei failures
     std::atomic<size_t> alsaFrameBytes{0};              ///< Bytes per interleaved frame
+    std::atomic<unsigned> alsaSampleBytes{2};          ///< S16 or S32 PCM container; IEC61937 always S16
     snd_pcm_t *alsaHandle{nullptr};                     ///< Open PCM device handle; nullptr when closed
     std::atomic<bool> alsaPassthroughActive{false};     ///< True in IEC61937 passthrough mode
     std::atomic<unsigned> alsaSampleRate{0};            ///< Negotiated sample rate (Hz)
@@ -415,12 +417,13 @@ class cAudioProcessor : public cThread {
     std::atomic<bool> parserNeedsReset{false};
 
     // --- Resampler ---
-    SwrContext *swrCtx{nullptr};                  ///< Conversion context to S16LE
+    SwrContext *swrCtx{nullptr};                  ///< Conversion context to negotiated PCM
     AVSampleFormat swrFormat{AV_SAMPLE_FMT_NONE}; ///< swrCtx sample format
     int swrInRate{};                              ///< swrCtx input sample rate (Hz)
     AVChannelLayout swrLayout{};                  ///< swrCtx input layout, an owned copy (ResetResampler() frees it)
     int swrOutChannels{};                         ///< swrCtx output channel count
     int swrOutRate{};                             ///< swrCtx output sample rate (= device rate)
+    AVSampleFormat swrOutFormat{AV_SAMPLE_FMT_NONE}; ///< Negotiated PCM container
 
     // ========================================================================
     // === PACKET QUEUE ===

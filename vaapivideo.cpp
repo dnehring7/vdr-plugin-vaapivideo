@@ -16,6 +16,7 @@
  */
 
 #include "src/common.h"
+#include "src/lpcm-output-service.h"
 #include "src/config.h"
 #include "src/device.h"
 #include "src/hyperion.h"
@@ -1166,6 +1167,19 @@ auto cVaapiVideoPlugin::Service(const char *serviceId, void *data) -> bool {
     if (strcmp(serviceId, "VaapiVideo-DeviceType-v1.0") == 0) {
         if (data != nullptr) {
             *static_cast<cString *>(data) = vaapiDevice ? vaapiDevice->DeviceType() : "N/A";
+        }
+        return true;
+    }
+
+    if (std::strcmp(serviceId, VDR_LPCM24_SERVICE) == 0) {
+        if (data != nullptr) {
+            auto &request = *static_cast<VdrLpcm24_v1_0 *>(data);
+            if (request.size == sizeof(request)) {
+                request.accepted = vaapiDevice != nullptr &&
+                                   request.device == vaapiDevice &&
+                                   vaapiDevice->IsPrimaryDevice() &&
+                                   vaapiDevice->IsHardwareReady();
+            }
         }
         return true;
     }

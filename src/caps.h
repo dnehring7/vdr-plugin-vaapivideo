@@ -162,6 +162,15 @@ struct AudioSinkCaps {
     // ========================================================================
     uint8_t pcmMaxChannels{2}; ///< Max linear-PCM channel count from the LPCM SADs; range 2..8
     std::vector<int> pcmRates; ///< LPCM sample rates (Hz), ascending, unique; empty = {48000}. Diagnostics only
+    // Keep each LPCM SAD's channel/rate/precision relationship intact:
+    // separate SADs must not be combined into a fictitious 24-bit mode.
+    struct PcmProfile {
+        unsigned maxChannels;
+        uint8_t rateMask;
+        uint8_t depthMask; ///< SAD byte 2 bits 0/1/2 = 16/20/24 bit
+    };
+    std::vector<PcmProfile> pcmProfiles;
+    [[nodiscard]] auto SupportsPcm24(unsigned channels, unsigned rate) const noexcept -> bool;
     /// CEA-861 Speaker Allocation mask (ELD byte 7, bits 6:0), 0 when absent: bit0 FL/FR, bit1 LFE, bit2 FC,
     /// bit3 RL/RR, bit4 RC, bit5 FLC/FRC, bit6 RLC/RRC. Diagnostics only; pcmMaxChannels drives the PCM cap.
     uint8_t speakerAlloc{0};

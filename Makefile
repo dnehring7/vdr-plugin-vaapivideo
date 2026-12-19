@@ -216,6 +216,23 @@ $(PROBE_BIN): $(PROBE_SRC) Makefile $(BUILD_FLAGS)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(shell $(PKG_CONFIG) --cflags $(PROBE_PKGS)) \
 		$< $(shell $(PKG_CONFIG) --libs $(PROBE_PKGS)) -o $@
 
+# CPU-only test of real ELD capability parsing, no ALSA or DRM device.
+.PHONY: test-pcm-precision-caps
+test-pcm-precision-caps:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(CXX) $(CXXFLAGS) -UNDEBUG -fno-lto -ffunction-sections -fdata-sections \
+	  tests/pcm-precision-caps.cpp src/caps.cpp \
+	  $(LDFLAGS) -Wl,--gc-sections -o "$$tmp/pcm-precision-caps" $(LDLIBS); \
+	"$$tmp/pcm-precision-caps"
+
+# CPU-only tests for PCM sample width, volume, channel ordering and geometry.
+.PHONY: test-pcm-samples
+test-pcm-samples:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(CXX) $(CXXFLAGS) -UNDEBUG -fno-lto -I. tests/pcm-samples.cpp \
+	  $(LDFLAGS) -o "$$tmp/pcm-samples"; \
+	"$$tmp/pcm-samples"
+
 # Format source code using clang-format
 indent:
 	@echo "Formatting source code..."
