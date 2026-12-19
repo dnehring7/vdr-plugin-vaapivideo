@@ -437,6 +437,8 @@ class cVaapiDisplay : public cThread {
     /// queue, run the ALLOW_MODESET commit and invalidate the cached plane properties; on success, also
     /// drop both framebuffers and republish the output geometry.
     auto PerformDisplayModeChange() -> void;
+    /// Read the actual CRTC; restore the cached mode only when it has drifted.
+    auto RecoverDisplayMode() -> void;
     /// Publish @p mode's geometry to the lock-free getters and remap the scanout rects into the
     /// new mode. Shared by Initialize() and PerformDisplayModeChange().
     auto PublishOutputGeometry(const drmModeModeInfo &mode) -> void;
@@ -579,6 +581,7 @@ class cVaapiDisplay : public cThread {
     // === FRAMES AND PAGE FLIPS ===
     // ========================================================================
     cTimeMs atomicFailureLogCooldown{0}; ///< Rate-limits commit-failure logs; display-thread-only like CommitRequest
+    bool displayRecoveryPending{false}; ///< Initial readback or a rate-limited failed-flip check; display thread only.
     /// Bumped each time a frame becomes pendingBuffer (guarded by bufferMutex); RefShownSurface() reports it.
     uint64_t commitSerial{};
     DrmFramebuffer displayedBuffer; ///< Previous fb: still scanned out until pendingBuffer's flip lands

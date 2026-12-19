@@ -322,13 +322,14 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
 
     ProbeHdrCapabilities();
 
-    // blankPlanes=false: nothing is attached yet, and properties for planes the kernel has never seen
-    // only widen the surface for a rejected first commit. No log: ApplyDisplayMode() names the rejected
-    // mode and the attach path reports the failure.
-    if (!ApplyDisplayMode(displayMode, /*blankPlanes=*/false)) {
+    // DRM master ownership does not imply a blank CRTC: fbcon can still be scanning out its
+    // boot mode. Detach the claimed planes in the initial modeset, just as on a runtime switch.
+    if (!ApplyDisplayMode(displayMode, /*blankPlanes=*/true)) {
         return false;
     }
 
+    // Verify the live CRTC once on the display thread, then only on relevant commit failures.
+    displayRecoveryPending = true;
     hwDeviceRef = hwDeviceGuard.release();
     ready.store(true, std::memory_order_release);
     Start();
@@ -987,6 +988,13 @@ auto cVaapiDisplay::Action() -> void {
             peakGapMs = 0;
             cCondWait::SleepMs(5);
             continue;
+        }
+
+        // A boot/hotplug mode can supersede our cached mode. Only the display thread may
+        // repair it, after the flip gate and outside buffer/OSD locks.
+        if (displayRecoveryPending) {
+            displayRecoveryPending = false;
+            RecoverDisplayMode();
         }
 
         // Trick hold, sync-correction sleep and pause re-present deliberately. Reset both counters so the
@@ -1708,6 +1716,40 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     return true;
 }
 
+auto cVaapiDisplay::RecoverDisplayMode() -> void {
+    drmModeModeInfo wanted{};
+    {
+        const cMutexLock lock(&modeRequestMutex);
+        wanted = activeMode;
+    }
+    const auto current = std::unique_ptr<drmModeCrtc, decltype(&drmModeFreeCrtc)>(
+        drmModeGetCrtc(drmFd, crtcId), drmModeFreeCrtc);
+    if (!current) {
+        return; // Cannot establish drift; do not retrain the link speculatively.
+    }
+    if (current->mode_valid && IsSameOutputMode(current->mode, wanted)) {
+        return; // ENOSPC/EINVAL can have other causes. A modeset cannot fix all of them.
+    }
+
+    isyslog("vaapivideo/display: live CRTC mode differs from requested %ux%u@%.3fHz -- restoring",
+            wanted.hdisplay, wanted.vdisplay, static_cast<double>(ModeRefreshMilliHz(wanted)) / 1000.0);
+    if (!ApplyDisplayMode(wanted, /*blankPlanes=*/true)) {
+        return; // Keep existing buffers and software state on a rejected commit.
+    }
+
+    // The successful modeset detached both planes. Keep the existing frame and queue (same
+    // target geometry), invalidate the plane caches and let the usual present path reattach.
+    ResetPlaneStateCaches();
+    videoPlaneDetached.store(true, std::memory_order_release);
+    {
+        const cMutexLock lock(&osdMutex);
+        lastCommittedOsdFbId = 0;
+        osdDirty = true;
+        ++osdGeneration;
+    }
+    isyslog("vaapivideo/display: requested CRTC mode restored -- reattaching video and OSD");
+}
+
 auto cVaapiDisplay::PerformDisplayModeChange() -> void {
     drmModeModeInfo wanted{};
     bool alreadyActive = false;
@@ -2209,10 +2251,13 @@ namespace {
         return false;
     }
 
-    // Pure-video, SDR and HDR-transition commits are fastset-eligible (scale_vaapi emits the final fb size),
-    // so an EINVAL here is a genuinely invalid plane state: log it, no retry. Rate-limited, as the 5 ms
-    // re-present retry would emit it at up to 200 Hz.
+    // A nonblocking flip can fail if fbcon/hotplug restored a different CRTC mode. Check
+    // the actual mode at the same bounded cadence as the error log, outside this commit's
+    // locks. Do not retry every invalid plane state with ALLOW_MODESET.
     if (atomicFailureLogCooldown.TimedOut()) {
+        if (wantsEvent && (origErrno == ENOSPC || origErrno == EINVAL)) {
+            displayRecoveryPending = true;
+        }
         if (origErrno == EACCES) {
             // EACCES on a DRM_MASTER ioctl means this fd lost master to another client; no mode is at
             // fault, whatever the caller reports.
