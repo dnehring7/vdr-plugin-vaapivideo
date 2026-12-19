@@ -652,6 +652,7 @@ auto cVaapiDisplay::BeginStreamSwitch() -> void {
     importMutex.Lock();
     // Reset under importMutex so an in-flight fresh commit cannot republish a pre-switch timestamp.
     lastFrameCommitMs.store(0, std::memory_order_release);
+    firstPicture.store((firstPicture.load(std::memory_order_relaxed) | 1) + 1, std::memory_order_release);
 }
 
 auto cVaapiDisplay::DisarmStartTrace() noexcept -> void { startTrace.Disarm(); }
@@ -1067,6 +1068,11 @@ auto cVaapiDisplay::Action() -> void {
                             // The new stream's first picture is on its way (the flip lands next VSync). A painted
                             // notice or black frame is not that picture: it leaves the milestone armed.
                             if (!syntheticFrame) {
+                                // Not while the video plane is detached: that commit shows nothing.
+                                if (const uint64_t state = firstPicture.load(std::memory_order_relaxed);
+                                    (state & 1) == 0 && !videoPlaneDetached.load(std::memory_order_relaxed)) {
+                                    firstPicture.store(state | 1, std::memory_order_release);
+                                }
                                 if (const int64_t traceMs = startTrace.Fire(TRACE_FIRST_COMMIT); traceMs >= 0)
                                     [[unlikely]] {
                                     tsyslog("vaapivideo/display: trace +%lldms first frame committed to CRTC (%ux%u)",

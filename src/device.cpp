@@ -1498,6 +1498,11 @@ auto cVaapiDevice::Detach() -> bool {
     return vtYielded;
 }
 
+[[nodiscard]] auto cVaapiDevice::GetFirstPicture() const noexcept -> uint64_t {
+    // Without a picture to come a consumer must not wait for one. No decoder check: none is open mid-zap.
+    return IsHardwareReady() && IsPrimaryDevice(/*CheckDecoder=*/false) ? cVaapiDisplay::GetFirstPicture() : 0;
+}
+
 [[nodiscard]] auto cVaapiDevice::Initialize(std::string_view drmDevicePath, std::string_view audioDevicePath,
                                             std::string_view connectorNameFilter, bool deferred) -> bool {
     // Once per device lifetime; later attach cycles reuse the latched arguments.

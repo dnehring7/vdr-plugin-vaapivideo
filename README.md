@@ -1031,14 +1031,24 @@ is one of them.
 
 Other plugins can query device state via VDR's `cPlugin::Service()` interface:
 
-| Service ID                   | Data type   | Description                                  |
-|------------------------------|-------------|----------------------------------------------|
-| `VaapiVideo-Available-v1.0`  | `bool *`    | `true` if a hardware decoder is ready        |
-| `VaapiVideo-IsReady-v1.0`    | `bool *`    | `true` if the device is fully initialized    |
-| `VaapiVideo-DeviceType-v1.0` | `cString *` | Human-readable device type string            |
+| Service ID                     | Data type    | Description                                     |
+|--------------------------------|--------------|-------------------------------------------------|
+| `VaapiVideo-Available-v1.0`    | `bool *`     | `true` if a hardware decoder is ready           |
+| `VaapiVideo-IsReady-v1.0`      | `bool *`     | `true` if the device is fully initialized       |
+| `VaapiVideo-DeviceType-v1.0`   | `cString *`  | Human-readable device type string               |
+| `VaapiVideo-FirstPicture-v1.0` | `uint64_t *` | Whether the current stream's picture is showing |
 
 Passing `data == nullptr` acts as a capability probe — `Service()` returns
 `true` for any known ID without writing to the buffer.
+
+`VaapiVideo-FirstPicture-v1.0` lets a skin cover the video during a channel
+switch until the new picture is there, as the previous channel's last picture
+stays on screen until then. Bits 63..1 count stream boundaries (switch, seek,
+trick speed, replay track change); bit 0 is set once the current stream's first
+decoded video picture is committed, on screen at the next vblank. Painted
+screens (black, radio, encrypted notice, mediaplayer pictures) do not count.
+Read the value before the switch and uncover once bit 0 is set and bits 63..1
+differ; `0` means no picture will come (detached, or not the primary device).
 
 
 ## Troubleshooting

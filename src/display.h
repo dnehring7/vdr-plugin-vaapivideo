@@ -209,6 +209,10 @@ class cVaapiDisplay : public cThread {
     auto DisarmStartTrace() noexcept -> void; ///< Drop the pending stream-start milestone.
     /// Release importMutex and resume frame delivery after a channel switch.
     auto EndStreamSwitch() -> void;
+    /// The FirstPicture service value: stream count << 1, bit 0 once that stream's first picture is committed.
+    [[nodiscard]] static auto GetFirstPicture() noexcept -> uint64_t {
+        return firstPicture.load(std::memory_order_acquire);
+    }
 
     // ========================================================================
     // === DISPLAY MODE ===
@@ -525,6 +529,9 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === THREAD CONTROL ===
     // ========================================================================
+    /// GetFirstPicture()'s value; written under importMutex. Static, so a display rebuilt by ATTA counts on and
+    /// a consumer's snapshot from before cannot match a later stream.
+    static inline std::atomic<uint64_t> firstPicture{2};
     std::atomic<bool> hasExited{false}; ///< Set by Action() just before return; Shutdown() polls this
     /// Set during stream switch; gates new frame imports in Action() and SubmitFrame()
     std::atomic<bool> isClearing{false};

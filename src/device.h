@@ -247,6 +247,8 @@ class cVaapiDevice : public cDevice {
     /// text console failed: the hardware IS released, but the user must press `Ctrl+Alt+F<n>` (or add
     /// CAP_SYS_TTY_CONFIG to the systemd drop-in; see README).
     auto Detach() -> bool;
+    /// The FirstPicture service value; 0 while no live picture can come (detached or not primary).
+    [[nodiscard]] auto GetFirstPicture() const noexcept -> uint64_t;
     /// Latch the device arguments and, unless @p deferred, attach the hardware now. Deferred, the device stays
     /// detached until the first primary promotion (MakePrimaryDevice()) or SVDRP ATTA.
     [[nodiscard]] auto Initialize(std::string_view drmDevicePath, std::string_view audioDevicePath,

@@ -1141,9 +1141,10 @@ auto cVaapiVideoPlugin::ProcessArgs(int argc, char **argv) -> bool {
 }
 
 // Inter-plugin service API. data==nullptr is a capability probe; non-null fills the typed result.
-//   "VaapiVideo-Available-v1.0"  -- bool*    -- hardware decoder is ready
-//   "VaapiVideo-IsReady-v1.0"    -- bool*    -- device fully initialized (not detached)
-//   "VaapiVideo-DeviceType-v1.0" -- cString* -- device type ("VAAPI"; "N/A" without a device)
+//   "VaapiVideo-Available-v1.0"    -- bool*     -- hardware decoder is ready
+//   "VaapiVideo-IsReady-v1.0"      -- bool*     -- device fully initialized (not detached)
+//   "VaapiVideo-DeviceType-v1.0"   -- cString*  -- device type ("VAAPI"; "N/A" without a device)
+//   "VaapiVideo-FirstPicture-v1.0" -- uint64_t* -- stream count << 1 | first picture committed; 0: none to come
 auto cVaapiVideoPlugin::Service(const char *serviceId, void *data) -> bool {
     if (serviceId == nullptr) {
         return false;
@@ -1166,6 +1167,13 @@ auto cVaapiVideoPlugin::Service(const char *serviceId, void *data) -> bool {
     if (strcmp(serviceId, "VaapiVideo-DeviceType-v1.0") == 0) {
         if (data != nullptr) {
             *static_cast<cString *>(data) = vaapiDevice ? vaapiDevice->DeviceType() : "N/A";
+        }
+        return true;
+    }
+
+    if (strcmp(serviceId, "VaapiVideo-FirstPicture-v1.0") == 0) {
+        if (data != nullptr) {
+            *static_cast<uint64_t *>(data) = vaapiDevice ? vaapiDevice->GetFirstPicture() : 0;
         }
         return true;
     }
