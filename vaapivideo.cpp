@@ -1186,6 +1186,7 @@ auto cVaapiVideoPlugin::Start() -> bool {
         esyslog("vaapivideo: cannot start -- device not created");
         return false;
     }
+    vaapiDevice->LookupZapCache(); // before VDR's first live switch, which follows every plugin's Start()
 
     // Detached: MarkStartupComplete() arms the MakePrimaryDevice() gate, so a later primary switch attaches; the
     // setup.conf-driven promotion that already ran does not.

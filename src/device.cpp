@@ -98,6 +98,7 @@ extern "C" {
 #include <vdr/i18n.h>
 #include <vdr/osd.h>
 #include <vdr/player.h>
+#include <vdr/plugin.h>
 #include <vdr/remux.h>
 #include <vdr/spu.h>
 #include <vdr/status.h>
@@ -1146,6 +1147,20 @@ auto cVaapiDevice::Play() -> void {
     }
 }
 
+[[nodiscard]] auto cVaapiDevice::PlayTs(const uchar *Data, int Length, bool VideoOnly) -> int {
+    // Live switch: zapcache's Splice() first plays what it buffered since the last I-frame, so the picture need not
+    // wait for the next one. Base PlayTs() avoids re-entry; the DAC start fill syncs audio. nullptr = VDR's flush.
+    if (zapCacheArmed != nullptr && Data != nullptr && Transferring() && zapCacheArmed()) [[unlikely]] {
+        (void)zapCacheSplice(
+            Data, AUDIO_ALSA_START_MS,
+            [](void *self, const uchar *packet, int size) -> int {
+                return static_cast<cVaapiDevice *>(self)->cDevice::PlayTs(packet, size);
+            },
+            this);
+    }
+    return cDevice::PlayTs(Data, Length, VideoOnly);
+}
+
 [[nodiscard]] auto cVaapiDevice::Poll(cPoller & /*Poller*/, int TimeoutMs) -> bool {
     if (!decoder) [[unlikely]] {
         return true;
@@ -1507,6 +1522,29 @@ auto cVaapiDevice::Detach() -> bool {
     dsyslog("vaapivideo/device: initializing -- DRM '%s', audio '%s', connector '%s'", drmPath.c_str(),
             audioDevice.c_str(), connectorName.empty() ? "auto" : connectorName.c_str());
     return AttachHardware();
+}
+
+namespace {
+
+/// zapcache's "ZapCache-v1.0" service. Its Service() writes all five members, so all are declared; two are used.
+struct ZapCacheService {
+    bool (*spliceArmed)();
+    int (*splice)(const uchar *data, int startThresholdMs, int (*play)(void *, const uchar *, int), void *context);
+    void (*reportSwitchEvent)(int event);
+    void (*reportFrameCorrection)(int dropped, int repeated);
+    void (*setOutputAvailable)(bool available);
+};
+
+} // namespace
+
+auto cVaapiDevice::LookupZapCache() -> void {
+    ZapCacheService service{};
+    if (cPluginManager::CallFirstService("ZapCache-v1.0", &service) != nullptr && service.spliceArmed != nullptr &&
+        service.splice != nullptr) {
+        zapCacheArmed = service.spliceArmed;
+        zapCacheSplice = service.splice;
+        isyslog("vaapivideo/device: zapcache found -- live channel switches start with its buffered packets");
+    }
 }
 
 auto cVaapiDevice::MarkStartupComplete() noexcept -> void { startupComplete.store(true, std::memory_order_release); }

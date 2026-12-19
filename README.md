@@ -747,6 +747,14 @@ read, which run over a second ahead.
   frame instead of half a second later.
 
 
+## ZapCache plugin
+
+With the [zapcache plugin](https://github.com/rellla/vdr-plugin-zapcache)
+loaded, a live channel switch to a channel it tunes ahead starts with the
+packets it buffered since the last I-frame, so the picture does not wait for
+the next one. Nothing to configure; without the plugin nothing changes.
+
+
 ## HDR
 
 HDR10 and HLG streams are detected on the first decoded frame from the color

@@ -93,14 +93,13 @@ constexpr int AUDIO_ALSA_BUFFER_MS = 800;
 constexpr int AUDIO_ALSA_EAGAIN_WAIT_LIMIT = 400;
 constexpr int AUDIO_ALSA_EAGAIN_WAIT_MS = 5; ///< snd_pcm_wait() slice taken while the ring has no room
 constexpr int AUDIO_ALSA_ERROR_LIMIT = 5;    ///< Consecutive snd_pcm_writei failures before device reopen
+/// Ring room Action() waits for unlocked before each packet; above the largest write (E-AC-3, 128 ms), so it fits.
+constexpr int AUDIO_ALSA_WRITE_ROOM_MS = 200;
 /// Sample format of every ALSA open; WriteToAlsa() reinterprets the bytes as int16_t.
 constexpr snd_pcm_format_t AUDIO_ALSA_FORMAT = SND_PCM_FORMAT_S16_LE;
-/// Ring fill the DAC starts at = the cushion the stream keeps for good (the 1x feed never grows it back). It must
-/// clear one audio PES period plus arrival jitter -- DVB packs up to 192 ms of MP2 or 160 ms of AC-3 per PES -- or
-/// the level grazes zero every PES cycle and any late payload is an audible xrun. 300 ms leaves ~100 ms margin at
-/// ~150 ms more audible-start and A/V-lock latency (AVSYNC.md "Ring cushion").
-constexpr int AUDIO_ALSA_START_MS = 300;
 static_assert(AUDIO_ALSA_START_MS < AUDIO_ALSA_BUFFER_MS, "the ring must hold the start cushion plus write headroom");
+static_assert(AUDIO_ALSA_START_MS + AUDIO_ALSA_WRITE_ROOM_MS <= AUDIO_ALSA_BUFFER_MS,
+              "a ring at the start cushion must not wait for room");
 /// Recovery cascades tolerated with no decoded frame before the sink asks the PES feed to re-detect. Each cascade is
 /// AUDIO_DECODER_ERROR_LIMIT failures, so >= 150 packets yielding nothing: a mismatched codec, not a transient
 /// discontinuity (any decoded frame resets the count).
@@ -655,6 +654,14 @@ auto cAudioProcessor::Action() -> void {
         bool passthrough = false;
         bool drainNow = false;
         uint32_t generationAtDequeue = 0;
+
+        // Wait for ring room unlocked: the ALSA write waits holding `mutex`, so a backlog larger than the ring
+        // (zapcache splice) would lock out Clear() and with it the next channel switch. GetBufferedMs() is lock-free.
+        for (int waits = 0; waits < AUDIO_ALSA_EAGAIN_WAIT_LIMIT && !stopping.load(std::memory_order_acquire) &&
+                            GetBufferedMs() > AUDIO_ALSA_BUFFER_MS - AUDIO_ALSA_WRITE_ROOM_MS;
+             ++waits) {
+            cCondWait::SleepMs(AUDIO_ALSA_EAGAIN_WAIT_MS);
+        }
 
         {
             // queueMutex, not `mutex`: popping must not hold the producer behind the ALSA write.

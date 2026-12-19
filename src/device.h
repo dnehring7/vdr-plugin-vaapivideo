@@ -224,6 +224,8 @@ class cVaapiDevice : public cDevice {
     /// rarely invoked override.
     auto Mute() -> void override;
     auto Play() -> void override; ///< Resume normal playback: clear trick speed and unpause
+    [[nodiscard]] auto PlayTs(const uchar *Data, int Length, bool VideoOnly = false)
+        -> int override; ///< Live switch with zapcache: its buffered TS first
     /// True when the decoder (and, in normal replay, the audio queue) can take more data; spins up to
     /// @p TimeoutMs.
     [[nodiscard]] auto Poll(cPoller &Poller, int TimeoutMs = 0) -> bool override;
@@ -254,6 +256,7 @@ class cVaapiDevice : public cDevice {
     [[nodiscard]] auto IsHardwareReady() const noexcept -> bool {
         return initState.load(std::memory_order_acquire) == 2;
     }
+    auto LookupZapCache() -> void; ///< Fetch zapcache's splice service; called from Start()
     /// Called by the plugin once VDR startup has finished. Enables MakePrimaryDevice()'s deferred attach, so
     /// setup.conf's primary promotion during bring-up does not defeat --detached.
     auto MarkStartupComplete() noexcept -> void;
@@ -692,6 +695,9 @@ class cVaapiDevice : public cDevice {
     std::atomic<int64_t> trickAudioPts{AV_NOPTS_VALUE};
     std::atomic<int> trickSpeed{0};                        ///< VDR trick speed; 0 = normal
     std::atomic<AVCodecID> videoCodecId{AV_CODEC_ID_NONE}; ///< Active video codec
+    /// zapcache's splice service, null without it. Plain pointers: set once in Start(), before any live switch.
+    bool (*zapCacheArmed)(){nullptr};
+    int (*zapCacheSplice)(const uchar *, int, int (*)(void *, const uchar *, int), void *){nullptr};
 
     // ========================================================================
     // === STREAM-START TRACE ===
