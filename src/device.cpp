@@ -3170,7 +3170,20 @@ auto cVaapiDevice::DetachHardware() -> void {
     const int ret = av_hwdevice_ctx_create(&hwDevice, AV_HWDEVICE_TYPE_VAAPI, renderNode.c_str(), nullptr, 0);
     if (ret < 0) [[unlikely]] {
         esyslog("vaapivideo/device: av_hwdevice_ctx_create failed: %s", AvErr(ret).data());
-        esyslog("vaapivideo/device: check with 'vainfo --display drm --device %s'", renderNode.c_str());
+        // FFmpeg reports a failed open() of the node as EINVAL; open it here to log the real cause. vainfo helps only
+        // once the open works: run by hand it gets fresh groups and no service device policy.
+        if (const int renderFd = open(renderNode.c_str(), O_RDWR | O_CLOEXEC); renderFd < 0) {
+            const int error = errno;
+            esyslog("vaapivideo/device: failed to open '%s': %s", renderNode.c_str(), std::strerror(error));
+            if (error == EACCES) {
+                esyslog("vaapivideo/device: the VDR user needs the 'render' group -- active from the next VDR start");
+            } else if (error == EPERM) {
+                esyslog("vaapivideo/device: the service's device policy denies it -- check systemd's DeviceAllow=");
+            }
+        } else {
+            close(renderFd);
+            esyslog("vaapivideo/device: run 'vainfo --display drm --device %s' as the VDR user", renderNode.c_str());
+        }
         close(drmFd);
         drmFd = -1;
         return false;

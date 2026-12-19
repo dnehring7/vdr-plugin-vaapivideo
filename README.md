@@ -35,7 +35,7 @@ the plugin refuses to start without it.
 | Linux kernel | 5.15+   | DRM atomic modeset, universal planes, COLOR_ENCODING / COLOR_RANGE, HDR_OUTPUT_METADATA |
 | VDR          | 2.6.6+  | `APIVERSNUM >= 20606`                                                                   |
 | FFmpeg       | 7.0+    | `libavcodec >= 61.3.100`, built with `--enable-vaapi`                                   |
-| libva        | 2.22+   | VA-API 1.22 (the version `pkg-config` reports); `VAProfileVVCMain10` is unconditionally referenced |
+| libva        | 2.22+   | VA-API 1.22 (`pkg-config` version) for `VAProfileVVCMain10`; VVC hardware is optional   |
 | C++ compiler | C++20   | GCC 13+ or Clang 16+ (`std::format`)                                                    |
 
 ### Supported VAAPI drivers
@@ -200,16 +200,17 @@ conversion.
 
 ### 5. Verify VAAPI
 
-Run `vainfo` to confirm the driver is loaded and VPP is available:
+Run `vainfo` as the VDR user, whose permissions the plugin gets; a failed start
+logs the render node it uses:
 
-    vainfo --display drm --device /dev/dri/renderD128
+    sudo -u vdr vainfo --display drm --device /dev/dri/renderD128
 
 Look for the VPP entry point in the output:
 
     VAProfileNone                   : VAEntrypointVideoProc
 
-If this line is missing, the plugin will not start — verify the driver
-(step 4) and the render-node permissions (step 3).
+If `vainfo` fails or this line is missing, the plugin will not start — verify
+the driver (step 4) and the render-node permissions (step 3).
 
 For deeper diagnostics, a standalone probe tool reports decode profiles (with
 the driver's maximum picture size), VPP filters, surface formats, real 64×64
