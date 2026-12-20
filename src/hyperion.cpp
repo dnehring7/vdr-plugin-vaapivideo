@@ -78,7 +78,9 @@ namespace {
 
 // --- Sender thread ---
 constexpr int HYPERION_AMBIENT_POLL_MS = 200; ///< Pace of the client while nothing or an effect is picked
-constexpr int HYPERION_IDLE_POLL_MS = 1000;   ///< How often a switched-off client looks at the setting
+/// 25 images per second: Hyperion's smoothing updates the LEDs at 25 Hz by default, so more are never shown.
+constexpr int HYPERION_FRAME_INTERVAL_MS = 40;
+constexpr int HYPERION_IDLE_POLL_MS = 1000; ///< How often a switched-off client looks at the setting
 /// Shutdown() logs once when the thread takes this long to end (a DNS lookup or a VA call holds it).
 constexpr uint64_t HYPERION_SLOW_STOP_MS = 1000;
 constexpr uint64_t HYPERION_STOP_POLL_MS = 50; ///< Longest socket wait between two looks at `stopping`
@@ -126,6 +128,12 @@ constexpr uint64_t HYPERION_JSON_TIMEOUT_MS = 2000;
 // --- Capture ---
 /// Retry delay after a failed scale or download, so a refusing GPU is not asked 25 times a second under the VA lock.
 constexpr uint64_t HYPERION_CAPTURE_RETRY_MS = 500;
+///@{
+/// Image sent to Hyperion, 16:9. Hyperion snaps LED areas and the black border to whole pixels: 128x72 put the edge
+/// LEDs of a letterboxed film up to two rows off, and more than 256x144 only costs Hyperion CPU and bandwidth.
+constexpr int HYPERION_IMAGE_HEIGHT = 144;
+constexpr int HYPERION_IMAGE_WIDTH = 256;
+///@}
 constexpr size_t HYPERION_RGB_BYTES = size_t{HYPERION_IMAGE_WIDTH} * HYPERION_IMAGE_HEIGHT * 3; ///< RGB24 image size
 constexpr uint64_t HYPERION_SCALER_RETRY_MS = 10000; ///< Retry delay after a failed VPP setup
 /// The VPP scales to this multiple of the image size and the CPU averages each square. Scaling 7-15x down in one step
@@ -140,7 +148,7 @@ constexpr int HYPERION_VPP_WIDTH = HYPERION_IMAGE_WIDTH * HYPERION_SUPERSAMPLE;
 } // namespace
 
 // ============================================================================
-// === LIFECYCLE ===
+// === HYPERION CLIENT ===
 // ============================================================================
 
 // av_buffer_ref() dereferences its argument: a missing device is left for Initialize() to report.
@@ -153,6 +161,10 @@ cHyperionClient::~cHyperionClient() noexcept {
         Shutdown();
     }
 }
+
+// ============================================================================
+// === LIFECYCLE ===
+// ============================================================================
 
 [[nodiscard]] auto cHyperionClient::Initialize() -> bool {
     if (!display || !hwDevice) [[unlikely]] {
@@ -490,17 +502,6 @@ auto AppendLe(std::vector<uint8_t> &buf, uint64_t value, size_t bytes) -> void {
     }
 }
 
-/// A request buffer: Hyperion's length prefix, then the root offset. The FlatBuffer starts at byte 4, so it is
-/// 4-byte aligned like the buffer.
-[[nodiscard]] auto StartRequest() -> std::vector<uint8_t> { return std::vector<uint8_t>(8); }
-
-/// Overwrite the 32-bit little-endian value at @p pos.
-auto StoreLe32(std::vector<uint8_t> &buf, size_t pos, uint32_t value) -> void {
-    for (size_t i = 0; i < 4; ++i) {
-        buf.at(pos + i) = static_cast<uint8_t>(value >> (8U * i));
-    }
-}
-
 /// Append a string and return its position.
 auto AppendString(std::vector<uint8_t> &buf, std::string_view text) -> size_t {
     const size_t pos = buf.size();
@@ -536,6 +537,13 @@ auto AppendVector(std::vector<uint8_t> &buf, size_t size) -> size_t {
     return pos;
 }
 
+/// Overwrite the 32-bit little-endian value at @p pos.
+auto StoreLe32(std::vector<uint8_t> &buf, size_t pos, uint32_t value) -> void {
+    for (size_t i = 0; i < 4; ++i) {
+        buf.at(pos + i) = static_cast<uint8_t>(value >> (8U * i));
+    }
+}
+
 /// Set the root to @p request and the big-endian length prefix.
 auto FinishRequest(std::vector<uint8_t> &buf, size_t request) -> void {
     StoreLe32(buf, 4, static_cast<uint32_t>(request - 4));
@@ -550,6 +558,10 @@ auto LinkField(std::vector<uint8_t> &buf, size_t table, size_t field, size_t tar
     const size_t slot = table + 4 + (4 * field);
     StoreLe32(buf, slot, static_cast<uint32_t>(target - slot));
 }
+
+/// A request buffer: Hyperion's length prefix, then the root offset. The FlatBuffer starts at byte 4, so it is
+/// 4-byte aligned like the buffer.
+[[nodiscard]] auto StartRequest() -> std::vector<uint8_t> { return std::vector<uint8_t>(8); }
 
 /// Request{Image{RawImage{data, width, height}}} with zeroed RGB24 pixels at @p pixelOffset. The duration stays at
 /// its default, -1: the picture holds until the next one, and closing the connection clears it.
@@ -683,7 +695,7 @@ auto cHyperionClient::Disconnect(std::string_view failure) -> void {
         return;
     }
     if (failure.empty() || stopping.load(std::memory_order_acquire)) {
-        isyslog("vaapivideo/hyperion: disconnected");
+        isyslog("vaapivideo/hyperion: disconnected from '%s'", server.c_str());
     } else {
         esyslog("vaapivideo/hyperion: %.*s -- disconnected", static_cast<int>(failure.size()), failure.data());
         videoProblem = std::format("{}: {}", server, failure);
@@ -1232,6 +1244,40 @@ class JsonParser {
 }
 
 // --- Hyperion's answers ---
+/// Whether the serverinfo list @p key ("priorities", "activeEffects") has an entry at @p priority that @p match
+/// accepts; nullopt when the answer is not a serverinfo answer.
+template <typename Match>
+[[nodiscard]] auto ServerInfoLists(std::string_view response, std::string_view key, int priority, Match match)
+    -> std::optional<bool> {
+    JsonValue reply;
+    if (!JsonParser{response}.Parse(reply)) {
+        return std::nullopt;
+    }
+    const JsonValue *info = reply.Find("info");
+    const JsonValue *list = info != nullptr ? info->Find(key) : nullptr;
+    if (list == nullptr || list->kind != JsonValue::Kind::Array) {
+        return std::nullopt;
+    }
+    return std::ranges::any_of(list->items, [priority, &match](const JsonValue &entry) -> bool {
+        const JsonValue *number = entry.Find("priority");
+        return number != nullptr && number->kind == JsonValue::Kind::Number &&
+               number->number == static_cast<double>(priority) && match(entry);
+    });
+}
+
+/// Whether a serverinfo answer shows the effect @p name as the input at @p priority.
+[[nodiscard]] auto EffectListed(std::string_view response, int priority, std::string_view name) -> std::optional<bool> {
+    return ServerInfoLists(response, "priorities", priority, [name](const JsonValue &entry) -> bool {
+        return entry.FindText("componentId") == "EFFECT" && entry.FindText("owner") == name;
+    });
+}
+
+/// Whether a serverinfo answer shows an effect script still running at @p priority, stopped or not: Hyperion lists
+/// it until the script has ended, and so until its last frame is in.
+[[nodiscard]] auto EffectRunning(std::string_view response, int priority) -> std::optional<bool> {
+    return ServerInfoLists(response, "activeEffects", priority, [](const JsonValue &) -> bool { return true; });
+}
+
 /// Hyperion's verdict on a JSON-RPC command: empty when it succeeded, else its error (or why the answer is unusable).
 [[nodiscard]] auto JsonCommandError(std::string_view response) -> std::string {
     JsonValue reply;
@@ -1269,40 +1315,6 @@ class JsonParser {
     std::ranges::sort(names);
     names.erase(std::ranges::unique(names).begin(), names.end());
     return names;
-}
-
-/// Whether the serverinfo list @p key ("priorities", "activeEffects") has an entry at @p priority that @p match
-/// accepts; nullopt when the answer is not a serverinfo answer.
-template <typename Match>
-[[nodiscard]] auto ServerInfoLists(std::string_view response, std::string_view key, int priority, Match match)
-    -> std::optional<bool> {
-    JsonValue reply;
-    if (!JsonParser{response}.Parse(reply)) {
-        return std::nullopt;
-    }
-    const JsonValue *info = reply.Find("info");
-    const JsonValue *list = info != nullptr ? info->Find(key) : nullptr;
-    if (list == nullptr || list->kind != JsonValue::Kind::Array) {
-        return std::nullopt;
-    }
-    return std::ranges::any_of(list->items, [priority, &match](const JsonValue &entry) -> bool {
-        const JsonValue *number = entry.Find("priority");
-        return number != nullptr && number->kind == JsonValue::Kind::Number &&
-               number->number == static_cast<double>(priority) && match(entry);
-    });
-}
-
-/// Whether a serverinfo answer shows the effect @p name as the input at @p priority.
-[[nodiscard]] auto EffectListed(std::string_view response, int priority, std::string_view name) -> std::optional<bool> {
-    return ServerInfoLists(response, "priorities", priority, [name](const JsonValue &entry) -> bool {
-        return entry.FindText("componentId") == "EFFECT" && entry.FindText("owner") == name;
-    });
-}
-
-/// Whether a serverinfo answer shows an effect script still running at @p priority, stopped or not: Hyperion lists
-/// it until the script has ended, and so until its last frame is in.
-[[nodiscard]] auto EffectRunning(std::string_view response, int priority) -> std::optional<bool> {
-    return ServerInfoLists(response, "activeEffects", priority, [](const JsonValue &) -> bool { return true; });
 }
 
 } // namespace

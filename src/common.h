@@ -82,7 +82,7 @@ extern "C" {
 /// Shown by "vdr -h" and in VDR's plugin list.
 inline constexpr const char *PLUGIN_DESCRIPTION = trNOOP("Hardware-accelerated video playback with VAAPI");
 inline constexpr const char *PLUGIN_NAME = "vaapivideo"; ///< VDR plugin name; GetPlugin() / CallPlugin() key
-inline constexpr const char *PLUGIN_VERSION = "1.11.0";  ///< Reported to VDR; Makefile and release CI parse this line
+inline constexpr const char *PLUGIN_VERSION = "1.12.0";  ///< Reported to VDR; Makefile and release CI parse this line
 
 // ============================================================================
 // === TRANSLATION ===
@@ -117,13 +117,13 @@ inline constexpr int SHUTDOWN_TIMEOUT_MS = 5000; ///< Bound on waiting for a wor
 // The mediaplayer reproduces it and the decoder decodes the TrickSpeed() values it yields, so both must agree
 // with VDR: fast 12/speed = 6/3/1, slow forward the bare slowdown 2/4/8, slow reverse slowdown * 12 = 24/48/96,
 // clamped to 63.
-inline constexpr int VDR_MAX_SPEEDS = 3;   ///< Notches from normal to the extreme in either direction
-inline constexpr int VDR_NORMAL_SPEED = 4; ///< Index of the normal-speed '1' entry in VDR_SPEEDS
+inline constexpr int VDR_MAX_SPEEDS = 3;            ///< Notches from normal to the extreme in either direction
+inline constexpr int VDR_MAX_VIDEO_SLOWMOTION = 63; ///< Clamp on the TrickSpeed() value; only reverse /8 (96) hits it
+inline constexpr int VDR_NORMAL_SPEED = 4;          ///< Index of the normal-speed '1' entry in VDR_SPEEDS
+inline constexpr int VDR_SPEED_MULT = 12;           ///< TrickSpeed() numerator; slow forward passes the bare slowdown
 /// Notch table: >0 fast divisors, <0 slowdowns, the 0 sentinels saturate.
 inline constexpr std::array<int, 9> VDR_SPEEDS{0, -2, -4, -8, 1, 2, 4, 12, 0};
 static_assert(VDR_SPEEDS.at(VDR_NORMAL_SPEED) == 1);
-inline constexpr int VDR_SPEED_MULT = 12;           ///< TrickSpeed() numerator; slow forward passes the bare slowdown
-inline constexpr int VDR_MAX_VIDEO_SLOWMOTION = 63; ///< Clamp on the TrickSpeed() value; only reverse /8 (96) hits it
 
 // ============================================================================
 // === HDR STREAM CLASSIFICATION ===

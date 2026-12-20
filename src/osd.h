@@ -55,11 +55,9 @@ class cVaapiOsdProvider : public cOsdProvider {
   public:
     /// The cOsdProvider base ctor installs it as VDR's OSD provider; @p display is borrowed, null while detached.
     explicit cVaapiOsdProvider(cVaapiDisplay *display);
-    /// Frees every live OSD buffer while a display is reachable, then orphans those OSDs.
-    ~cVaapiOsdProvider() noexcept override;
+    ~cVaapiOsdProvider() noexcept override; ///< Frees every live OSD buffer if a display is up, then orphans the OSDs
     ///@{
-    /// VDR's single OSD provider, held by pointer: no copies, no moves.
-    cVaapiOsdProvider(const cVaapiOsdProvider &) = delete;
+    cVaapiOsdProvider(const cVaapiOsdProvider &) = delete; ///< VDR holds the provider by pointer: no copies, no moves.
     cVaapiOsdProvider(cVaapiOsdProvider &&) noexcept = delete;
     auto operator=(const cVaapiOsdProvider &) -> cVaapiOsdProvider & = delete;
     auto operator=(cVaapiOsdProvider &&) noexcept -> cVaapiOsdProvider & = delete;
@@ -105,8 +103,7 @@ class cVaapiOsdProvider : public cOsdProvider {
     // ========================================================================
     // === OSD PLANE ===
     // ========================================================================
-    /// The borrowed display, or nullptr while detached.
-    [[nodiscard]] auto GetDisplay() const noexcept -> cVaapiDisplay *;
+    [[nodiscard]] auto GetDisplay() const noexcept -> cVaapiDisplay *; ///< Borrowed display; nullptr while detached
     auto HideOsd(uint32_t fbId) -> void;          ///< Hide the OSD plane only if @p fbId is the staged overlay
     auto UpdateOsd(cVaapiOsd &osd) const -> void; ///< Push FB id + geometry to display for the next atomic commit
 
@@ -133,8 +130,7 @@ class cVaapiOsd : public cOsd {
     cVaapiOsd(int posX, int posY, uint lvl, int fd, int fbWidth, int fbHeight, cVaapiOsdProvider *provider);
     ~cVaapiOsd() noexcept override; ///< Hides the buffer and waits for the commit before freeing it.
     ///@{
-    /// Owns a framebuffer KMS may be scanning: no copies, no moves.
-    cVaapiOsd(const cVaapiOsd &) = delete;
+    cVaapiOsd(const cVaapiOsd &) = delete; ///< Owns a framebuffer KMS may be scanning: no copies, no moves.
     cVaapiOsd(cVaapiOsd &&) noexcept = delete;
     auto operator=(const cVaapiOsd &) -> cVaapiOsd & = delete;
     auto operator=(cVaapiOsd &&) noexcept -> cVaapiOsd & = delete;

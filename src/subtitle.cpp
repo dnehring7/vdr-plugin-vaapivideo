@@ -65,9 +65,9 @@ namespace {
 // === CONSTANTS ===
 // ============================================================================
 
-constexpr int64_t SUBTITLE_CUE_DURATION_DEFAULT_90K = 270000; ///< 3 s fallback when a cue carries no duration.
 /// 1 h window ceiling: a valid but far-future end would wedge an unprunable cue at the queue front.
 constexpr int64_t SUBTITLE_CUE_DURATION_MAX_90K = 90000LL * 3600;
+constexpr int64_t SUBTITLE_CUE_DURATION_DEFAULT_90K = 270000; ///< 3 s fallback when a cue carries no duration.
 /// start_display_time sanity bound (decoders emit about 0): a corrupt huge delay would break the queue's
 /// ascending-start order.
 constexpr uint32_t SUBTITLE_CUE_START_DELAY_MAX_MS = 60000;
@@ -91,18 +91,19 @@ constexpr int32_t SUBTITLE_SPU_LEAD_MAX_90K = 900000; ///< Read position further
 } // namespace
 
 // ============================================================================
-// === SUBTITLE CONVERTER CLASS ===
+// === SUBTITLE CONVERTER ===
 // ============================================================================
 
 // Start the pacing thread up front, so the first cue of a newly enabled track is timed against the clock at
 // once. It idles cheaply (SUBTITLE_TICK_MS) until cues arrive.
-cSubtitleConverter::cSubtitleConverter(cVaapiDevice *device) : cThread("vaapivideo/subtitle"), device_(device) {
-    hasExited_.store(false, std::memory_order_release);
+cSubtitleConverter::cSubtitleConverter(cVaapiDevice *vaapiDevice)
+    : cThread("vaapivideo/subtitle"), device(vaapiDevice) {
+    hasExited.store(false, std::memory_order_release);
     if (!Start()) {
         // Keep the latch consistent so Shutdown() doesn't wait on / warn about a thread that never ran.
         esyslog("vaapivideo/subtitle: failed to start the subtitle thread");
-        stopping_.store(true, std::memory_order_release);
-        hasExited_.store(true, std::memory_order_release);
+        stopping.store(true, std::memory_order_release);
+        hasExited.store(true, std::memory_order_release);
     }
 }
 
@@ -114,12 +115,12 @@ cSubtitleConverter::~cSubtitleConverter() noexcept { Shutdown(); }
 
 // Close() and Clear() hide via the atomic, never the OSD here: only the Action thread may touch it.
 auto cSubtitleConverter::Close() -> void {
-    codecCtx_.reset();
+    codecCtx.reset();
     {
-        const cMutexLock lock(&cueMutex_);
-        cues_.clear();
+        const cMutexLock lock(&cueMutex);
+        cues.clear();
     }
-    hideRequested_.store(true, std::memory_order_release);
+    hideRequested.store(true, std::memory_order_release);
 }
 
 [[nodiscard]] auto cSubtitleConverter::Open(const AVCodecParameters *codecpar) -> bool {
@@ -144,29 +145,29 @@ auto cSubtitleConverter::Close() -> void {
     // its start/end_display_time then track real cue timing when a stream relies on them.
     ctx->pkt_timebase = AVRational{.num = 1, .den = 90000};
     if (const int ret = avcodec_open2(ctx.get(), decoder, nullptr); ret < 0) {
-        esyslog("vaapivideo/subtitle: avcodec_open2 failed: %s", AvErr(ret).data());
+        esyslog("vaapivideo/subtitle: avcodec_open2(%s) failed: %s", decoder->name, AvErr(ret).data());
         return false;
     }
-    codecCtx_ = std::move(ctx);
+    codecCtx = std::move(ctx);
     dsyslog("vaapivideo/subtitle: decoder opened for %s", avcodec_get_name(codecpar->codec_id));
     return true;
 }
 
 auto cSubtitleConverter::Shutdown() -> void {
-    if (hasShutdown_.exchange(true, std::memory_order_acq_rel)) {
+    if (hasShutdown.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    stopping_.store(true, std::memory_order_release);
+    stopping.store(true, std::memory_order_release);
     Cancel(SUBTITLE_SHUTDOWN_TIMEOUT_S); // join Action(): from here this thread solely owns the OSD
-    if (!hasExited_.load(std::memory_order_acquire)) {
+    if (!hasExited.load(std::memory_order_acquire)) {
         // Cancel() timed out and force-canceled Action() midway; the OSD it owns may be half torn down.
         esyslog("vaapivideo/subtitle: subtitle thread did not exit cleanly");
     }
 
     HideCue();
-    codecCtx_.reset();
-    const cMutexLock lock(&cueMutex_);
-    cues_.clear();
+    codecCtx.reset();
+    const cMutexLock lock(&cueMutex);
+    cues.clear();
 }
 
 // ============================================================================
@@ -176,14 +177,14 @@ auto cSubtitleConverter::Shutdown() -> void {
 auto cSubtitleConverter::Clear() -> void {
     // Drop the queue and request the hide first, so the stale overlay goes at Action()'s next tick.
     {
-        const cMutexLock lock(&cueMutex_);
-        cues_.clear();
+        const cMutexLock lock(&cueMutex);
+        cues.clear();
     }
-    hideRequested_.store(true, std::memory_order_release);
-    if (codecCtx_) {
+    hideRequested.store(true, std::memory_order_release);
+    if (codecCtx) {
         // Same stream, new position: decoder state from the old one is stale too (dvbsub page/region
         // state, the text decoders' ASS ReadOrder count).
-        avcodec_flush_buffers(codecCtx_.get());
+        avcodec_flush_buffers(codecCtx.get());
     }
 }
 
@@ -321,7 +322,7 @@ namespace {
 }
 
 /// Append markup-bearing @p text to @p out as trimmed, non-empty lines. Strips ASS override blocks
-/// {\...} and HTML-ish tags <...> (taking any color they set), converts "\N"/"\n" line breaks and
+/// `{\...}` and HTML-ish tags `<...>` (taking any color they set), converts "\N"/"\n" line breaks and
 /// "\h" hard space, and splits on real newlines. A line's color is the last override before its break.
 auto AppendLinesFromMarkup(std::string_view text, std::vector<cSubtitleConverter::Line> &out) -> void {
     std::string cur;
@@ -461,14 +462,14 @@ auto AppendAssLines(const char *ass, std::vector<cSubtitleConverter::Line> &out)
 } // namespace
 
 auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
-    if (!codecCtx_ || packet == nullptr || packet->data == nullptr || packet->size <= 0) {
+    if (!codecCtx || packet == nullptr || packet->data == nullptr || packet->size <= 0) {
         return;
     }
     // DTS fallback: subtitles have no frame reorder, so DTS == PTS.
     const int64_t packetPts90k = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
     // PGS from TS/m2ts comes one segment per packet and completes at the END segment, whose timestamp (if
     // any) is not the presentation time; the decoder stamps sub.pts from the presentation segment instead.
-    const bool isPgs = codecCtx_->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE;
+    const bool isPgs = codecCtx->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE;
     if (packetPts90k == AV_NOPTS_VALUE && !isPgs) {
         return; // an untimestamped cue cannot be placed: drop it rather than guess
     }
@@ -476,7 +477,7 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
     AVSubtitle sub{};
     int gotSub = 0;
     // avcodec_decode_subtitle2 takes a const AVPacket *: the caller's packet stays untouched.
-    const int ret = avcodec_decode_subtitle2(codecCtx_.get(), &sub, &gotSub, packet);
+    const int ret = avcodec_decode_subtitle2(codecCtx.get(), &sub, &gotSub, packet);
     if (ret < 0) {
         dsyslog("vaapivideo/subtitle: avcodec_decode_subtitle2 failed: %s", AvErr(ret).data());
         return;
@@ -511,7 +512,7 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
     // the packet duration to the next cue. Text trusts the packet duration (muxers set the cue length).
     // Each falls back to the other, then to the default; an absent or overflowing source stays nullopt.
     const bool preferDecoderTiming =
-        codecCtx_->codec_id == AV_CODEC_ID_DVB_SUBTITLE || codecCtx_->codec_id == AV_CODEC_ID_DVD_SUBTITLE;
+        codecCtx->codec_id == AV_CODEC_ID_DVB_SUBTITLE || codecCtx->codec_id == AV_CODEC_ID_DVD_SUBTITLE;
     std::optional<int64_t> durationEnd;
     if (packet->duration > 0) {
         durationEnd = CheckedAdd90k(cuePts90k, packet->duration);
@@ -570,20 +571,20 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
     // Canvas = what the decoder reports on the codec context (DVB display definition, PGS presentation
     // segment, VobSub "size:" line); SD PAL when the stream declares none.
     if (!cue.regions.empty()) {
-        cue.canvasW = codecCtx_->width > 0 ? codecCtx_->width : SUBTITLE_DVB_CANVAS_WIDTH;
-        cue.canvasH = codecCtx_->height > 0 ? codecCtx_->height : SUBTITLE_DVB_CANVAS_HEIGHT;
+        cue.canvasW = codecCtx->width > 0 ? codecCtx->width : SUBTITLE_DVB_CANVAS_WIDTH;
+        cue.canvasH = codecCtx->height > 0 ? codecCtx->height : SUBTITLE_DVB_CANVAS_HEIGHT;
     }
     avsubtitle_free(&sub);
 
     // Insert in start order, which Action()'s front pruning and scan rely on: a start delay can make a cue
     // start after one from a later packet.
-    const cMutexLock lock(&cueMutex_);
-    const auto next = std::ranges::upper_bound(cues_, start90k, {}, &Cue::start90k);
+    const cMutexLock lock(&cueMutex);
+    const auto next = std::ranges::upper_bound(cues, start90k, {}, &Cue::start90k);
     const bool isClear = cue.lines.empty() && cue.regions.empty();
     // A bitmap page or an empty decode (DVB end of display set, empty PGS display set) ends the page before
     // it; a bitmap page also ends where the next one starts. Cap BEFORE the capacity check: even when the
     // new page is dropped, the old one must stop on time.
-    if ((isClear || !cue.regions.empty()) && next != cues_.begin()) {
+    if ((isClear || !cue.regions.empty()) && next != cues.begin()) {
         if (Cue &prior = *std::prev(next); !prior.regions.empty()) {
             prior.end90k = std::min(prior.end90k, start90k);
         }
@@ -591,17 +592,17 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
     if (isClear) {
         return; // nothing to queue
     }
-    if (!cue.regions.empty() && next != cues_.end()) {
+    if (!cue.regions.empty() && next != cues.end()) {
         cue.end90k = std::min(cue.end90k, next->start90k);
     }
-    if (cues_.size() >= SUBTITLE_QUEUE_CAPACITY) {
+    if (cues.size() >= SUBTITLE_QUEUE_CAPACITY) {
         return; // a front-loaded / malformed stream could queue cues faster than the clock prunes them
     }
-    cue.serial = nextCueSerial_++;
-    if (nextCueSerial_ == 0) {
-        nextCueSerial_ = 1; // skip the reserved 0 on (64-bit, so theoretical) wrap
+    cue.serial = nextCueSerial++;
+    if (nextCueSerial == 0) {
+        nextCueSerial = 1; // skip the reserved 0 on (64-bit, so theoretical) wrap
     }
-    cues_.insert(next, std::move(cue));
+    cues.insert(next, std::move(cue));
 }
 
 // ============================================================================
@@ -609,8 +610,8 @@ auto cSubtitleConverter::Convert(const AVPacket *packet) -> void {
 // ============================================================================
 
 auto cSubtitleConverter::Action() -> void {
-    while (!stopping_.load(std::memory_order_acquire)) {
-        if (hideRequested_.exchange(false, std::memory_order_acq_rel)) {
+    while (!stopping.load(std::memory_order_acquire)) {
+        if (hideRequested.exchange(false, std::memory_order_acq_rel)) {
             HideCue();
         }
 
@@ -618,23 +619,23 @@ auto cSubtitleConverter::Action() -> void {
         // the present thread released, ahead of the screen by the display queue (cues would show early): only
         // the fallback without an audio clock (video-only, before the anchor).
         int64_t clock90k = AV_NOPTS_VALUE;
-        if (device_ != nullptr) {
-            clock90k = device_->GetAudioClock();
+        if (device != nullptr) {
+            clock90k = device->GetAudioClock();
             if (clock90k == AV_NOPTS_VALUE) {
-                clock90k = device_->GetSTC();
+                clock90k = device->GetSTC();
             }
         }
         if (clock90k >= 0) {
             Cue activeCue;
             uint64_t activeSerial = 0; // 0 = no cue holds the clock (serials start at 1)
             {
-                const cMutexLock lock(&cueMutex_);
+                const cMutexLock lock(&cueMutex);
                 // Drop ended cues; the queue is in ascending start order.
-                while (!cues_.empty() && cues_.front().end90k <= clock90k) {
-                    cues_.pop_front();
+                while (!cues.empty() && cues.front().end90k <= clock90k) {
+                    cues.pop_front();
                 }
                 const Cue *latest = nullptr; // latest cue whose window holds the clock
-                for (const Cue &cue : cues_) {
+                for (const Cue &cue : cues) {
                     if (cue.start90k > clock90k) {
                         break; // future cue: nothing later can match
                     }
@@ -645,7 +646,7 @@ auto cSubtitleConverter::Action() -> void {
                 // Copy only a cue not yet shown, so the steady-state tick copies nothing.
                 if (latest != nullptr) {
                     activeSerial = latest->serial;
-                    if (activeSerial != shownCueSerial_) {
+                    if (activeSerial != shownCueSerial) {
                         activeCue = *latest;
                     }
                 }
@@ -654,20 +655,20 @@ auto cSubtitleConverter::Action() -> void {
             if (activeSerial != 0) {
                 // Latch the serial only on a successful draw, so a transient OSD failure retries next
                 // tick. A track is purely text or purely bitmap.
-                if (activeSerial != shownCueSerial_) {
+                if (activeSerial != shownCueSerial) {
                     const bool shown = activeCue.regions.empty() ? ShowTextCue(activeCue) : ShowBitmapCue(activeCue);
                     if (shown) {
-                        shownCueSerial_ = activeSerial;
+                        shownCueSerial = activeSerial;
                     }
                 }
-            } else if (shownCueSerial_ != 0) {
+            } else if (shownCueSerial != 0) {
                 HideCue();
             }
         }
 
         cCondWait::SleepMs(SUBTITLE_TICK_MS);
     }
-    hasExited_.store(true, std::memory_order_release); // tells Shutdown() the OSD owner really left
+    hasExited.store(true, std::memory_order_release); // tells Shutdown() the OSD owner really left
 }
 
 // ============================================================================
@@ -675,43 +676,43 @@ auto cSubtitleConverter::Action() -> void {
 // ============================================================================
 
 auto cSubtitleConverter::HideCue() -> void {
-    if (osd_ != nullptr) {
+    if (osd != nullptr) {
         // Unlink from cOsd's global list before destruction: a concurrent ~cOsd in another thread (skin
         // OSD teardown in the VDR main loop) could otherwise virtual-call SetActive() on this
         // half-destroyed OSD. cOsd::Delete()/Deregister() come from core patches, so the checks stay
         // dependent (lambda template parameter): a non-dependent requires on a missing member is a hard
         // error, not false, and would break the build against an unpatched VDR.
-        const auto deleteOsdCompat = []<typename TOsd>(TOsd *&osd) -> void {
-            if constexpr (requires { TOsd::Delete(osd); }) {
-                TOsd::Delete(osd); // deregisters, deletes, and nulls in one step
+        const auto deleteOsdCompat = []<typename TOsd>(TOsd *&target) -> void {
+            if constexpr (requires { TOsd::Delete(target); }) {
+                TOsd::Delete(target); // deregisters, deletes, and nulls in one step
             } else {
-                if constexpr (requires { osd->Deregister(); }) {
-                    osd->Deregister();
+                if constexpr (requires { target->Deregister(); }) {
+                    target->Deregister();
                 }
-                delete osd; // cVaapiOsd dtor hides the plane and frees its buffer safely
-                osd = nullptr;
+                delete target; // cVaapiOsd dtor hides the plane and frees its buffer safely
+                target = nullptr;
             }
         };
-        deleteOsdCompat(osd_);
+        deleteOsdCompat(osd);
     }
-    osdLeft_ = 0;
-    osdTop_ = 0;
-    osdAreaWidth_ = 0;
-    osdAreaHeight_ = 0;
-    shownCueSerial_ = 0;
+    osdLeft = 0;
+    osdTop = 0;
+    osdAreaWidth = 0;
+    osdAreaHeight = 0;
+    shownCueSerial = 0;
 }
 
 // Mirrors cDvbSubtitleConverter::SetOsdData + cDvbSubtitleBitmaps::Draw, except that regions are blitted
 // one by one, not composited: each keeps its own CLUT, where one 8-bit composite could overflow 256 colors
 // across differing palettes. Same-geometry reuse covers a page replaced with no clear gap.
 auto cSubtitleConverter::ShowBitmapCue(const Cue &cue) -> bool {
-    if (device_ == nullptr || cue.regions.empty()) {
+    if (device == nullptr || cue.regions.empty()) {
         return false;
     }
     int osdWidth = 0;
     int osdHeight = 0;
     double outputPixelAspect = 1.0;
-    device_->GetOsdSize(osdWidth, osdHeight, outputPixelAspect);
+    device->GetOsdSize(osdWidth, osdHeight, outputPixelAspect);
     if (osdWidth <= 0 || osdHeight <= 0) {
         return false;
     }
@@ -755,7 +756,7 @@ auto cSubtitleConverter::ShowBitmapCue(const Cue &cue) -> bool {
     int videoW = 0;
     int videoH = 0;
     double videoAspect = 0.0;
-    device_->GetVideoSize(videoW, videoH, videoAspect);
+    device->GetVideoSize(videoW, videoH, videoAspect);
     const double canvasAspect = videoW == canvasW && videoH == canvasH && videoAspect > 0.0
                                     ? videoAspect
                                     : static_cast<double>(canvasW) / canvasH;
@@ -775,24 +776,24 @@ auto cSubtitleConverter::ShowBitmapCue(const Cue &cue) -> bool {
                                std::max(0, osdHeight - areaH));
 
     const bool reuse =
-        osd_ != nullptr && osdLeft_ == left && osdTop_ == top && osdAreaWidth_ == areaW && osdAreaHeight_ == areaH;
+        osd != nullptr && osdLeft == left && osdTop == top && osdAreaWidth == areaW && osdAreaHeight == areaH;
     if (reuse) {
-        osd_->DrawRectangle(0, 0, areaW - 1, areaH - 1, clrTransparent); // clear the prior page
+        osd->DrawRectangle(0, 0, areaW - 1, areaH - 1, clrTransparent); // clear the prior page
     } else {
         HideCue();
-        osd_ = cOsdProvider::NewOsd(left, top, OSD_LEVEL_SUBTITLES);
-        if (osd_ == nullptr) {
+        osd = cOsdProvider::NewOsd(left, top, OSD_LEVEL_SUBTITLES);
+        if (osd == nullptr) {
             return false;
         }
         const tArea area = {.x1 = 0, .y1 = 0, .x2 = areaW - 1, .y2 = areaH - 1, .bpp = 32};
-        if (osd_->SetAreas(&area, 1) != oeOk) {
+        if (osd->SetAreas(&area, 1) != oeOk) {
             HideCue();
             return false;
         }
-        osdLeft_ = left;
-        osdTop_ = top;
-        osdAreaWidth_ = areaW;
-        osdAreaHeight_ = areaH;
+        osdLeft = left;
+        osdTop = top;
+        osdAreaWidth = areaW;
+        osdAreaHeight = areaH;
     }
 
     // OSD origin = the bbox top-left.
@@ -802,9 +803,9 @@ auto cSubtitleConverter::ShowBitmapCue(const Cue &cue) -> bool {
         // VDR's antialiased upscaler reads a 2x2 neighborhood: a one-pixel-wide or -high region would
         // read before its bitmap.
         const bool antiAlias = Setup.AntiAlias != 0 && region.bitmap->Width() > 1 && region.bitmap->Height() > 1;
-        osd_->DrawScaledBitmap(rx, ry, *region.bitmap, factorX, factorY, antiAlias);
+        osd->DrawScaledBitmap(rx, ry, *region.bitmap, factorX, factorY, antiAlias);
     }
-    osd_->Flush();
+    osd->Flush();
     return true;
 }
 
@@ -812,10 +813,10 @@ auto cSubtitleConverter::ShowTextCue(const Cue &cue) -> bool {
     int osdWidth = 0;
     int osdHeight = 0;
     double aspect = 1.0;
-    if (device_ == nullptr) {
+    if (device == nullptr) {
         return false;
     }
-    device_->GetOsdSize(osdWidth, osdHeight, aspect);
+    device->GetOsdSize(osdWidth, osdHeight, aspect);
     if (osdWidth <= 0 || osdHeight <= 0) {
         return false;
     }
@@ -882,24 +883,24 @@ auto cSubtitleConverter::ShowTextCue(const Cue &cue) -> bool {
     // Geometry is fixed at NewOsd/SetAreas, so only a same-shape cue (back-to-back dialogue) can reuse the
     // OSD. Gaps still destroy it via HideCue(), freeing the single OSD plane for menus / the replay bar.
     const bool reuse =
-        osd_ != nullptr && osdLeft_ == 0 && osdAreaWidth_ == osdWidth && osdAreaHeight_ == bandHeight && osdTop_ == top;
+        osd != nullptr && osdLeft == 0 && osdAreaWidth == osdWidth && osdAreaHeight == bandHeight && osdTop == top;
     if (reuse) {
-        osd_->DrawRectangle(0, 0, osdWidth - 1, bandHeight - 1, clrTransparent); // clear prior text
+        osd->DrawRectangle(0, 0, osdWidth - 1, bandHeight - 1, clrTransparent); // clear prior text
     } else {
         HideCue(); // drop the previous, differently shaped OSD, if any
-        osd_ = cOsdProvider::NewOsd(0, top, OSD_LEVEL_SUBTITLES);
-        if (osd_ == nullptr) {
+        osd = cOsdProvider::NewOsd(0, top, OSD_LEVEL_SUBTITLES);
+        if (osd == nullptr) {
             return false;
         }
         const tArea area = {.x1 = 0, .y1 = 0, .x2 = osdWidth - 1, .y2 = bandHeight - 1, .bpp = 32};
-        if (osd_->SetAreas(&area, 1) != oeOk) {
+        if (osd->SetAreas(&area, 1) != oeOk) {
             HideCue();
             return false;
         }
-        osdLeft_ = 0;
-        osdTop_ = top;
-        osdAreaWidth_ = osdWidth;
-        osdAreaHeight_ = bandHeight;
+        osdLeft = 0;
+        osdTop = top;
+        osdAreaWidth = osdWidth;
+        osdAreaHeight = bandHeight;
     }
 
     // Backing box: black at 50% opacity, thinned further by SubtitleBgTransparency (0 -> 50%, 10 -> 0%).
@@ -911,9 +912,9 @@ auto cSubtitleConverter::ShowTextCue(const Cue &cue) -> bool {
         const int boxWidth = std::min(osdWidth, font->Width(line.text.c_str()) + (2 * padX));
         const int x = (osdWidth - boxWidth) / 2;
         const int y = firstLineY + (i * lineHeight);
-        osd_->DrawText(x, y, line.text.c_str(), line.fg, bg, font.get(), boxWidth, lineHeight, taCenter);
+        osd->DrawText(x, y, line.text.c_str(), line.fg, bg, font.get(), boxWidth, lineHeight, taCenter);
     }
-    osd_->Flush();
+    osd->Flush();
     return true;
 }
 
@@ -934,37 +935,37 @@ auto cVaapiSpuDecoder::Draw() -> void {
 }
 
 auto cVaapiSpuDecoder::Empty() -> void {
-    if (!inBase_) { // the base empties itself on a corrupt subpicture: the queued ones stay valid
-        pendingSpus_.clear();
-        readPts_.reset();
-        lastClock_ = AV_NOPTS_VALUE;
-        clockMovedAt_.Set(); // a new position: wait for its first picture again
+    if (!inBase) { // the base empties itself on a corrupt subpicture: the queued ones stay valid
+        pendingSpus.clear();
+        readPts.reset();
+        lastClock = AV_NOPTS_VALUE;
+        clockMovedAt.Set(); // a new position: wait for its first picture again
     }
     cDvbSpuDecoder::Empty();
 }
 
 auto cVaapiSpuDecoder::processSPU(uint32_t pts, uint8_t *buf, bool AllowedShow) -> void {
     SpuBuffer data{buf};
-    if (pendingSpus_.size() >= SUBTITLE_QUEUE_CAPACITY) [[unlikely]] {
+    if (pendingSpus.size() >= SUBTITLE_QUEUE_CAPACITY) [[unlikely]] {
         return; // only a screen clock that never reaches the queue could fill it
     }
-    pendingSpus_.push_back({.allowedShow = AllowedShow, .clut = clut_, .data = std::move(data), .pts = pts});
-    readPts_ = pts;
+    pendingSpus.push_back({.allowedShow = AllowedShow, .clut = clut, .data = std::move(data), .pts = pts});
+    readPts = pts;
     (void)Advance();
 }
 
 auto cVaapiSpuDecoder::setPalette(uint32_t *pal) -> void {
-    Clut clut{};
-    std::copy_n(pal, clut.size(), clut.begin());
-    clut_ = clut;
+    Clut newClut{};
+    std::copy_n(pal, newClut.size(), newClut.begin());
+    clut = newClut;
 }
 
 auto cVaapiSpuDecoder::setTime(uint32_t pts) -> int {
-    if (inBase_) { // the base processSPU() finishing the previous subpicture at the new one's PTS
+    if (inBase) { // the base processSPU() finishing the previous subpicture at the new one's PTS
         return cDvbSpuDecoder::setTime(std::max(pts, 1U)); // a genuine 0 is not the redraw sentinel
     }
     if (pts != 0) {
-        readPts_ = pts;
+        readPts = pts;
     }
     return Advance();
 }
@@ -978,10 +979,10 @@ auto cVaapiSpuDecoder::Advance() -> int {
     if (time) {
         InstallDueSpus(*time);
     }
-    inBase_ = true;
+    inBase = true;
     // The base takes 0 as "redraw only": no time yet means just that, a genuine 0 must run its commands.
     const int result = cDvbSpuDecoder::setTime(time ? std::max(*time, 1U) : 0);
-    inBase_ = false;
+    inBase = false;
     return result;
 }
 
@@ -990,49 +991,49 @@ auto cVaapiSpuDecoder::Advance() -> int {
     // without audio, as in cSubtitleConverter.
     // Sentinels, not a sign test: the unwrapped clock is negative before the first PTS of a stream that starts
     // just past the 33-bit wrap.
-    int64_t clock = device_.GetAudioClock();
+    int64_t clock = device.GetAudioClock();
     if (clock == AV_NOPTS_VALUE) {
-        const int64_t stc = device_.GetSTC();
+        const int64_t stc = device.GetSTC();
         clock = stc == -1 ? AV_NOPTS_VALUE : stc;
     }
-    if (clock != lastClock_) {
-        lastClock_ = clock;
-        clockMovedAt_.Set();
+    if (clock != lastClock) {
+        lastClock = clock;
+        clockMovedAt.Set();
     }
     // A clock frozen (still frame, pause) or absent this long never reaches what was read ahead of it, so
     // the read position goes through, as in the stock decoder.
-    const bool frozen = clockMovedAt_.Elapsed() >= SUBTITLE_SPU_CLOCK_STALL_MS;
+    const bool frozen = clockMovedAt.Elapsed() >= SUBTITLE_SPU_CLOCK_STALL_MS;
     if (clock == AV_NOPTS_VALUE) {
-        return frozen ? readPts_ : std::nullopt; // no picture yet: wait for the first one
+        return frozen ? readPts : std::nullopt; // no picture yet: wait for the first one
     }
     const auto onScreen = static_cast<uint32_t>(clock);
-    if (!readPts_) {
+    if (!readPts) {
         return onScreen;
     }
     // The player hands over 33-bit PTS cut to 32 bits; cut the clock the same way and compare modulo 2^32.
     // The screen may also run ahead of the last position read (reading paused): its time still counts.
-    const auto lead = static_cast<int32_t>(*readPts_ - onScreen);
+    const auto lead = static_cast<int32_t>(*readPts - onScreen);
     if (lead > SUBTITLE_SPU_LEAD_MAX_90K || lead < -SUBTITLE_SPU_LEAD_MAX_90K) {
-        return readPts_; // another timeline (a PTS jump at a cell boundary)
+        return readPts; // another timeline (a PTS jump at a cell boundary)
     }
-    return frozen && lead > 0 ? *readPts_ : onScreen;
+    return frozen && lead > 0 ? *readPts : onScreen;
 }
 
 auto cVaapiSpuDecoder::InstallDueSpus(uint32_t time) -> void {
-    while (!pendingSpus_.empty()) {
+    while (!pendingSpus.empty()) {
         // Further ahead than any read-ahead: another timeline (a PTS jump at a cell boundary). Waiting for it
         // would hold back every later cue, so it goes in at once, as the stock decoder would have done.
-        const auto ahead = static_cast<int32_t>(pendingSpus_.front().pts - time);
+        const auto ahead = static_cast<int32_t>(pendingSpus.front().pts - time);
         if (ahead > 0 && ahead <= SUBTITLE_SPU_LEAD_MAX_90K) {
             return;
         }
-        PendingSpu due = std::move(pendingSpus_.front());
-        pendingSpus_.pop_front(); // before the base runs: nothing it calls back into may see the entry
-        inBase_ = true;
+        PendingSpu due = std::move(pendingSpus.front());
+        pendingSpus.pop_front(); // before the base runs: nothing it calls back into may see the entry
+        inBase = true;
         cDvbSpuDecoder::processSPU(due.pts, due.data.release(), due.allowedShow);
         if (due.clut) { // after the previous subpicture was finished with its own CLUT
             cDvbSpuDecoder::setPalette(due.clut->data());
         }
-        inBase_ = false;
+        inBase = false;
     }
 }

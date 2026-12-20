@@ -40,8 +40,7 @@ class AtomicRequest {
     AtomicRequest();           ///< Allocates; if that fails, AddProperty() sets HasFailed().
     ~AtomicRequest() noexcept; ///< Frees the request.
     ///@{
-    /// Owns the libdrm request: no copies, no moves.
-    AtomicRequest(const AtomicRequest &) = delete;
+    AtomicRequest(const AtomicRequest &) = delete; ///< Owns the libdrm request: no copies, no moves.
     AtomicRequest(AtomicRequest &&) noexcept = delete;
     auto operator=(const AtomicRequest &) -> AtomicRequest & = delete;
     auto operator=(AtomicRequest &&) noexcept -> AtomicRequest & = delete;
@@ -54,9 +53,8 @@ class AtomicRequest {
     auto AddProperty(uint32_t objId, uint32_t propId, uint64_t value) -> void;
     /// Borrowed libdrm handle for drmModeAtomicCommit(); valid only while this object lives.
     [[nodiscard]] auto GetHandle() const noexcept -> drmModeAtomicReq *;
-    /// Number of staged triples; 0 means the commit is a no-op.
-    [[nodiscard]] auto GetPropertyCount() const noexcept -> int;
-    [[nodiscard]] auto HasFailed() const noexcept -> bool; ///< True if any requested property could not be staged
+    [[nodiscard]] auto GetPropertyCount() const noexcept -> int; ///< Staged triples; 0 = the commit is a no-op
+    [[nodiscard]] auto HasFailed() const noexcept -> bool;       ///< True if any requested property could not be staged
 
   private:
     // ========================================================================
@@ -100,8 +98,7 @@ class cVaapiDisplay : public cThread {
     cVaapiDisplay();                    ///< No DRM and no thread until Initialize().
     ~cVaapiDisplay() noexcept override; ///< Calls Shutdown().
     ///@{
-    /// Owns the KMS state and the page-flip thread: no copies, no moves.
-    cVaapiDisplay(const cVaapiDisplay &) = delete;
+    cVaapiDisplay(const cVaapiDisplay &) = delete; ///< Owns the KMS state and page-flip thread: no copies, no moves.
     cVaapiDisplay(cVaapiDisplay &&) noexcept = delete;
     auto operator=(const cVaapiDisplay &) -> cVaapiDisplay & = delete;
     auto operator=(cVaapiDisplay &&) noexcept -> cVaapiDisplay & = delete;
@@ -135,10 +132,8 @@ class cVaapiDisplay : public cThread {
     /// Set up planes, cache DRM property IDs, program the initial display mode, start the thread.
     [[nodiscard]] auto Initialize(int fileDescriptor, AVBufferRef *hwDevice, uint32_t crtcIdentifier,
                                   uint32_t connectorIdentifier, const drmModeModeInfo &displayMode) -> bool;
-    /// True once Initialize() has planes, properties and the display thread up.
-    [[nodiscard]] auto IsInitialized() const noexcept -> bool;
-    /// Stop display thread, blank both planes, deactivate CRTC, release all resources. Idempotent.
-    auto Shutdown() -> void;
+    [[nodiscard]] auto IsInitialized() const noexcept -> bool; ///< True once Initialize() has the planes and thread up
+    auto Shutdown() -> void; ///< Stop the thread, blank both planes, deactivate the CRTC, release all; idempotent
 
     // ========================================================================
     // === SHARED RESOURCES ===
@@ -152,13 +147,13 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === FRAMES ===
     // ========================================================================
+    /// Time until Action() next takes a frame from the queue (90 kHz): right after the coming page flip once the
+    /// next vblank is reserved, 0 while the pick is due. std::nullopt without a recent flip (no picks to predict).
+    [[nodiscard]] auto EstimateNextPickDelay90k() const noexcept -> std::optional<int64_t>;
     /// Time until a frame submitted now is on screen (90 kHz), from the last page flip: the next vblank,
     /// or the one after once the display has picked a frame or repeat for it. 0 without a flip in the last
     /// refresh period.
     [[nodiscard]] auto EstimateScanoutDelay90k() const noexcept -> int64_t;
-    /// Time until Action() next takes a frame from the queue (90 kHz): right after the coming page flip once the
-    /// next vblank is reserved, 0 while the pick is due. std::nullopt without a recent flip (no picks to predict).
-    [[nodiscard]] auto EstimateNextPickDelay90k() const noexcept -> std::optional<int64_t>;
     /// Lock-free pendingFrames depth. The decoder releases only at 0: deeper queueing is lag the sync
     /// cannot see.
     [[nodiscard]] auto GetPendingDepth() const noexcept -> size_t {
@@ -207,8 +202,7 @@ class cVaapiDisplay : public cThread {
     /// Gate frame delivery and hold importMutex while the codec is torn down; pair with EndStreamSwitch().
     auto BeginStreamSwitch() -> void;
     auto DisarmStartTrace() noexcept -> void; ///< Drop the pending stream-start milestone.
-    /// Release importMutex and resume frame delivery after a channel switch.
-    auto EndStreamSwitch() -> void;
+    auto EndStreamSwitch() -> void;           ///< Release importMutex and resume frame delivery after a channel switch.
     /// The FirstPicture service value: stream count << 1, bit 0 once that stream's first picture is committed.
     [[nodiscard]] static auto GetFirstPicture() noexcept -> uint64_t {
         return firstPicture.load(std::memory_order_acquire);
@@ -264,8 +258,7 @@ class cVaapiDisplay : public cThread {
     [[nodiscard]] auto GetOutputRefreshMilliHz() const noexcept -> uint32_t {
         return outputRefreshMilliHz.load(std::memory_order_acquire);
     }
-    /// Active scanout width (px); see GetOutputHeight().
-    [[nodiscard]] auto GetOutputWidth() const noexcept -> uint32_t;
+    [[nodiscard]] auto GetOutputWidth() const noexcept -> uint32_t; ///< Scanout width (px); see GetOutputHeight().
 
     // ========================================================================
     // === VIDEO RECT ===
@@ -273,8 +266,7 @@ class cVaapiDisplay : public cThread {
     /// Thread-safe snapshot of the rect the next VPP build should target (differs from videoRect
     /// only between a ScaleVideo() call and the first fb of the new size).
     [[nodiscard]] auto GetTargetVideoRect() const -> cRect;
-    /// Thread-safe snapshot of the active scanout rect.
-    [[nodiscard]] auto GetVideoRect() const -> cRect;
+    [[nodiscard]] auto GetVideoRect() const -> cRect; ///< Thread-safe snapshot of the active scanout rect.
     /// True when @p rect lies entirely outside the output, so SetVideoRect() detaches the plane rather than
     /// clamp the window to a 2-px sliver. An empty rect means full-screen.
     [[nodiscard]] auto IsVideoRectOffScreen(const cRect &rect) const -> bool;
@@ -434,9 +426,6 @@ class cVaapiDisplay : public cThread {
     /// @p blankPlanes also detaches both planes in the SAME commit, mandatory for a runtime change:
     /// a framebuffer larger than the incoming mode makes the kernel reject the whole request (EINVAL).
     [[nodiscard]] auto ApplyDisplayMode(const drmModeModeInfo &mode, bool blankPlanes) -> bool;
-    /// "max bpc" for SDR: 10 when @p deepRequested and a mode of @p clockKhz carries 10-bit SDR
-    /// (DisplayCaps::SupportsDeepColor()), else 8; clamped to the property's range.
-    [[nodiscard]] auto SdrLinkBpc(bool deepRequested, uint32_t clockKhz) const noexcept -> uint64_t;
     /// Service a pending RequestDisplayMode() on the display thread (never any other): drop the frame
     /// queue, run the ALLOW_MODESET commit and invalidate the cached plane properties; on success, also
     /// drop both framebuffers and republish the output geometry.
@@ -446,6 +435,9 @@ class cVaapiDisplay : public cThread {
     auto PublishOutputGeometry(const drmModeModeInfo &mode) -> void;
     /// Display thread only: re-commit our mode blob after another client replaced it. True after a restore.
     [[nodiscard]] auto RestoreDisplayMode() -> bool;
+    /// "max bpc" for SDR: 10 when @p deepRequested and a mode of @p clockKhz carries 10-bit SDR
+    /// (DisplayCaps::SupportsDeepColor()), else 8; clamped to the property's range.
+    [[nodiscard]] auto SelectSdrLinkBpc(bool deepRequested, uint32_t clockKhz) const noexcept -> uint64_t;
 
     // ========================================================================
     // === PRESENTATION ===
@@ -502,8 +494,7 @@ class cVaapiDisplay : public cThread {
     /// FreeFilterGraphLocked on any thread): one VADisplay may not be driven from two threads at once.
     /// Precedes only the leaf mutexes (see the class lock order); the token deleter takes it alone.
     mutable cMutex vaDriverMutex;
-    /// Guards stagedHdrState (decoder writes), appliedHdrState, appliedLinkBpc and deepColorLinkRequested
-    mutable cMutex hdrStateMutex;
+    mutable cMutex hdrStateMutex; ///< Guards stagedHdrState, appliedHdrState, appliedLinkBpc, deepColorLinkRequested
     /// Guards modeRequest, modeRequestRejected, modeRequestPending and activeMode (written by the display
     /// thread).
     mutable cMutex modeRequestMutex;
@@ -529,14 +520,10 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === THREAD CONTROL ===
     // ========================================================================
-    /// GetFirstPicture()'s value; written under importMutex. Static, so a display rebuilt by ATTA counts on and
-    /// a consumer's snapshot from before cannot match a later stream.
-    static inline std::atomic<uint64_t> firstPicture{2};
-    std::atomic<bool> hasExited{false}; ///< Set by Action() just before return; Shutdown() polls this
-    /// Set during stream switch; gates new frame imports in Action() and SubmitFrame()
-    std::atomic<bool> isClearing{false};
-    std::atomic<bool> ready{false};    ///< True after Initialize() succeeds; cleared first in Shutdown()
-    std::atomic<bool> stopping{false}; ///< Tells Action() to exit; set after isClearing to avoid import/exit race
+    std::atomic<bool> hasExited{false};   ///< Set by Action() just before return; Shutdown() polls this
+    std::atomic<bool> initialized{false}; ///< True after Initialize() succeeds; cleared first in Shutdown()
+    std::atomic<bool> isClearing{false};  ///< Set in a stream switch: gates frame imports (Action(), SubmitFrame())
+    std::atomic<bool> stopping{false};    ///< Tells Action() to exit; set after isClearing to avoid import/exit race
 
     // ========================================================================
     // === UNDERRUN HINTS ===
@@ -546,8 +533,7 @@ class cVaapiDisplay : public cThread {
     /// underrun tracker.
     std::atomic<uint64_t> lastFrameCommitMs{0};
     std::atomic<bool> syncSleeping{false}; ///< Decoder is in a sync-correction sleep; suppresses the underrun log
-    /// Decoder is in trick play (slow-paced commits expected); suppresses underrun log
-    std::atomic<bool> trickActive{false};
+    std::atomic<bool> trickActive{false};  ///< Decoder in trick play (slow commits expected): no underrun log
 
     // ========================================================================
     // === DISPLAY MODE ===
@@ -564,8 +550,7 @@ class cVaapiDisplay : public cThread {
     std::atomic<bool> geometryChanged{false};
     cTimeMs modeCheckTimer{0};               ///< Paces RestoreDisplayMode() (display thread only)
     std::atomic<uint64_t> modeGeneration{0}; ///< Incremented after every successful runtime mode change
-    /// Latest RequestDisplayMode() mode, kept once serviced (guarded by modeRequestMutex).
-    drmModeModeInfo modeRequest{};
+    drmModeModeInfo modeRequest{}; ///< Latest RequestDisplayMode() mode, kept once serviced (modeRequestMutex)
     std::atomic<bool> modeRequestPending{false}; ///< True while modeRequest awaits the display thread
     /// The driver rejected modeRequest: the VPP target rate falls back to activeMode until a new request
     /// (guarded by modeRequestMutex).
@@ -591,14 +576,15 @@ class cVaapiDisplay : public cThread {
     // === FRAMES AND PAGE FLIPS ===
     // ========================================================================
     cTimeMs atomicFailureLogCooldown{0}; ///< Rate-limits commit-failure logs; display-thread-only like CommitRequest
-    /// Bumped each time a frame becomes pendingBuffer (guarded by bufferMutex); RefShownSurface() reports it.
-    uint64_t commitSerial{};
+    uint64_t commitSerial{};        ///< Bumped per frame made pendingBuffer (bufferMutex); RefShownSurface() reports it
     DrmFramebuffer displayedBuffer; ///< Previous fb: still scanned out until pendingBuffer's flip lands
+    /// GetFirstPicture()'s value; written under importMutex. Static, so a display rebuilt by ATTA counts on and
+    /// a consumer's snapshot from before cannot match a later stream.
+    static inline std::atomic<uint64_t> firstPicture{2};
     /// cTimeMs::Now() when isFlipPending was set, 0 = not pending. Action() force-clears the flag when no event
     /// arrives within DISPLAY_PAGE_FLIP_STUCK_MS (the kernel can swallow one on the first plane attach).
     std::atomic<uint64_t> flipPendingSinceMs{0};
-    /// Serial of the newest event-bearing commit; only its event confirms pendingBuffer (display thread only).
-    uintptr_t flipSerial{};
+    uintptr_t flipSerial{}; ///< Newest event-bearing commit; only its event confirms pendingBuffer (display thread)
     /// A popped frame has not flipped yet: set before pendingDepth drops, cleared once the flip gate passes
     /// (see HasFrameInFlight()).
     std::atomic<bool> frameInFlight{false};

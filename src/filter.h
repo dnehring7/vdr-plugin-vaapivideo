@@ -99,8 +99,7 @@ class cVideoFilterChain {
     cVideoFilterChain() = default;           ///< No graph until Build().
     ~cVideoFilterChain() noexcept = default; ///< Drops its token; frames in flight keep the graph alive.
     ///@{
-    /// Frames hold tokens to its graph: no copies, no moves.
-    cVideoFilterChain(const cVideoFilterChain &) = delete;
+    cVideoFilterChain(const cVideoFilterChain &) = delete; ///< Frames hold tokens to its graph: no copies, no moves.
     cVideoFilterChain(cVideoFilterChain &&) noexcept = delete;
     auto operator=(const cVideoFilterChain &) -> cVideoFilterChain & = delete;
     auto operator=(cVideoFilterChain &&) noexcept -> cVideoFilterChain & = delete;
@@ -139,8 +138,7 @@ class cVideoFilterChain {
 
         // --- GPU capabilities (queried from GpuCaps by caller) ---
         std::string_view deinterlaceMode; ///< Best advertised mode "motion_adaptive"/"bob"/...; empty = skip HW deint
-        /// Bit (1u<<VppDeintMode) per driver-supported mode; bounds ClampDeinterlaceMode
-        unsigned deinterlaceModeMask{};
+        unsigned deinterlaceModeMask{};   ///< Bit (1u<<VppDeintMode) per supported mode; bounds ClampDeinterlaceMode
 
         // --- Post-processing policies (resolved from config by caller) ---
         bool deband{false};                     ///< Software gradfun before the scale (8-bit sources only)
@@ -173,7 +171,7 @@ class cVideoFilterChain {
     [[nodiscard]] auto Build(AVFrame *firstFrame, const BuildParams &params) -> bool;
 
     /// True after Build() succeeds and until Reset() is called.
-    [[nodiscard]] auto IsBuilt() const noexcept -> bool { return graph_ != nullptr; }
+    [[nodiscard]] auto IsBuilt() const noexcept -> bool { return graph != nullptr; }
 
     /// Retire the active graph: drop the chain's reference and reset the derived state, so IsBuilt()
     /// turns false. The graph is freed with the last reference: here when no frame holds a token,
@@ -185,7 +183,7 @@ class cVideoFilterChain {
     // ========================================================================
     /// Token for the active graph (null while unbuilt). Every frame pulled from
     /// ReceiveFrame() must carry one until its surface is retired -- see FilterGraphToken.
-    [[nodiscard]] auto GetCurrentGraphToken() const noexcept -> FilterGraphToken { return graph_; }
+    [[nodiscard]] auto GetCurrentGraphToken() const noexcept -> FilterGraphToken { return graph; }
 
     /// Pull one filtered frame, PTS and duration rescaled to 1/PTSTICKS. Returns 0 on success (caller
     /// owns @p out and must unref), AVERROR(EAGAIN) if no frame is ready yet, AVERROR_EOF when the
@@ -205,52 +203,52 @@ class cVideoFilterChain {
     /// only re-assert the current mode. Returns 0 before the first successful Build(), after Reset(),
     /// and when the stream declares no frame rate.
     [[nodiscard]] auto GetNaturalOutputRateMilliHz() const noexcept -> uint32_t {
-        return naturalOutputRateMilliHz_.load(std::memory_order_relaxed);
+        return naturalOutputRateMilliHz.load(std::memory_order_relaxed);
     }
     /// Approximate output frame duration in ms (1000 / output fps), set by Build(). Returns the 20 ms
     /// (50 fps) fallback while unbuilt, a failed Build() included. Feeds the A/V sync controller.
-    [[nodiscard]] auto GetOutputFrameDurationMs() const noexcept -> int { return outputFrameDurationMs_; }
+    [[nodiscard]] auto GetOutputFrameDurationMs() const noexcept -> int { return outputFrameDurationMs; }
     /// True iff the active chain has a temporal filter that a seek-sized PTS jump corrupts, which only
     /// `fps=N` does. With a source rate below the display rate, it bridges previous_output_pts to the
     /// first post-seek input with many duplicates at stale PTS, setting off long stale-jitter /
     /// catch-up cascades; bwdif/yadif keep at most 1-2 pre-seek fields and self-clear. A seek flush
     /// asks this to decide whether to pay the ~100 ms rebuild.
-    [[nodiscard]] auto HasFpsFilter() const noexcept -> bool { return hasFpsFilter_; }
+    [[nodiscard]] auto HasFpsFilter() const noexcept -> bool { return hasFpsFilter; }
     /// True iff the active chain holds a frame back until the next one arrives and releases it on an EOF
     /// flush: a software deinterlacer (yadif, bwdif, w3fdif) or `fps=N`. Reverse trick asks this after each
     /// codec drain, since a step's lone frame would otherwise come out only with the next step.
     /// deinterlace_vaapi does not count: at frame rate (trick) it delays only priming frames, and EOF
     /// releases none of them.
-    [[nodiscard]] auto HoldsFrames() const noexcept -> bool { return holdsFrames_; }
+    [[nodiscard]] auto HoldsFrames() const noexcept -> bool { return holdsFrames; }
 
   private:
     // ========================================================================
     // === BUILD FAILURE ===
     // ========================================================================
-    /// Reset the derived state (filter-context pointers, hasFpsFilter_, holdsFrames_,
-    /// outputFrameDurationMs_, naturalOutputRateMilliHz_) to the unbuilt defaults and return false. For the Build()
+    /// Reset the derived state (filter-context pointers, hasFpsFilter, holdsFrames,
+    /// outputFrameDurationMs, naturalOutputRateMilliHz) to the unbuilt defaults and return false. For the Build()
     /// failure paths once a graph exists; that half-built graph is a Build() local and frees itself, so this never
-    /// touches graph_.
+    /// touches graph.
     [[nodiscard]] auto FailBuild() noexcept -> bool;
 
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    AVFilterContext *bufferSinkCtx_{}; ///< Owned by graph_; valid only while graph_ is live
-    AVFilterContext *bufferSrcCtx_{};  ///< Owned by graph_; valid only while graph_ is live
+    AVFilterContext *bufferSinkCtx{}; ///< Owned by graph; valid only while graph is live
+    AVFilterContext *bufferSrcCtx{};  ///< Owned by graph; valid only while graph is live
     /// Active graph; null until the first Build() and after every Reset(). The FilterGraphTokens
     /// produced frames hold on it keep a retired graph's VA context alive.
-    std::shared_ptr<AVFilterGraph> graph_;
-    bool hasFpsFilter_{false}; ///< The active chain ends with `fps=N` (see HasFpsFilter())
-    bool holdsFrames_{false};  ///< See HoldsFrames()
+    std::shared_ptr<AVFilterGraph> graph;
+    bool hasFpsFilter{false}; ///< The active chain ends with `fps=N` (see HasFpsFilter())
+    bool holdsFrames{false};  ///< See HoldsFrames()
     /// Source args, chain and output size of the previous build. A compact rebuild matching it
     /// byte for byte skips the chain line (reverse trick rebuilds an identical graph every keyframe
     /// step). Survives Reset() on purpose: it tracks the log, not the graph.
-    std::string lastChainLogKey_;
+    std::string lastChainLogKey;
     /// Pre-fps-filter output rate (see GetNaturalOutputRateMilliHz()); the decode thread publishes it
     /// with the stream format for display-mode matching.
-    std::atomic<uint32_t> naturalOutputRateMilliHz_{0};
-    int outputFrameDurationMs_{20}; ///< 20 = 50 fps fallback; set by Build()
+    std::atomic<uint32_t> naturalOutputRateMilliHz{0};
+    int outputFrameDurationMs{20}; ///< 20 = 50 fps fallback; set by Build()
 };
 
 #endif // VDR_VAAPIVIDEO_FILTER_H

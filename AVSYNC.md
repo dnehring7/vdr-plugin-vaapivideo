@@ -23,7 +23,7 @@ Contents:
 13. [Tracing](#tracing) — the `-t` / `TRACE` gate in front of the diagnostics below
 14. [Diagnostic log](#diagnostic-log) — reading the `sync` line, tuning the baseline
 15. [Stream-start trace](#stream-start-trace) — the `trace +Nms` timeline of a switch
-16. [Constants](#constants) — the values that shape observable behavior, and the naming rules
+16. [Constants](#constants) — the rules every constant follows, and the values that shape observable behavior
 
 ## Problem
 
@@ -766,7 +766,7 @@ channel switch **except the filter chain stays alive**, since seek doesn't chang
 stream parameters and the VAAPI VPP rebuild would cost ~100 ms per seek for no
 benefit (`FlushForSeek` rebuilds the filter only when the active chain contains an
 `fps` node, which can't survive a seek-sized PTS jump). Entry open/close uses the
-heavier `ClearForMediaPlayer()`, which rebuilds the filter (codec params may differ
+heavier `ClearForMediaplayer()`, which rebuilds the filter (codec params may differ
 at the next entry). Playlist advance closes the current `cVaapiMediaSource` and
 opens the next; `OpenCodecWithInfo()` performs a full teardown when the codec,
 its HW/SW backend or the extradata differ.
@@ -781,7 +781,7 @@ the re-fed preroll with `AV_PKT_FLAG_DISCARD` like every seek (see Architecture
 above); fast-forward entry disarms that window, since its start frame is the
 keyframe at/below the anchor.
 Fast/slow reverse feeds isolated keyframes by stepping `av_seek_frame` backward
-(there is no VDR index file), paced through `IsMediaPlayerTrickReady()` (trick
+(there is no VDR index file), paced through `IsMediaplayerTrickReady()` (trick
 timer plus the one-deep trick queue, as on the PES trick path). No audio or
 subtitle packets are fed during any trick mode — `GetLookahead90k()` returns
 NOPTS outside normal play for the same reason.
@@ -1101,88 +1101,119 @@ yet or after a mute / trick-mode drop emptied the ring.
 
 ## Constants
 
-The values below define what the pipeline does observably: latency, buffer
-depth, and when the sync controller acts. Everything else (log cadences, poll
-slices, retry budgets, watchdogs) is an implementation detail documented at
-its definition. Shared constants are `inline constexpr` in a header,
-single-user ones `constexpr` in the consuming `.cpp`'s anonymous namespace;
-each carries a doc comment with purpose and unit (trailing `///<`, `///` above
-when long, `///@{ … ///@}` around a group). Function-local `constexpr` values
-are `kCamelCase` and need none of the rules below.
+Every tunable is a named `constexpr`, documented where it is defined. The
+rules hold for all of them; the tables list the ones that define what the
+pipeline does observably.
 
-Naming:
+### Rules
 
+- **Scope** — `inline constexpr` in a header when the header or a second file
+  needs it, or when it states part of the header's interface (the count of an
+  enum, a default, a spec value, a codec table). Otherwise `constexpr` in the
+  anonymous namespace of the one `.cpp` that uses it: in the `CONSTANTS`
+  section, or at the head of the single helper block it serves. Function-local
+  `constexpr` values are `kCamelCase` and need none of the rules below.
+- **Doc comment** — each carries one with purpose and unit: trailing `///<`,
+  `///` above when long, `///@{ … ///@}` around a group.
 - **Prefix** — the module that defines it: `AUDIO_`, `CONFIG_`, `DECODER_`,
-  `DEVICE_`, `DISPLAY_`, `FILTER_`, `HYPERION_`, `MEDIAPLAYER_`, `STREAM_`,
-  `SUBTITLE_`, `PROBE_` (`vaapivideo-probe`).
-  Values fixed by a specification keep its namespace (`EDID_`, `CEA_`, `ELD_`,
-  `HDMI_`, `PES_`); values mirrored from VDR carry `VDR_` and VDR's own name
-  (`VDR_SPEED_MULT` is dvbplayer.c's `SPEED_MULT`).
-- **Unit suffix** — `_MS`, `_S`, `_90K` (90 kHz PTS ticks, like the `…90k`
-  variables), `_HZ`, `_PPM`, `_BYTES`, `_FRAMES`, `_PACKETS`, `_SAMPLES`,
-  `_VSYNCS`. A pixel size is named for its dimension (`_WIDTH` / `_HEIGHT`)
-  and counts as unitless (`CONFIG_VIDEO_WIDTH_MAX`). Sizes of a queue or buffer
-  end in `_CAPACITY`, a feed gate in `_HIGHWATER`, a retry / iteration budget
-  in `_LIMIT`, the number of entries of a setup option in `_COUNT`
-  (`CONFIG_HDR_MODE_COUNT`).
+  `DEVICE_`, `DISPLAY_`, `FILTER_`, `HYPERION_`, `IMAGE_`, `MEDIAPLAYER_`,
+  `STREAM_`, `SUBTITLE_`, and `PROBE_` in `vaapivideo-probe`. Values fixed by
+  a specification keep its namespace (`CEA_`, `EDID_`, `ELD_`, `HDMI_`,
+  `PES_`), under the same name wherever they are needed. Values taken from VDR
+  carry `VDR_`, then VDR's own name where it has one (`VDR_SPEED_MULT` is
+  dvbplayer.c's `SPEED_MULT`).
+- **Unit suffix** — time: `_US`, `_MS`, `_S`, `_90K` (90 kHz PTS ticks, like
+  the `…90k` variables). Rate: `_HZ`, `_KHZ`, `_PPM`. Count: `_BYTES`,
+  `_FRAMES`, `_PACKETS`, `_PIXELS`, `_SAMPLES`, `_VSYNCS`. Other: `_NITS`,
+  `_PERCENT`. A pixel size is named for its dimension (`_WIDTH` / `_HEIGHT`)
+  and counts as unitless (`CONFIG_VIDEO_WIDTH_MAX`).
+- **Kind suffix** — where the kind says more than a unit: `_CAPACITY` the size
+  of a queue, buffer or slot table, `_COUNT` the number of values of an enum
+  or option, named after it (`CONFIG_MAX_REFRESH_MODE_COUNT` counts
+  `MaxRefreshMode`), `_HIGHWATER` a feed gate, `_LIMIT` a budget of retries,
+  iterations or threads.
 - **Qualifiers** — `_MIN` / `_MAX` / `_DEFAULT` come right before the unit
   (`DECODER_SYNC_CORRECTION_MAX_MS`, `MEDIAPLAYER_LOOKAHEAD_MAX_90K`), or last
   for a unitless value (`CONFIG_ZOOM_LEVEL_MAX`).
+- **Order** — by name within a group, a `_MIN` / `_MAX` / `_DEFAULT` family in
+  that order. A derived value follows its base and an enum's `_COUNT` its
+  enum; the values of a specification, a bit set or a scale keep their own
+  order.
 - **Exceptions** — plugin-wide values in `common.h` carry no module prefix
   (`PLUGIN_NAME`, `SHUTDOWN_TIMEOUT_MS`), nor does `PTS_TICKS_PER_MS`
   (config.h), where `_MS` means *per* millisecond. The stream-start milestone
-  bits of every module share `TRACE_` (see [Stream-start trace](#stream-start-trace)).
+  bits of every module share `TRACE_` and close its `CONSTANTS` section (see
+  [Stream-start trace](#stream-start-trace)).
   `AUDIO_QUEUE_HIGHWATER_MEDIAPLAYER` names its scope after the gate suffix.
 
-**Clock & audio** (config.h, audio.cpp)
+### Values
+
+These define what the pipeline does observably: latency, buffer depth, and
+when the sync controller acts. Everything else (log cadences, poll slices,
+retry budgets, watchdogs) is an implementation detail documented at its
+definition. Each constant lives in the module its prefix names — the header
+when shared, the `.cpp` otherwise; `PTS_TICKS_PER_MS` is in config.h. Tables
+and rows are sorted by name.
+
+**Audio clock and ring** — see [Ring cushion](#ring-cushion) and
+[Steady-state offset](#steady-state-offset)
 
 | Constant                      | Value | Purpose |
 | ----------------------------- | ----- | ------- |
-| `PTS_TICKS_PER_MS`            | 90    | DVB 90 kHz PTS clock: ticks = ms × this |
 | `AUDIO_ALSA_BUFFER_MS`        | 800   | ALSA ring size — an upper bound, not the running level |
-| `AUDIO_ALSA_START_MS`         | 300   | Ring fill the DAC starts at, hence the cushion the stream keeps for good (the feed is 1x); must clear one audio PES period (up to 192 ms) plus jitter — see [Ring cushion](#ring-cushion) |
+| `AUDIO_ALSA_START_MS`         | 300   | Ring fill the DAC starts at, hence the cushion the stream keeps for good (the feed is 1x); must clear one audio PES period (up to 192 ms) plus jitter |
+| `AUDIO_ALSA_WRITE_ROOM_MS`    | 200   | Ring room the audio thread waits for, unlocked, before it writes a packet: a backlog fills the ring to 600 ms, and no waiting write locks `Clear()` out |
 | `AUDIO_CLOCK_STALE_MS`        | 1000  | Age after which `GetClock()` stops extrapolating and returns NOPTS |
 | `CONFIG_AUDIO_LATENCY_MIN_MS` | −200  | Lower bound of the `PcmLatency` / `PassthroughLatency` setup knobs |
 | `CONFIG_AUDIO_LATENCY_MAX_MS` | 200   | Upper bound of the same knobs |
+| `PTS_TICKS_PER_MS`            | 90    | DVB 90 kHz PTS clock: ticks = ms × this |
 
-**Buffers** (audio.h, decoder.h, decoder.cpp, device.cpp, display.cpp, mediaplayer.cpp)
+**Buffers** — see [Decode-ahead reserve](#decode-ahead-reserve),
+[Audio packet queue](#audio-packet-queue-aq) and
+[Display prerender](#display-prerender)
 
 | Constant                                 | Value  | Purpose |
 | ---------------------------------------- | ------ | ------- |
-| `AUDIO_QUEUE_CAPACITY`                   | 100    | Audio packets queued at most (~3.2 s AC-3, scaled for TrueHD's 1/1200 s units); a packet beyond it is dropped. Absorbs the channel-switch and codec-prime burst |
+| `AUDIO_QUEUE_CAPACITY`                   | 100    | Audio packets queued at most (~3.2 s AC-3); a packet beyond it is dropped. Absorbs the channel-switch and codec-prime burst |
 | `AUDIO_QUEUE_HIGHWATER`                  | 10     | Audio packets queued before the dvbplayer replay feed is held back (~320 ms AC-3; live is never held) |
 | `AUDIO_QUEUE_HIGHWATER_MEDIAPLAYER`      | 32     | The same gate for the mediaplayer (~1 s AC-3): one demux cursor feeds audio and video, so the audio side needs more slack |
-| `DECODER_QUEUE_CAPACITY`                 | 200    | Compressed video packets queued ahead of the decoder (~4 s @ 50 fps) |
+| `AUDIO_QUEUE_TRUEHD_SCALE`               | 38     | Factor on the three bounds above for TrueHD: that many of its 1/1200 s access units last as long as one 32 ms AC-3 packet |
+| `DECODER_QUEUE_CAPACITY`                 | 200    | Compressed video packets queued ahead of the decoder (~4 s @ 50 fps); replay and the mediaplayer are held back at it, live drops the oldest beyond it |
 | `DECODER_RESERVE_CAPACITY`               | 64     | Decoded frames held ahead of presentation, handoff queue and jitter buffer together (~1.3 s @ 50 fps); also bounds 4K surface memory |
 | `DEVICE_MEDIAPLAYER_BACKPRESSURE_FRAMES` | 48     | Decoded reserve that holds the mediaplayer demux back while the audio clock is NOPTS (3/4 of the reserve cap); the only gate a video-only file has |
 | `DISPLAY_PRERENDER_CAPACITY`             | 8      | Frames queued for scanout; synced play keeps at most one, the rest pace the unsynced paths |
 | `MEDIAPLAYER_LOOKAHEAD_MAX_90K`          | 135000 | Audio lead (1.5 s) the mediaplayer demuxes ahead of the audio clock before it throttles to real time |
 
-**Sync controller** (decoder.cpp) — see [Correction regimes](#correction-regimes)
-
-| Constant                          | Value | Purpose |
-| --------------------------------- | ----- | ------- |
-| `DECODER_SYNC_CORRIDOR_90K`       | 4500  | Soft corridor half-width (50 ms), below the lip-sync perception threshold |
-| `DECODER_SYNC_HARD_THRESHOLD_90K` | 18000 | Hard-transient threshold (200 ms); twice this enters catch-up |
-| `DECODER_SYNC_CORRECTION_MAX_MS`  | 200   | Cap on one soft correction, derived from the hard threshold so one event can close the corridor |
-| `DECODER_SYNC_COOLDOWN_MS`        | 5000  | Minimum interval between soft corrections (5 EMA time constants) |
-| `DECODER_SYNC_HINT_AGE_MAX_MS`    | 5000  | Age up to which a seek's EMA seed takes the pre-correction snapshot, not the live EMA (= the cooldown) |
-| `DECODER_SYNC_EMA_SAMPLES`        | 50    | EMA divisor (~1 s @ 50 fps) |
-| `DECODER_SYNC_WARMUP_SAMPLES`     | 50    | Samples averaged to seed the EMA (~1 s @ 50 fps) |
-| `DECODER_SYNC_HARD_AHEAD_MAX_MS`  | 500   | Longest sleep live TV takes when video is far ahead |
-| `DECODER_SYNC_FREERUN_FRAMES`     | 1     | Frames shown unpaced after a sync-disrupting event |
-| `DECODER_DRAIN_FUTURE_MAX_MS`     | 3000  | A head frame further ahead of the clock is a PTS discontinuity and dropped; nearer ones hold until due |
-| `DECODER_NO_CLOCK_HOLD_MS`        | 1500  | How long video waits for the audio clock before it starts without one |
-
-**Filter pipeline** (filter.cpp, decoder.cpp) — see [Filter pipeline](#filter-pipeline)
+**Filter pipeline** — see [Filter pipeline](#filter-pipeline)
 
 | Constant                              | Value | Purpose |
 | ------------------------------------- | ----- | ------- |
-| `FILTER_RATE_MATCH_TOLERANCE_PPM`     | 2000  | Output-rate vs display-rate mismatch (0.2 %) beyond which the graph appends `fps=<display rate>` |
 | `DECODER_FILTER_REBUILD_DEBOUNCE_MS`  | 150   | Quiet window a burst of rebuild requests must clear before the graph is rebuilt |
 | `DECODER_FILTER_REBUILD_DEFER_MAX_MS` | 500   | Cap on the total deferral of a rebuild |
+| `FILTER_RATE_MATCH_TOLERANCE_PPM`     | 2000  | Output-rate vs display-rate mismatch (0.2 %) beyond which the graph appends `fps=<display rate>` |
 
-**Trick play** (decoder.h, decoder.cpp). Both slow directions run at **1/speed of content time**: each
+**Jitter-buffer drain** — see [Jitter buffer](#jitter-buffer-unified-drain)
+
+| Constant                      | Value | Purpose |
+| ----------------------------- | ----- | ------- |
+| `DECODER_DRAIN_FUTURE_MAX_MS` | 3000  | A head frame further ahead of the clock is a PTS discontinuity and dropped; nearer ones hold until due |
+| `DECODER_NO_CLOCK_HOLD_MS`    | 1500  | How long video waits for the audio clock before it starts without one |
+
+**Sync controller** — see [Correction regimes](#correction-regimes)
+
+| Constant                          | Value | Purpose |
+| --------------------------------- | ----- | ------- |
+| `DECODER_SYNC_COOLDOWN_MS`        | 5000  | Minimum interval between soft corrections (5 EMA time constants) |
+| `DECODER_SYNC_CORRECTION_MAX_MS`  | 200   | Cap on one soft correction, derived from the hard threshold so one event can close the corridor |
+| `DECODER_SYNC_CORRIDOR_90K`       | 4500  | Soft corridor half-width (50 ms), below the lip-sync perception threshold |
+| `DECODER_SYNC_EMA_SAMPLES`        | 50    | EMA divisor (~1 s @ 50 fps) |
+| `DECODER_SYNC_FREERUN_FRAMES`     | 1     | Frames shown unpaced after a sync-disrupting event |
+| `DECODER_SYNC_HARD_AHEAD_MAX_MS`  | 500   | Longest sleep live TV takes when video is far ahead |
+| `DECODER_SYNC_HARD_THRESHOLD_90K` | 18000 | Hard-transient threshold (200 ms); twice this enters catch-up |
+| `DECODER_SYNC_HINT_AGE_MAX_MS`    | 5000  | Age up to which a seek's EMA seed takes the pre-correction snapshot, not the live EMA (= the cooldown) |
+| `DECODER_SYNC_WARMUP_SAMPLES`     | 50    | Samples averaged to seed the EMA (~1 s @ 50 fps) |
+
+**Trick play** — both slow directions run at **1/speed of content time**: each
 step is held for the PTS distance it covers × the slowdown (2/4/8), whatever
 one step carries — a 20 ms field, a 40 ms frame, an ~85 ms audio step, or a
 GOP of keyframe stride in reverse. A step without two PTS counts one output
@@ -1192,9 +1223,9 @@ change, `Play()` or `Clear()` cuts a running hold short.
 
 | Constant                            | Value | Purpose |
 | ----------------------------------- | ----- | ------- |
-| `DECODER_TRICK_HOLD_DEFAULT_MS`     | 20    | Fast-trick hold of a step without two PTS (~one field at 50 Hz); with two, a fast step holds distance ÷ 2/4/8 |
 | `DECODER_TRICK_HOLD_MIN_MS`         | 10    | Floor on any PTS-derived hold, so a near-zero step does not free-run |
 | `DECODER_TRICK_HOLD_MAX_MS`         | 2000  | Ceiling on fast and slow-forward holds: a PTS discontinuity can measure minutes |
-| `DECODER_TRICK_REVERSE_STEP_MS`     | 400   | Content a slow-reverse step counts without two PTS (VDR's nominal stride) |
-| `DECODER_TRICK_REVERSE_STEP_MAX_MS` | 1000  | Most content one slow-reverse step counts (~one GOP); more is a discontinuity |
+| `DECODER_TRICK_HOLD_DEFAULT_MS`     | 20    | Fast-trick hold of a step without two PTS (~one field at 50 Hz); with two, a fast step holds distance ÷ 2/4/8 |
 | `DECODER_TRICK_QUEUE_CAPACITY`      | 1     | Decode queue and decoded reserve during trick play, so each step shows at once |
+| `DECODER_TRICK_REVERSE_STEP_MAX_MS` | 1000  | Most content one slow-reverse step counts (~one GOP); more is a discontinuity |
+| `DECODER_TRICK_REVERSE_STEP_MS`     | 400   | Content a slow-reverse step counts without two PTS (VDR's nominal stride) |

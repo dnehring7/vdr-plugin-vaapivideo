@@ -130,8 +130,7 @@ class cVaapiMediaSource final : public IMediaSource {
         : interruptFlag(interrupt), stopFlag(stop) {}
     ~cVaapiMediaSource() noexcept override; ///< Calls Close().
     ///@{
-    /// Owns the demuxer: no copies, no moves.
-    cVaapiMediaSource(const cVaapiMediaSource &) = delete;
+    cVaapiMediaSource(const cVaapiMediaSource &) = delete; ///< Owns the demuxer: no copies, no moves.
     cVaapiMediaSource(cVaapiMediaSource &&) noexcept = delete;
     auto operator=(const cVaapiMediaSource &) -> cVaapiMediaSource & = delete;
     auto operator=(cVaapiMediaSource &&) noexcept -> cVaapiMediaSource & = delete;
@@ -149,6 +148,12 @@ class cVaapiMediaSource final : public IMediaSource {
         std::string language;                        ///< ISO-639 from the "language" metadata tag; "" if absent
         int srcChannels{0};                          ///< Container channel count for the labels; 0 = unknown
         AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base (drives Rebase90k)
+    };
+
+    /// Cover art detached from the source: the coded picture and its stream parameters.
+    struct CoverArt {
+        std::unique_ptr<AVCodecParameters, FreeAVCodecParameters> codecpar; ///< The picture stream's parameters
+        std::unique_ptr<AVPacket, FreeAVPacket> packet;                     ///< The coded picture
     };
 
     /// Container (else audio stream) tags; empty strings when absent.
@@ -198,11 +203,6 @@ class cVaapiMediaSource final : public IMediaSource {
     // ========================================================================
     // === STREAM INFO ===
     // ========================================================================
-    /// Cover art detached from the source: the coded picture and its stream parameters.
-    struct CoverArt {
-        std::unique_ptr<AVCodecParameters, FreeAVCodecParameters> codecpar; ///< The picture stream's parameters
-        std::unique_ptr<AVPacket, FreeAVPacket> packet;                     ///< The coded picture
-    };
     /// A new reference to the attached picture ("Cover (front)" first) and a copy of its parameters, so it decodes
     /// without sourceMutex. Both null without one or on an allocation failure.
     [[nodiscard]] auto CopyCoverArt() const -> CoverArt;
@@ -250,8 +250,7 @@ class cVaapiMediaSource final : public IMediaSource {
     // ========================================================================
     // === STREAM SETUP AND TIMELINE ===
     // ========================================================================
-    /// Mirror audioTracks[currentAudioTrack] into audioStreamIndex / audioTimeBase / audioInfo.
-    auto ApplyCurrentAudioTrack() -> void;
+    auto ApplyCurrentAudioTrack() -> void; ///< Copy the current track to audioStreamIndex, audioTimeBase, audioInfo
     /// Mirror subtitleTracks[currentSubtitleTrack] into subtitleStreamIndex / subtitleTimeBase, or clear
     /// them when subtitles are off.
     auto ApplyCurrentSubtitleTrack() -> void;
@@ -321,7 +320,7 @@ class cVaapiMediaSource final : public IMediaSource {
 // ============================================================================
 
 /// VDR cPlayer + private demux cThread. Owns the cVaapiMediaSource and walks the playlist. Action()
-/// pumps one packet per iteration in demux order, throttled by IsMediaPlayerBackpressured() and the
+/// pumps one packet per iteration in demux order, throttled by IsMediaplayerBackpressured() and the
 /// audio lookahead.
 // NOLINTNEXTLINE(misc-multiple-inheritance) -- standard VDR pattern; cf. cDvbPlayer in VDR core.
 class cVaapiPlayer final : public cPlayer, public cThread {
@@ -330,11 +329,9 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// symlink was resolved); playback starts at entry @p startIndex, @p startMs into it (0 = its start).
     explicit cVaapiPlayer(std::string uri, std::vector<PlaylistEntry> entries, size_t startIndex, int startMs,
                           bool isPlaylist);
-    /// Full teardown here: ~cPlayer's Detach() reaches only the empty base Activate(), never ours.
-    ~cVaapiPlayer() noexcept override;
+    ~cVaapiPlayer() noexcept override; ///< Full teardown: ~cPlayer's Detach() reaches only cPlayer::Activate()
     ///@{
-    /// Owns threads that point back at it: no copies, no moves.
-    cVaapiPlayer(const cVaapiPlayer &) = delete;
+    cVaapiPlayer(const cVaapiPlayer &) = delete; ///< Owns threads that point back at it: no copies, no moves.
     cVaapiPlayer(cVaapiPlayer &&) noexcept = delete;
     auto operator=(const cVaapiPlayer &) -> cVaapiPlayer & = delete;
     auto operator=(cVaapiPlayer &&) noexcept -> cVaapiPlayer & = delete;
@@ -363,8 +360,7 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     // ========================================================================
     // === PLAYBACK COMMANDS (called from cVaapiControl on the VDR main thread) ===
     // ========================================================================
-    /// Mirror of Forward() toward backward playback (cf. cDvbPlayer::Backward()).
-    auto Backward() -> void;
+    auto Backward() -> void; ///< Mirror of Forward() toward backward playback, as cDvbPlayer::Backward().
     /// One notch toward faster-forward (as cDvbPlayer::Forward()): from play -> fast forward, deeper
     /// on repeat; from pause -> slow motion; winds an active backward mode down through normal.
     auto Forward() -> void;
@@ -417,10 +413,6 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     [[nodiscard]] auto HasNextEntry() const noexcept -> bool {
         return currentIndex.load(std::memory_order_acquire) + 1 < playlist.size();
     }
-    /// True while an entry is open and takes commands; false while the first or the next one opens.
-    [[nodiscard]] auto IsEntryOpen() const noexcept -> bool {
-        return openEntryIndex.load(std::memory_order_acquire) != SIZE_MAX;
-    }
     /// True once an entry has opened or a picture has been shown; a list that ends without one failed.
     [[nodiscard]] auto HasPlaybackStarted() const noexcept -> bool {
         return playbackStarted.load(std::memory_order_acquire);
@@ -428,6 +420,10 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// True when an entry precedes the one playing now.
     [[nodiscard]] auto HasPreviousEntry() const noexcept -> bool {
         return currentIndex.load(std::memory_order_acquire) > 0;
+    }
+    /// True while an entry is open and takes commands; false while the first or the next one opens.
+    [[nodiscard]] auto IsEntryOpen() const noexcept -> bool {
+        return openEntryIndex.load(std::memory_order_acquire) != SIZE_MAX;
     }
     /// True once playback cannot continue (natural EOF, failed open, shutdown); cVaapiControl then exits
     /// on its next ProcessKey().
@@ -479,8 +475,7 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     // ========================================================================
     // === cThread OVERRIDES ===
     // ========================================================================
-    /// RunDemux(), then clears demuxRunning for StopDemux().
-    auto Action() -> void override;
+    auto Action() -> void override; ///< RunDemux(), then clears demuxRunning for StopDemux().
 
   private:
     // ========================================================================
@@ -518,8 +513,7 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// Consumes startPositionMs (later entries start at 0); skipped for live sources and within 1 s of
     /// the end. Takes sourceMutex.
     auto ApplyStartPosition() -> void;
-    /// Tear the current entry down and clear the cached metadata. Idempotent.
-    auto CloseCurrentEntry() noexcept -> void;
+    auto CloseCurrentEntry() noexcept -> void; ///< Tear the current entry down, clear the cached metadata; idempotent
     /// Block until the pipeline has shown the buffered tail, so a natural EOF does not cut playback
     /// short. Returns early on a user command (stop, pause, trick, seek, next, track switch), a stall or
     /// the timeout (MEDIAPLAYER_EOF_DRAIN_*). Demux thread only, before AdvancePlaylist() tears down.
@@ -539,8 +533,7 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     // ========================================================================
     /// The file info of the entry playing now. Demux thread, which alone replaces the source.
     [[nodiscard]] auto FormatInfoText() const -> std::string;
-    /// Store FormatInfoText() for GetInfoText(): on entry open, picture load and track switch.
-    auto RefreshInfoText() -> void;
+    auto RefreshInfoText() -> void; ///< Cache FormatInfoText() for GetInfoText() at open, picture load, track switch
 
     // ========================================================================
     // === STILLS (pictures, now-playing screen) ===
@@ -632,15 +625,17 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     /// Signal the demux thread to stop and wait until its loop has returned, however long a picture decode
     /// takes: the teardown that follows frees what the loop uses.
     auto StopDemux() -> void;
-    /// Wake the demux thread out of its pause park; breaking a blocking read is ArmDemuxInterrupt()'s job.
-    auto WakeDemux() -> void;
+    auto WakeDemux() -> void; ///< Wake the demux thread from its pause park; ArmDemuxInterrupt() breaks a blocking read
 
     // ========================================================================
     // === SYNCHRONIZATION ===
     // ========================================================================
-    cCondVar pauseCondition;    ///< Wakes Action() out of pause loop
-    mutable cMutex pauseMutex;  ///< Pairs with pauseCondition; never held across a demux read
     mutable cMutex sourceMutex; ///< Guards source-pointer swaps across Action() and command methods
+    /// Guards entryInfoText, entryTitle and pictureSource; never held across I/O. Lock order: sourceMutex ->
+    /// entryInfoMutex.
+    mutable cMutex entryInfoMutex;
+    mutable cMutex pauseMutex; ///< Pairs with pauseCondition; never held across a demux read
+    cCondVar pauseCondition;   ///< Wakes Action() out of pause loop
 
     // ========================================================================
     // === PLAYLIST ENTRIES ===
@@ -661,8 +656,7 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     std::unique_ptr<cSubtitleConverter> subtitles; ///< Subtitle decode + overlay; created lazily in OpenCurrentEntry
 
     // --- Entry description (main-thread readers; set by the demux thread) ---
-    mutable cMutex entryInfoMutex; ///< Guards entryInfoText, entryTitle and pictureSource; never held across I/O
-    std::string entryInfoText;     ///< GetInfoText() value of the entry playing now; empty while none is open
+    std::string entryInfoText; ///< GetInfoText() value of the entry playing now; empty while none is open
     std::atomic<MediaKind> entryKind{MediaKind::Video}; ///< Kind of the entry playing now
     std::string entryTitle;                             ///< GetTitle() value of the entry playing now
     std::string pictureSource;                          ///< A picture's codec and size as stored, for the file info
@@ -673,9 +667,9 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     std::string folderCoverPath;                      ///< Demux thread: folderCover's file
     /// Demux thread: the input that probed as a picture, kept so ShowEntryStill() fetches it only once.
     std::unique_ptr<cVaapiMediaSource> pictureInput;
-    cTimeMs slideTimer;                        ///< Demux thread: when the slideshow shows the next picture
     std::atomic<bool> slideshowRunning{false}; ///< Slideshow running; Play()/Pause() on a picture switch it
     bool slideshowSeen{false};                 ///< Demux thread: slideshow state at the last check (arms slideTimer)
+    cTimeMs slideTimer;                        ///< Demux thread: when the slideshow shows the next picture
     std::atomic<bool> stillPending{false};     ///< The entry's still awaits ShowEntryStill() on the demux thread
 
     // --- Entry metadata snapshots ---
@@ -753,8 +747,7 @@ class cVaapiControl final : public cControl {
               new cVaapiPlayer(std::move(originUri), std::move(entries), startIndex, startPositionMs, isPlaylist)) {}
     ~cVaapiControl() noexcept override; ///< Saves the bookmark(s) while the player lives, then deletes it.
     ///@{
-    /// VDR holds the control by pointer: no copies, no moves.
-    cVaapiControl(const cVaapiControl &) = delete;
+    cVaapiControl(const cVaapiControl &) = delete; ///< VDR holds the control by pointer: no copies, no moves.
     cVaapiControl(cVaapiControl &&) noexcept = delete;
     auto operator=(const cVaapiControl &) -> cVaapiControl & = delete;
     auto operator=(cVaapiControl &&) noexcept -> cVaapiControl & = delete;
@@ -763,11 +756,9 @@ class cVaapiControl final : public cControl {
     // ========================================================================
     // === cControl OVERRIDES ===
     // ========================================================================
-    /// cControl hook: the title VDR shows while this control is active.
-    [[nodiscard]] auto GetHeader() -> cString override;
+    [[nodiscard]] auto GetHeader() -> cString override;    ///< cControl hook: the title VDR shows while it is active
     [[nodiscard]] auto GetInfo() -> cOsdObject * override; ///< File metadata dialog shown via kInfo.
-    /// cControl hook: drop the replay bar so a menu can take the shared OSD plane.
-    auto Hide() -> void override;
+    auto Hide() -> void override; ///< cControl hook: drop the replay bar so a menu can take the shared OSD plane.
     /// cControl hook: play/pause, trick, seek, jump, zoom and stop keys; osEnd once playback is finished.
     [[nodiscard]] auto ProcessKey(eKeys Key) -> eOSState override;
 
@@ -775,6 +766,11 @@ class cVaapiControl final : public cControl {
     /// Delegating ctor: hands the one typed pointer to cControl (as cPlayer*) and to @c player, so no
     /// static_cast downcast of cControl::player is needed.
     explicit cVaapiControl(cVaapiPlayer *typedPlayer);
+
+    // ========================================================================
+    // === REPLAY ANNOUNCEMENT ===
+    // ========================================================================
+    auto AnnounceEntry() -> void; ///< Tell cStatus listeners (skins, LCDs) a new entry's title; ProcessKey() polls it
 
     // ========================================================================
     // === REPLAY BAR ===
@@ -800,16 +796,10 @@ class cVaapiControl final : public cControl {
     [[nodiscard]] auto HandleTrickKey(eKeys key, bool forward) -> eOSState;
 
     // ========================================================================
-    // === REPLAY ANNOUNCEMENT ===
-    // ========================================================================
-    /// Tell cStatus listeners (skins, LCD plugins) the title of a new entry; ProcessKey() polls it.
-    auto AnnounceEntry() -> void;
-
-    // ========================================================================
     // === STATE ===
     // ========================================================================
-    std::string announcedTitle;                 ///< Title last sent with MsgReplaying()
     uint32_t announcedSerial{0};                ///< Player entry serial of announcedTitle
+    std::string announcedTitle;                 ///< Title last sent with MsgReplaying()
     cTimeMs barTimeout;                         ///< Auto-hide deadline for the replay bar
     bool barVisible{false};                     ///< Whether the replay bar is currently on screen
     cSkinDisplayReplay *displayReplay{nullptr}; ///< Skin replay display; owned while barVisible
@@ -829,8 +819,7 @@ class cVaapiFileBrowser final : public cOsdMenu {
     explicit cVaapiFileBrowser(std::string startDir);
     ~cVaapiFileBrowser() noexcept override = default; ///< cOsdMenu frees the items.
     ///@{
-    /// VDR holds the menu by pointer: no copies, no moves.
-    cVaapiFileBrowser(const cVaapiFileBrowser &) = delete;
+    cVaapiFileBrowser(const cVaapiFileBrowser &) = delete; ///< VDR holds the menu by pointer: no copies, no moves.
     cVaapiFileBrowser(cVaapiFileBrowser &&) noexcept = delete;
     auto operator=(const cVaapiFileBrowser &) -> cVaapiFileBrowser & = delete;
     auto operator=(cVaapiFileBrowser &&) noexcept -> cVaapiFileBrowser & = delete;
@@ -861,8 +850,7 @@ class cVaapiFileBrowser final : public cOsdMenu {
     // ========================================================================
     // === BOOKMARK LIST ===
     // ========================================================================
-    /// Open the bookmarks (position, file, folder relative to mediaRoot; newest first) as a submenu.
-    auto OpenBookmarkList() -> void;
+    auto OpenBookmarkList() -> void; ///< Bookmarks submenu: position, file, folder under mediaRoot; newest first
     /// Keys while the bookmark list is open (kStop is handled before): kOk shows the file in the browser,
     /// kBack closes the list.
     [[nodiscard]] auto ProcessBookmarkListKey(eKeys Key) -> eOSState;
@@ -875,16 +863,14 @@ class cVaapiFileBrowser final : public cOsdMenu {
     /// Read @p dir, rebuild @c entries and repaint once, the cursor on the file @p focus if given. False when
     /// @p focus has no row; the shown listing then stays.
     [[nodiscard]] auto ListDirectory(const std::string &dir, std::string_view focus) -> bool;
-    /// ListDirectory() without a focus.
-    auto LoadDirectory(const std::string &dir) -> void;
+    auto LoadDirectory(const std::string &dir) -> void; ///< ListDirectory() without a focus.
     /// Relist currentDir, cursor kept on its row: after a delete the next entry, as in VDR's recordings menu.
     auto ReloadKeepingRow() -> void;
 
     // ========================================================================
     // === SELECTION ===
     // ========================================================================
-    /// Entry under the cursor, or nullptr for an empty listing.
-    [[nodiscard]] auto GetSelectedEntry() const -> const BrowserEntry *;
+    [[nodiscard]] auto GetSelectedEntry() const -> const BrowserEntry *; ///< Entry under the cursor; nullptr if empty
     /// Saved position of the video or audio file under the cursor in ms; 0 when it has none.
     [[nodiscard]] auto GetSelectedResumeMs() const -> int;
     /// Show the Yellow "Delete" button only on a deletable row, and the saved position of the file under

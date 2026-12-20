@@ -391,6 +391,15 @@ a broadcast switches layouts. Correct surround channel ordering requires a
 direct `hw:`/`plughw:` device (see
 [step 6](#6-configure-the-alsa-audio-device)).
 
+Decoded PCM goes out as 32-bit samples when the sink takes more than 16 bits:
+its ELD lists 20- or 24-bit LPCM for the output channel count, or a device
+without ELD (analog, USB) accepts 32-bit samples unconverted. 24-bit FLAC and
+WAV then reach the sink unrounded, and float decoders (AAC, AC-3) and the
+volume control keep their precision. Other sinks get 16-bit, as does an HDMI
+sink until its ELD is readable; an ELD read later applies at the next stream
+change. Passthrough is unaffected. The log names the format:
+`opened PCM @ 44100Hz 2ch S32_LE on 'hw:0,3'`.
+
 **Latency** — the two knobs are split because a receiver doing its own
 bitstream decode adds a different delay than the PCM path. Adjust them only if
 a residual offset remains after the sync controller has settled. See

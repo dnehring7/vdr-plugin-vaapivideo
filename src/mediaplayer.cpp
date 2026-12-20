@@ -124,10 +124,10 @@ namespace {
 // === CONSTANTS ===
 // ============================================================================
 
-/// VDR's audio track slots; a track beyond them cannot be listed or selected.
-constexpr int MEDIAPLAYER_AUDIO_TRACK_CAPACITY = static_cast<int>(ttAudioLast) - static_cast<int>(ttAudioFirst) + 1;
 /// A lone audio file shorter than this starts over: a song is heard again, an audiobook or a concert resumes.
 constexpr int MEDIAPLAYER_AUDIO_RESUME_DURATION_MIN_MS = 20 * 60 * 1000;
+/// VDR's audio track slots; a track beyond them cannot be listed or selected.
+constexpr int MEDIAPLAYER_AUDIO_TRACK_CAPACITY = static_cast<int>(ttAudioLast) - static_cast<int>(ttAudioFirst) + 1;
 /// Demux thread back-off when the device queues are full or input stalls.
 constexpr int MEDIAPLAYER_BACKPRESSURE_SLEEP_MS = 5;
 /// Back-off when ReadPacket reports EAGAIN or no work is available.
@@ -239,14 +239,6 @@ constexpr std::array<std::string_view, 4> MEDIAPLAYER_URL_SCHEMES{{"file://", "h
     return std::ranges::equal(a, b, [](char l, char r) noexcept -> bool { return AsciiToLower(l) == AsciiToLower(r); });
 }
 
-/// Case-insensitive suffix test: ".MKV" counts as ".mkv".
-[[nodiscard]] auto HasExtension(std::string_view path, std::string_view extension) noexcept -> bool {
-    if (path.size() < extension.size()) {
-        return false;
-    }
-    return IsEqualIgnoringCase(path.substr(path.size() - extension.size()), extension);
-}
-
 /// True for a URI handed to libavformat as is (see MEDIAPLAYER_URL_SCHEMES).
 [[nodiscard]] auto HasUrlScheme(std::string_view path) noexcept -> bool {
     return std::ranges::any_of(MEDIAPLAYER_URL_SCHEMES, [path](std::string_view scheme) noexcept -> bool {
@@ -254,39 +246,12 @@ constexpr std::array<std::string_view, 4> MEDIAPLAYER_URL_SCHEMES{{"file://", "h
     });
 }
 
-/// One canonical spelling for the bookmark identity (matches the browser's canonicalized currentDir).
-/// URLs and unresolvable paths pass through, so an SVDRP "PLAY ../a.mkv" still plays.
-[[nodiscard]] auto NormalizeBookmarkUri(std::string uri) -> std::string {
-    if (uri.empty() || HasUrlScheme(uri)) {
-        return uri;
+/// Case-insensitive suffix test: ".MKV" counts as ".mkv".
+[[nodiscard]] auto HasExtension(std::string_view path, std::string_view extension) noexcept -> bool {
+    if (path.size() < extension.size()) {
+        return false;
     }
-    std::error_code ec;
-    const auto canonical = std::filesystem::canonical(uri, ec);
-    return ec ? uri : canonical.string();
-}
-
-/// True for a local FIFO: its blocking open() would wait for a writer, out of reach of the interrupt callback, and
-/// hang Stop with it.
-[[nodiscard]] auto IsNamedPipe(std::string_view path) -> bool {
-    std::error_code ec;
-    return !HasUrlScheme(path) && std::filesystem::is_fifo(std::filesystem::path{path}, ec);
-}
-
-/// @p s without surrounding whitespace; m3u lines may carry CRLF.
-[[nodiscard]] auto Trim(std::string_view s) -> std::string_view {
-    constexpr std::string_view kWhitespace = " \t\r\n";
-    const auto start = s.find_first_not_of(kWhitespace);
-    if (start == std::string_view::npos) {
-        return {};
-    }
-    const auto end = s.find_last_not_of(kWhitespace);
-    return s.substr(start, end - start + 1);
-}
-
-/// True for an audio extension (case-insensitive), also on a URL.
-[[nodiscard]] auto IsAudioUri(std::string_view path) noexcept -> bool {
-    return std::ranges::any_of(MEDIAPLAYER_AUDIO_EXTENSIONS,
-                               [path](std::string_view ext) noexcept -> bool { return HasExtension(path, ext); });
+    return IsEqualIgnoringCase(path.substr(path.size() - extension.size()), extension);
 }
 
 /// True for a picture extension this build decodes (case-insensitive). A URL is judged by its path: a query or
@@ -338,6 +303,41 @@ constexpr std::array<std::string_view, 4> MEDIAPLAYER_URL_SCHEMES{{"file://", "h
         }
     }
     return best;
+}
+
+/// True for an audio extension (case-insensitive), also on a URL.
+[[nodiscard]] auto IsAudioUri(std::string_view path) noexcept -> bool {
+    return std::ranges::any_of(MEDIAPLAYER_AUDIO_EXTENSIONS,
+                               [path](std::string_view ext) noexcept -> bool { return HasExtension(path, ext); });
+}
+
+/// True for a local FIFO: its blocking open() would wait for a writer, out of reach of the interrupt callback, and
+/// hang Stop with it.
+[[nodiscard]] auto IsNamedPipe(std::string_view path) -> bool {
+    std::error_code ec;
+    return !HasUrlScheme(path) && std::filesystem::is_fifo(std::filesystem::path{path}, ec);
+}
+
+/// One canonical spelling for the bookmark identity (matches the browser's canonicalized currentDir).
+/// URLs and unresolvable paths pass through, so an SVDRP "PLAY ../a.mkv" still plays.
+[[nodiscard]] auto NormalizeBookmarkUri(std::string uri) -> std::string {
+    if (uri.empty() || HasUrlScheme(uri)) {
+        return uri;
+    }
+    std::error_code ec;
+    const auto canonical = std::filesystem::canonical(uri, ec);
+    return ec ? uri : canonical.string();
+}
+
+/// @p s without surrounding whitespace; m3u lines may carry CRLF.
+[[nodiscard]] auto Trim(std::string_view s) -> std::string_view {
+    constexpr std::string_view kWhitespace = " \t\r\n";
+    const auto start = s.find_first_not_of(kWhitespace);
+    if (start == std::string_view::npos) {
+        return {};
+    }
+    const auto end = s.find_last_not_of(kWhitespace);
+    return s.substr(start, end - start + 1);
 }
 
 } // namespace
@@ -534,18 +534,6 @@ auto ForgetBookmarks(const std::string &path) -> void {
     return uri;
 }
 
-/// LastPlayedUri(); empty before the first playback.
-[[nodiscard]] auto ReadLastPlayedUri() -> std::string {
-    const cMutexLock lock(&BookmarkMutex());
-    return LastPlayedUri();
-}
-
-/// Set the browser's cursor to @p uri (LastPlayedUri()).
-auto SetLastPlayedUri(const std::string &uri) -> void {
-    const cMutexLock lock(&BookmarkMutex());
-    LastPlayedUri() = uri;
-}
-
 /// Stage @p bm as the latest bookmark, then flush inline on the main thread (survives the emergency exit that skips
 /// VDR's own Setup.Save()) or leave it to Housekeeping() after an SVDRP teardown. Position 0 is no resume point: it
 /// drops the URI's old one (played to its end, a song that starts over). An empty URI (no entry open) changes
@@ -594,6 +582,18 @@ auto PruneBookmarks() -> void {
     }
     isyslog("vaapivideo/mediaplayer: dropping %zu bookmark(s) of deleted files", gone.size());
     DropBookmarks([&gone](const MediaBookmark &bm) -> bool { return std::ranges::find(gone, bm.uri) != gone.end(); });
+}
+
+/// LastPlayedUri(); empty before the first playback.
+[[nodiscard]] auto ReadLastPlayedUri() -> std::string {
+    const cMutexLock lock(&BookmarkMutex());
+    return LastPlayedUri();
+}
+
+/// Set the browser's cursor to @p uri (LastPlayedUri()).
+auto SetLastPlayedUri(const std::string &uri) -> void {
+    const cMutexLock lock(&BookmarkMutex());
+    LastPlayedUri() = uri;
 }
 } // namespace
 
@@ -1190,7 +1190,7 @@ auto cVaapiMediaSource::Close() noexcept -> void {
     const AVRational dstTb = formatCtx->streams[seekStreamIndex]->time_base;
     // As in Rebase90k: av_rescale_q divides by dstTb.num here, so a corrupt zero would raise SIGFPE.
     if (dstTb.num <= 0 || dstTb.den <= 0) {
-        esyslog("vaapivideo/mediaplayer: seek rejected -- invalid time base %d/%d", dstTb.num, dstTb.den);
+        esyslog("vaapivideo/mediaplayer: cannot seek -- invalid time base %d/%d", dstTb.num, dstTb.den);
         return false;
     }
     constexpr AVRational k90kHz{.num = 1, .den = 90000};
@@ -1199,7 +1199,7 @@ auto cVaapiMediaSource::Close() noexcept -> void {
     // A corrupt start_time can saturate the origin to INT64_MAX (av_rescale_q clamps): adding blindly
     // would be signed-overflow UB.
     if (origin > 0 && target > std::numeric_limits<int64_t>::max() - origin) [[unlikely]] {
-        esyslog("vaapivideo/mediaplayer: seek rejected -- timestamp overflow");
+        esyslog("vaapivideo/mediaplayer: cannot seek -- timestamp overflow");
         return false;
     }
     const int64_t seekTs = av_rescale_q(target + origin, k90kHz, dstTb);
@@ -1627,6 +1627,15 @@ namespace {
     return desc;
 }
 
+/// Format a millisecond duration as @c h:mm:ss; zero or negative renders as @c 0:00:00.
+[[nodiscard]] auto FormatHms(int ms) -> cString {
+    if (ms <= 0) {
+        return "0:00:00";
+    }
+    const int sec = ms / 1000;
+    return cString::sprintf("%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60);
+}
+
 /// The file-info text: one "label: value" line per row, values in one column after the longest label (in
 /// characters, not UTF-8 bytes); a row with an empty label is a blank line.
 [[nodiscard]] auto FormatInfoRows(const std::vector<std::pair<std::string, std::string>> &rows) -> std::string {
@@ -1645,15 +1654,6 @@ namespace {
         text += '\n';
     }
     return text;
-}
-
-/// Format a millisecond duration as @c h:mm:ss; zero or negative renders as @c 0:00:00.
-[[nodiscard]] auto FormatHms(int ms) -> cString {
-    if (ms <= 0) {
-        return "0:00:00";
-    }
-    const int sec = ms / 1000;
-    return cString::sprintf("%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60);
 }
 
 /// Short UI label: "PGS" reads better than FFmpeg's "hdmv_pgs_subtitle".
@@ -1695,7 +1695,7 @@ cVaapiPlayer::cVaapiPlayer(std::string uri, std::vector<PlaylistEntry> entries, 
 cVaapiPlayer::~cVaapiPlayer() noexcept {
     // The full teardown, not a bare source.reset(): ~cPlayer's Detach()->Activate(false) dispatches to the
     // empty base cPlayer::Activate, so this is the only path that runs ours. Without it
-    // ClrAvailableTracks/ClearForMediaPlayer never fire and mediaPlayerAudioActive stays latched, wedging
+    // ClrAvailableTracks/ClearForMediaplayer never fire and mediaplayerAudioActive stays latched, wedging
     // live-TV audio.
     StopDemux();
     // Subtitle thread and overlay first, while the display is attached: the OSD teardown waits on
@@ -2167,7 +2167,7 @@ auto cVaapiPlayer::RunDemux() -> void {
                 packetPending = false;
             }
             // Gate BEFORE reading: the trick queue is 1 deep and drops overflow.
-            if (!vaapiDev->IsMediaPlayerTrickReady()) {
+            if (!vaapiDev->IsMediaplayerTrickReady()) {
                 cCondWait::SleepMs(MEDIAPLAYER_BACKPRESSURE_SLEEP_MS);
                 continue;
             }
@@ -2180,8 +2180,8 @@ auto cVaapiPlayer::RunDemux() -> void {
         // Backpressure gates NEW reads only: a held packet has already advanced the cursor, and gating its
         // retry could block a held audio packet on the very condition submitting it would clear (the
         // SubmitAudioPacket highwater refusal is its pacing signal). Trick modes skip this gate, which
-        // measures the normal-replay queues, and pace on IsMediaPlayerTrickReady() at the submit instead.
-        if (!packetPending && !trickActive && vaapiDev->IsMediaPlayerBackpressured()) {
+        // measures the normal-replay queues, and pace on IsMediaplayerTrickReady() at the submit instead.
+        if (!packetPending && !trickActive && vaapiDev->IsMediaplayerBackpressured()) {
             cCondWait::SleepMs(MEDIAPLAYER_BACKPRESSURE_SLEEP_MS);
             continue;
         }
@@ -2239,7 +2239,7 @@ auto cVaapiPlayer::RunDemux() -> void {
             // cVaapiDecoder::EnqueuePacket) drops them at skim speed. Paced packets wait for the 1-deep
             // trick queue.
             const bool paced = mode == PlayMode::Slow || (packet->flags & AV_PKT_FLAG_KEY) != 0;
-            if (paced && !vaapiDev->IsMediaPlayerTrickReady()) {
+            if (paced && !vaapiDev->IsMediaplayerTrickReady()) {
                 cCondWait::SleepMs(MEDIAPLAYER_BACKPRESSURE_SLEEP_MS); // retry the held packet
             } else if (vaapiDev->SubmitVideoPacket(packet.get())) {
                 av_packet_unref(packet.get());
@@ -2371,7 +2371,7 @@ auto cVaapiPlayer::CloseCurrentEntry() noexcept -> void {
     }
     if (auto *vaapiDev = FindPrimaryVaapiDevice(); vaapiDev != nullptr) {
         vaapiDev->ClrAvailableTracks(); // no stale track list into live TV
-        vaapiDev->ClearForMediaPlayer();
+        vaapiDev->ClearForMediaplayer();
     }
     audioSwitch.menuIndex.store(-1, std::memory_order_release);
     audioSwitch.trackCount.store(0, std::memory_order_release);
@@ -2510,15 +2510,15 @@ auto cVaapiPlayer::DrainTailAtEof() -> void {
                            .width = static_cast<uint32_t>(videoInfo.codedWidth)};
         }
     }
-    if (!vaapiDev->OpenForMediaPlayer(nextSource->GetVideoInfo(), nextSource->GetAudioInfo())) {
-        vaapiDev->ClearForMediaPlayer();
+    if (!vaapiDev->OpenForMediaplayer(nextSource->GetVideoInfo(), nextSource->GetAudioInfo())) {
+        vaapiDev->ClearForMediaplayer();
         return false;
     }
     // Only once the entry is known to be playable (the failure path above restores nothing, so the panel
     // would be stranded on an unplayable entry's rate), yet ahead of every frame, so it lands before playback.
     // An audio file's still needs no mode of its own: back to the default one after a film.
     if (modeRequest.IsValid()) {
-        vaapiDev->EvaluateDisplayMode(modeRequest, PlaybackSource::MediaPlayer, /*immediate=*/true);
+        vaapiDev->EvaluateDisplayMode(modeRequest, PlaybackSource::Mediaplayer, /*immediate=*/true);
     } else if (!hasVideo) {
         vaapiDev->ResetDisplayModeToDefault();
     }
@@ -3140,10 +3140,10 @@ auto cVaapiPlayer::StepTrickSpeed(int increment) -> void {
         return false;
     }
     // Only the audio codec reopens.
-    if (!vaapiDev->ReopenMediaPlayerAudio(source->GetAudioInfo())) {
+    if (!vaapiDev->ReopenMediaplayerAudio(source->GetAudioInfo())) {
         esyslog("vaapivideo/mediaplayer: failed to reopen the audio -- back to track %d", previous);
         if (source->SelectAudioTrack(previous)) {
-            (void)vaapiDev->ReopenMediaPlayerAudio(source->GetAudioInfo()); // best-effort restore of the old codec
+            (void)vaapiDev->ReopenMediaplayerAudio(source->GetAudioInfo()); // best-effort restore of the old codec
         }
         keepPrevious();
         return false;
@@ -3279,6 +3279,20 @@ auto cVaapiPlayer::WakeDemux() -> void {
 // ============================================================================
 // === CONTROL ===
 // ============================================================================
+
+cVaapiControl::cVaapiControl(cVaapiPlayer *typedPlayer) : cControl(typedPlayer), player(typedPlayer) {
+    barTimeout.Set(0);
+    lastBarRefresh.Set(0);
+
+    // The playlist label until AnnounceEntry() has the open entry's (an audio file's tags).
+    if (player) {
+        announcedTitle = player->GetTitle();
+        if (!announcedTitle.empty()) {
+            cStatus::MsgReplaying(this, announcedTitle.c_str(), announcedTitle.c_str(), true);
+        }
+    }
+    dsyslog("vaapivideo/mediaplayer: control launched");
+}
 
 cVaapiControl::~cVaapiControl() noexcept {
     // The single save hook, covering every teardown (Stop, EOF, channel switch, shutdown, SVDRP replace) while the
@@ -3458,20 +3472,6 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
         default:
             return osContinue;
     }
-}
-
-cVaapiControl::cVaapiControl(cVaapiPlayer *typedPlayer) : cControl(typedPlayer), player(typedPlayer) {
-    barTimeout.Set(0);
-    lastBarRefresh.Set(0);
-
-    // The playlist label until AnnounceEntry() has the open entry's (an audio file's tags).
-    if (player) {
-        announcedTitle = player->GetTitle();
-        if (!announcedTitle.empty()) {
-            cStatus::MsgReplaying(this, announcedTitle.c_str(), announcedTitle.c_str(), true);
-        }
-    }
-    dsyslog("vaapivideo/mediaplayer: control launched");
 }
 
 // ============================================================================
@@ -3703,6 +3703,15 @@ struct CloseDir {
     auto operator()(DIR *dir) const noexcept -> void { (void)::closedir(dir); }
 };
 
+/// A directory being emptied.
+struct TreeLevel {
+    std::vector<std::string> entries;      ///< Names still to remove
+    int fd;                                ///< dirfd(stream)
+    std::string name;                      ///< Name in parentFd, for the final rmdir
+    int parentFd;                          ///< Borrowed: the previous level's fd, or the caller's
+    std::unique_ptr<DIR, CloseDir> stream; ///< Owns fd
+};
+
 /// openat2(2) by syscall number: older glibc has no wrapper for it.
 [[nodiscard]] auto OpenAt2(int dirFd, const char *path, unsigned flags, uint64_t resolve) noexcept -> int {
     const open_how how{.flags = flags, .mode = 0, .resolve = resolve};
@@ -3723,15 +3732,6 @@ struct CloseDir {
     }
     return {errno == EXDEV ? EBUSY : errno, std::generic_category()};
 }
-
-/// A directory being emptied.
-struct TreeLevel {
-    std::vector<std::string> entries;      ///< Names still to remove
-    int fd;                                ///< dirfd(stream)
-    std::string name;                      ///< Name in parentFd, for the final rmdir
-    int parentFd;                          ///< Borrowed: the previous level's fd, or the caller's
-    std::unique_ptr<DIR, CloseDir> stream; ///< Owns fd
-};
 
 /// Unlinks @p name of @p dirFd, or pushes it onto @p levels if it is a directory. RESOLVE_NO_XDEV stops at a
 /// mount point (bind mounts too) before its contents are touched; RESOLVE_NO_SYMLINKS never follows a link.

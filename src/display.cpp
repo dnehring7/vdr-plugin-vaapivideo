@@ -206,10 +206,6 @@ auto AtomicRequest::AddProperty(uint32_t objId, uint32_t propId, uint64_t value)
 // === VAAPI DISPLAY ===
 // ============================================================================
 
-// ============================================================================
-// === LIFECYCLE ===
-// ============================================================================
-
 cVaapiDisplay::cVaapiDisplay()
     // Without a description cThread logs no start/end line, skips prctl(PR_SET_NAME), and its
     // "thread won't end" error names nothing.
@@ -225,9 +221,13 @@ cVaapiDisplay::cVaapiDisplay()
 }
 
 cVaapiDisplay::~cVaapiDisplay() noexcept {
-    dsyslog("vaapivideo/display: destroying (ready=%d)", ready.load(std::memory_order_relaxed));
+    dsyslog("vaapivideo/display: destroying (ready=%d)", initialized.load(std::memory_order_relaxed));
     Shutdown();
 }
+
+// ============================================================================
+// === LIFECYCLE ===
+// ============================================================================
 
 [[nodiscard]] auto cVaapiDisplay::Initialize(int fileDescriptor, AVBufferRef *hwDevice, uint32_t crtcIdentifier,
                                              uint32_t connectorIdentifier, const drmModeModeInfo &displayMode) -> bool {
@@ -240,7 +240,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
         return false;
     }
 
-    if (ready.load(std::memory_order_acquire)) [[unlikely]] {
+    if (initialized.load(std::memory_order_acquire)) [[unlikely]] {
         esyslog("vaapivideo/display: Initialize() called twice");
         return false;
     }
@@ -295,7 +295,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     flipPendingSinceMs.store(0, std::memory_order_release);
     stopping.store(false, std::memory_order_release);
 
-    // Local guard until init succeeds: failure paths never set ready, so Shutdown() -- the
+    // Local guard until init succeeds: failure paths never set initialized, so Shutdown() -- the
     // usual owner of the unref -- would early-return and leak a member ref.
     std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDeviceGuard{av_buffer_ref(hwDevice)};
     if (!hwDeviceGuard) {
@@ -309,7 +309,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     //   3. BindDrmPlane(ARGB): optional OSD plane; playback continues without it.
     //   4. ProbeHdrCapabilities: needs the video plane from step 2.
     //   5. ApplyDisplayMode: ALLOW_MODESET commit; also initializes SDR connector state.
-    //   6. ready=true + Start(): consumer thread must not run before step 5 completes.
+    //   6. initialized=true + Start(): consumer thread must not run before step 5 completes.
     if (!LoadDrmProperties()) {
         esyslog("vaapivideo/display: failed to read the DRM properties");
         return false;
@@ -332,7 +332,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     }
 
     hwDeviceRef = hwDeviceGuard.release();
-    ready.store(true, std::memory_order_release);
+    initialized.store(true, std::memory_order_release);
     Start();
 
     dsyslog("vaapivideo/display: initialized %ux%u@%.3fHz", GetOutputWidth(), GetOutputHeight(),
@@ -341,11 +341,11 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
 }
 
 [[nodiscard]] auto cVaapiDisplay::IsInitialized() const noexcept -> bool {
-    return ready.load(std::memory_order_acquire);
+    return initialized.load(std::memory_order_acquire);
 }
 
 auto cVaapiDisplay::Shutdown() -> void {
-    const bool wasInitialized = ready.exchange(false, std::memory_order_acq_rel);
+    const bool wasInitialized = initialized.exchange(false, std::memory_order_acq_rel);
     if (!wasInitialized) {
         return;
     }
@@ -465,6 +465,23 @@ auto cVaapiDisplay::Shutdown() -> void {
 // === FRAMES ===
 // ============================================================================
 
+[[nodiscard]] auto cVaapiDisplay::EstimateNextPickDelay90k() const noexcept -> std::optional<int64_t> {
+    const uint32_t milliHz = GetOutputRefreshMilliHz();
+    const int64_t phaseUs = scanoutPhaseUs.load(std::memory_order_relaxed);
+    if (phaseUs == 0 || milliHz == 0) [[unlikely]] {
+        return std::nullopt;
+    }
+    const int64_t periodUs = 1'000'000'000LL / milliHz;
+    const int64_t elapsedUs = std::max<int64_t>((static_cast<int64_t>(cTimeMs::Now()) * 1000) - std::abs(phaseUs), 0);
+    // Unreserved, the pick is under way; reserved, it follows the coming flip (overdue once that vblank passed:
+    // event in delivery). Older still, no picks run (clearing, mode change).
+    const int64_t pickUs = phaseUs < 0 ? periodUs : 0;
+    if (elapsedUs >= pickUs + periodUs) {
+        return std::nullopt;
+    }
+    return std::max<int64_t>(pickUs - elapsedUs, 0) * PTS_TICKS_PER_MS / 1000;
+}
+
 [[nodiscard]] auto cVaapiDisplay::EstimateScanoutDelay90k() const noexcept -> int64_t {
     const uint32_t milliHz = GetOutputRefreshMilliHz();
     // One load: read apart, flip time and reservation can mismatch by a vblank.
@@ -483,25 +500,8 @@ auto cVaapiDisplay::Shutdown() -> void {
     return ((slots * periodUs) - std::max<int64_t>(elapsedUs, 0)) * PTS_TICKS_PER_MS / 1000;
 }
 
-[[nodiscard]] auto cVaapiDisplay::EstimateNextPickDelay90k() const noexcept -> std::optional<int64_t> {
-    const uint32_t milliHz = GetOutputRefreshMilliHz();
-    const int64_t phaseUs = scanoutPhaseUs.load(std::memory_order_relaxed);
-    if (phaseUs == 0 || milliHz == 0) [[unlikely]] {
-        return std::nullopt;
-    }
-    const int64_t periodUs = 1'000'000'000LL / milliHz;
-    const int64_t elapsedUs = std::max<int64_t>((static_cast<int64_t>(cTimeMs::Now()) * 1000) - std::abs(phaseUs), 0);
-    // Unreserved, the pick is under way; reserved, it follows the coming flip (overdue once that vblank passed:
-    // event in delivery). Older still, no picks run (clearing, mode change).
-    const int64_t pickUs = phaseUs < 0 ? periodUs : 0;
-    if (elapsedUs >= pickUs + periodUs) {
-        return std::nullopt;
-    }
-    return std::max<int64_t>(pickUs - elapsedUs, 0) * PTS_TICKS_PER_MS / 1000;
-}
-
 [[nodiscard]] auto cVaapiDisplay::GrabDisplayedFrame(StreamHdrKind &hdrKind) -> std::unique_ptr<AVFrame, FreeAVFrame> {
-    if (!ready.load(std::memory_order_acquire)) [[unlikely]] {
+    if (!initialized.load(std::memory_order_acquire)) [[unlikely]] {
         dsyslog("vaapivideo/display: cannot grab -- display not running");
         return nullptr;
     }
@@ -556,7 +556,7 @@ auto cVaapiDisplay::Shutdown() -> void {
 
 [[nodiscard]] auto cVaapiDisplay::RefShownSurface(uint64_t lastSerial) -> ShownSurface {
     ShownSurface shown;
-    if (!ready.load(std::memory_order_acquire)) [[unlikely]] {
+    if (!initialized.load(std::memory_order_acquire)) [[unlikely]] {
         return shown;
     }
     // pendingBuffer, not the landed flip: it is on screen by the next VSync, and the LEDs lag the TV anyway. After a
@@ -580,7 +580,7 @@ auto cVaapiDisplay::Shutdown() -> void {
 [[nodiscard]] auto cVaapiDisplay::SubmitFrame(std::unique_ptr<VaapiFrame> frame, int timeoutMs) -> bool {
     // Relaxed pre-checks; bufferMutex below provides the ordering. Two independent gates that can overlap:
     // isClearing (BeginStreamSwitch()) and modesetActive (PerformDisplayModeChange()); each owner clears its own.
-    if (!frame || !ready.load(std::memory_order_relaxed) || isClearing.load(std::memory_order_relaxed) ||
+    if (!frame || !initialized.load(std::memory_order_relaxed) || isClearing.load(std::memory_order_relaxed) ||
         modesetActive.load(std::memory_order_relaxed)) [[unlikely]] {
         return false;
     }
@@ -593,10 +593,10 @@ auto cVaapiDisplay::Shutdown() -> void {
             return false;
         }
 
-        // Per-slice gate and ready checks keep an unbounded wait (timeoutMs < 0) from outliving a stream
+        // Per-slice gate and initialized checks keep an unbounded wait (timeoutMs < 0) from outliving a stream
         // switch, modeset or shutdown.
         const cTimeMs deadline(timeoutMs > 0 ? timeoutMs : 0);
-        while (pendingFrames.size() >= DISPLAY_PRERENDER_CAPACITY && ready.load(std::memory_order_relaxed)) {
+        while (pendingFrames.size() >= DISPLAY_PRERENDER_CAPACITY && initialized.load(std::memory_order_relaxed)) {
             if (isClearing.load(std::memory_order_relaxed) || modesetActive.load(std::memory_order_relaxed)) {
                 return false;
             }
@@ -614,7 +614,7 @@ auto cVaapiDisplay::Shutdown() -> void {
     // Re-check under bufferMutex: every teardown path sets its flag before taking bufferMutex to drop the
     // queue, so either the flag is visible here or the clear sweeps this push. No stale frame survives
     // into the new stream or mode.
-    if (!ready.load(std::memory_order_relaxed) || isClearing.load(std::memory_order_relaxed) ||
+    if (!initialized.load(std::memory_order_relaxed) || isClearing.load(std::memory_order_relaxed) ||
         modesetActive.load(std::memory_order_relaxed)) [[unlikely]] {
         return false;
     }
@@ -688,7 +688,7 @@ auto cVaapiDisplay::EndStreamSwitch() -> void {
 }
 
 auto cVaapiDisplay::RequestDisplayMode(const drmModeModeInfo &mode) -> void {
-    if (!ready.load(std::memory_order_acquire) || mode.hdisplay == 0 || mode.vdisplay == 0) [[unlikely]] {
+    if (!initialized.load(std::memory_order_acquire) || mode.hdisplay == 0 || mode.vdisplay == 0) [[unlikely]] {
         return;
     }
     const cMutexLock lock(&modeRequestMutex);
@@ -863,7 +863,7 @@ auto cVaapiDisplay::SetOsd(const OsdOverlay &osd) -> void {
 auto cVaapiDisplay::WaitForOsdHidden(uint32_t fbId) -> void {
     // lastCommittedOsdFbId is the fbId of the last landed OSD commit, so an fbId that never reached the
     // kernel returns at once.
-    if (fbId == 0 || !ready.load(std::memory_order_relaxed)) {
+    if (fbId == 0 || !initialized.load(std::memory_order_relaxed)) {
         return;
     }
     constexpr int kTimeoutMs = 500;
@@ -881,7 +881,7 @@ auto cVaapiDisplay::WaitForOsdHidden(uint32_t fbId) -> void {
 }
 
 // ============================================================================
-// === HDR ===
+// === HDR AND 10-BIT OUTPUT ===
 // ============================================================================
 
 [[nodiscard]] auto cVaapiDisplay::CanDriveHdrPlane() const noexcept -> bool { return displayCaps.CanDriveHdrPlane(); }
@@ -904,12 +904,6 @@ auto cVaapiDisplay::SetHdrOutputState(const HdrStreamInfo &info) -> void {
 
 [[nodiscard]] auto cVaapiDisplay::SupportsDeepColorOutput() const -> bool {
     return displayCaps.SupportsDeepColor(GetActiveMode().clock);
-}
-
-[[nodiscard]] auto cVaapiDisplay::SdrLinkBpc(bool deepRequested, uint32_t clockKhz) const noexcept -> uint64_t {
-    // The decoder's P010 check: where it keeps NV12, a deeper link would carry nothing and cost a retrain.
-    const bool deep = deepRequested && displayCaps.SupportsDeepColor(clockKhz);
-    return std::clamp<uint64_t>(deep ? 10U : 8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax);
 }
 
 [[nodiscard]] auto cVaapiDisplay::SupportsHdrPassthrough(StreamHdrKind kind) const noexcept -> bool {
@@ -940,7 +934,7 @@ auto cVaapiDisplay::Action() -> void {
     cTimeMs underrunLogCooldown(0);
     cTimeMs warmupGraceUntil(0);
 
-    while (!stopping.load(std::memory_order_relaxed) && ready.load(std::memory_order_relaxed)) {
+    while (!stopping.load(std::memory_order_relaxed) && initialized.load(std::memory_order_relaxed)) {
         // Re-derived every iteration: a runtime mode change moves the refresh rate under this thread.
         const auto refreshHz = GetOutputRefreshHz();
         const auto vsyncMs = refreshHz > 0 ? 1000U / refreshHz : 20U;
@@ -1019,7 +1013,7 @@ auto cVaapiDisplay::Action() -> void {
 
             // Re-check: isClearing may have been set since the unlocked check above.
             if (!isClearing.load(std::memory_order_acquire) && !stopping.load(std::memory_order_acquire) &&
-                ready.load(std::memory_order_acquire)) {
+                initialized.load(std::memory_order_acquire)) {
                 std::unique_ptr<VaapiFrame> frameToShow;
                 {
                     const cMutexLock lock(&bufferMutex);
@@ -1170,6 +1164,15 @@ auto cVaapiDisplay::Action() -> void {
 // === DRM FRAMEBUFFER ===
 // ============================================================================
 
+cVaapiDisplay::DrmFramebuffer::DrmFramebuffer(DrmFramebuffer &&other) noexcept
+    : deep(other.deep), drmFd(other.drmFd), fbId(other.fbId), frame(other.frame), gemHandle(other.gemHandle),
+      graphToken(std::move(other.graphToken)), height(other.height), modifier(other.modifier), width(other.width) {
+    other.drmFd = -1; // prevents double-release in moved-from destructor
+    other.fbId = 0;
+    other.gemHandle = 0;
+    other.frame = nullptr;
+}
+
 cVaapiDisplay::DrmFramebuffer::~DrmFramebuffer() noexcept {
     // (1) The AVFrame drops the VA surface ref behind the DMA-BUF; (2) drmModeRmFB stops scanout and drops
     // the kernel DMA-BUF ref; (3) GEM_CLOSE frees the imported BO; reversing (1)/(2) makes the next
@@ -1185,15 +1188,6 @@ cVaapiDisplay::DrmFramebuffer::~DrmFramebuffer() noexcept {
         drm_gem_close closeArgs{.handle = gemHandle, .pad = 0};
         drmIoctl(drmFd, DRM_IOCTL_GEM_CLOSE, &closeArgs);
     }
-}
-
-cVaapiDisplay::DrmFramebuffer::DrmFramebuffer(DrmFramebuffer &&other) noexcept
-    : deep(other.deep), drmFd(other.drmFd), fbId(other.fbId), frame(other.frame), gemHandle(other.gemHandle),
-      graphToken(std::move(other.graphToken)), height(other.height), modifier(other.modifier), width(other.width) {
-    other.drmFd = -1; // prevents double-release in moved-from destructor
-    other.fbId = 0;
-    other.gemHandle = 0;
-    other.frame = nullptr;
 }
 
 auto cVaapiDisplay::DrmFramebuffer::operator=(DrmFramebuffer &&other) noexcept -> DrmFramebuffer & {
@@ -1676,7 +1670,7 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
         const cMutexLock lock(&hdrStateMutex);
         deepRequested = deepColorLinkRequested;
     }
-    const uint64_t sdrBpc = hdrProps.maxBpc != 0 ? SdrLinkBpc(deepRequested, mode.clock) : 0;
+    const uint64_t sdrBpc = hdrProps.maxBpc != 0 ? SelectSdrLinkBpc(deepRequested, mode.clock) : 0;
     if (hdrProps.maxBpc != 0) {
         req.AddProperty(connectorId, hdrProps.maxBpc, sdrBpc);
     }
@@ -1809,6 +1803,49 @@ auto cVaapiDisplay::PerformDisplayModeChange() -> void {
     modesetActive.store(false, std::memory_order_release);
 }
 
+auto cVaapiDisplay::PublishOutputGeometry(const drmModeModeInfo &mode) -> void {
+    const uint64_t previousGeometry = outputGeometry.load(std::memory_order_acquire);
+    const auto previousWidth = static_cast<uint32_t>(previousGeometry >> 32);
+    const auto previousHeight = static_cast<uint32_t>(previousGeometry & 0xFFFFFFFFULL);
+
+    // Pixel aspect before the geometry, modeGeneration (bumped by the caller) after both. Store order alone
+    // cannot make the pair coherent for a reader that loads one before and one after, so GetOsdSize()
+    // brackets its reads with the generation and retries; this order makes that bracket sufficient.
+    const AspectRatio pixelAspect = ModePixelAspectRatio(mode);
+    outputPixelAspect.store((static_cast<uint64_t>(pixelAspect.num) << 32) | static_cast<uint64_t>(pixelAspect.den),
+                            std::memory_order_release);
+    outputGeometry.store((static_cast<uint64_t>(mode.hdisplay) << 32) | static_cast<uint64_t>(mode.vdisplay),
+                         std::memory_order_release);
+    // A degenerate mode (no clock / zero totals) yields 0. The 50 Hz fallback is the DVB baseline and is
+    // coupled to the framerate fallback in cVideoFilterChain::Build() (filter.cpp): changing one without
+    // the other desyncs the A/V controllers.
+    const uint32_t rateMilliHz = ModeRefreshMilliHz(mode);
+    outputRefreshMilliHz.store(rateMilliHz > 0 ? rateMilliHz : 50000U, std::memory_order_release);
+
+    const cRect fullRect(0, 0, static_cast<int>(mode.hdisplay), static_cast<int>(mode.vdisplay));
+    const cMutexLock lock(&videoRectMutex);
+    // A skin (e.g. skindesigner) may hold a scaled video window via ScaleVideo(), of which the device keeps
+    // no copy: resetting to full-screen would destroy its layout for good. Map the rects proportionally
+    // into the new mode; only a full-screen rect (or an unknown old size) becomes full-screen.
+    const auto remap = [&](const cRect &rect) -> cRect {
+        if (previousWidth == 0 || previousHeight == 0) {
+            return fullRect;
+        }
+        if (rect.X() == 0 && rect.Y() == 0 && rect.Width() == static_cast<int>(previousWidth) &&
+            rect.Height() == static_cast<int>(previousHeight)) {
+            return fullRect;
+        }
+        const auto scale = [](int value, uint32_t from, uint32_t to) -> int {
+            return static_cast<int>((static_cast<int64_t>(value) * to) / from);
+        };
+        return NormalizeVideoRect(
+            {scale(rect.X(), previousWidth, mode.hdisplay), scale(rect.Y(), previousHeight, mode.vdisplay),
+             scale(rect.Width(), previousWidth, mode.hdisplay), scale(rect.Height(), previousHeight, mode.vdisplay)});
+    };
+    videoRect = remap(videoRect);
+    targetVideoRect = remap(targetVideoRect);
+}
+
 [[nodiscard]] auto cVaapiDisplay::RestoreDisplayMode() -> bool {
     // fbcon restores its mode by force, DRM master or not, when the foreground VT returns to text mode: it takes
     // every plane and swaps our blob (kept only for a byte-identical mode) or disables the CRTC. Flips that still
@@ -1873,47 +1910,10 @@ auto cVaapiDisplay::PerformDisplayModeChange() -> void {
     return true;
 }
 
-auto cVaapiDisplay::PublishOutputGeometry(const drmModeModeInfo &mode) -> void {
-    const uint64_t previousGeometry = outputGeometry.load(std::memory_order_acquire);
-    const auto previousWidth = static_cast<uint32_t>(previousGeometry >> 32);
-    const auto previousHeight = static_cast<uint32_t>(previousGeometry & 0xFFFFFFFFULL);
-
-    // Pixel aspect before the geometry, modeGeneration (bumped by the caller) after both. Store order alone
-    // cannot make the pair coherent for a reader that loads one before and one after, so GetOsdSize()
-    // brackets its reads with the generation and retries; this order makes that bracket sufficient.
-    const AspectRatio pixelAspect = ModePixelAspectRatio(mode);
-    outputPixelAspect.store((static_cast<uint64_t>(pixelAspect.num) << 32) | static_cast<uint64_t>(pixelAspect.den),
-                            std::memory_order_release);
-    outputGeometry.store((static_cast<uint64_t>(mode.hdisplay) << 32) | static_cast<uint64_t>(mode.vdisplay),
-                         std::memory_order_release);
-    // A degenerate mode (no clock / zero totals) yields 0. The 50 Hz fallback is the DVB baseline and is
-    // coupled to the framerate fallback in cVideoFilterChain::Build() (filter.cpp): changing one without
-    // the other desyncs the A/V controllers.
-    const uint32_t rateMilliHz = ModeRefreshMilliHz(mode);
-    outputRefreshMilliHz.store(rateMilliHz > 0 ? rateMilliHz : 50000U, std::memory_order_release);
-
-    const cRect fullRect(0, 0, static_cast<int>(mode.hdisplay), static_cast<int>(mode.vdisplay));
-    const cMutexLock lock(&videoRectMutex);
-    // A skin (e.g. skindesigner) may hold a scaled video window via ScaleVideo(), of which the device keeps
-    // no copy: resetting to full-screen would destroy its layout for good. Map the rects proportionally
-    // into the new mode; only a full-screen rect (or an unknown old size) becomes full-screen.
-    const auto remap = [&](const cRect &rect) -> cRect {
-        if (previousWidth == 0 || previousHeight == 0) {
-            return fullRect;
-        }
-        if (rect.X() == 0 && rect.Y() == 0 && rect.Width() == static_cast<int>(previousWidth) &&
-            rect.Height() == static_cast<int>(previousHeight)) {
-            return fullRect;
-        }
-        const auto scale = [](int value, uint32_t from, uint32_t to) -> int {
-            return static_cast<int>((static_cast<int64_t>(value) * to) / from);
-        };
-        return NormalizeVideoRect(
-            {scale(rect.X(), previousWidth, mode.hdisplay), scale(rect.Y(), previousHeight, mode.vdisplay),
-             scale(rect.Width(), previousWidth, mode.hdisplay), scale(rect.Height(), previousHeight, mode.vdisplay)});
-    };
-    videoRect = remap(videoRect);
-    targetVideoRect = remap(targetVideoRect);
+[[nodiscard]] auto cVaapiDisplay::SelectSdrLinkBpc(bool deepRequested, uint32_t clockKhz) const noexcept -> uint64_t {
+    // The decoder's P010 check: where it keeps NV12, a deeper link would carry nothing and cost a retrain.
+    const bool deep = deepRequested && displayCaps.SupportsDeepColor(clockKhz);
+    return std::clamp<uint64_t>(deep ? 10U : 8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax);
 }
 
 // ============================================================================
@@ -1921,6 +1921,10 @@ auto cVaapiDisplay::PublishOutputGeometry(const drmModeModeInfo &mode) -> void {
 // ============================================================================
 
 namespace {
+
+// HDMI EOTF codes per CTA-861.3 / HDMI 2.0a.
+constexpr uint8_t HDMI_EOTF_SMPTE_ST_2084 = 2; ///< HDR10 (PQ)
+constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
 
 /// Round @p d to uint16_t, clamped to [0, 0xFFFF]; NaN and non-positive values give 0.
 [[nodiscard]] auto RoundU16(double d) noexcept -> uint16_t {
@@ -1941,10 +1945,6 @@ namespace {
     }
     return RoundU16(av_q2d(r) * 50000.0);
 }
-
-// HDMI EOTF codes per CTA-861.3 / HDMI 2.0a.
-constexpr uint8_t HDMI_EOTF_SMPTE_ST_2084 = 2; ///< HDR10 (PQ)
-constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
 
 /// Populate a Static Metadata Type 1 infoframe from a stream's HDR side-data. Missing
 /// mastering / content-light side-data leaves the corresponding fields zero, which per
@@ -2056,7 +2056,7 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
     uint64_t linkBpc = 0;
     if (hdrProps.maxBpc != 0) {
         linkBpc = wantActive ? std::clamp<uint64_t>(10U, hdrProps.maxBpcMin, hdrProps.maxBpcMax)
-                             : SdrLinkBpc(deepRequested, clockKhz);
+                             : SelectSdrLinkBpc(deepRequested, clockKhz);
     }
     // A changed 10-bit setting moves the link depth alone. Unchanged also covers an SDR first frame, whose
     // baseline ApplyDisplayMode() pre-programmed.
@@ -2649,8 +2649,6 @@ namespace {
                 appliedHdrState = previousHdrState;
                 appliedLinkBpc = previousLinkBpc;
             }
-            esyslog(
-                "vaapivideo/display: atomic commit failed during the HDR transition -- retrying with the next frame");
         }
     }
 
@@ -2710,7 +2708,7 @@ auto cVaapiDisplay::HandlePageFlipEvent([[maybe_unused]] int fd, [[maybe_unused]
     // flight; the old buffers stay alive and the consumer keeps owning event dispatch.
     const cTimeMs deadline(timeoutMs);
     while (isFlipPending.load(std::memory_order_acquire) && !deadline.TimedOut()) {
-        if (stopping.load(std::memory_order_relaxed) || !ready.load(std::memory_order_relaxed)) {
+        if (stopping.load(std::memory_order_relaxed) || !initialized.load(std::memory_order_relaxed)) {
             return true; // teardown: the drain result no longer matters
         }
         cCondWait::SleepMs(1);

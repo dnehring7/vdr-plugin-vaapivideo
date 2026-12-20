@@ -42,17 +42,6 @@ extern "C" {
 // === STILL PICTURES ===
 // ============================================================================
 
-/// A decoded picture, oriented and fitted to at most 3840x2160 square pixels. SDR masters are yuv444p BT.709
-/// limited range; HDR masters stay yuv444p10le BT.2020 limited range with their PQ/HLG transfer, so the
-/// presentation can pass them through or tone-map them as the output allows.
-struct StillImage {
-    std::unique_ptr<AVFrame, FreeAVFrame> frame; ///< The master (software frame)
-    HdrStreamInfo hdr;                           ///< kind != Sdr marks an HDR master, with its static metadata
-    double peakNits{0.0};                        ///< HDR master: measured peak light, the SDR tone map's top
-    /// Codec, size and transfer as stored ("mjpeg 6000x4000"), for the file info
-    std::string source;
-};
-
 /// How RenderStillCanvas() lays a picture out on the output.
 struct StillCanvasSpec {
     cRect box;               ///< Area the picture is fitted into, in output pixels
@@ -60,6 +49,16 @@ struct StillCanvasSpec {
     int height{0};           ///< Output height (canvas size)
     AspectRatio pixelAspect; ///< Output pixel aspect (64:45 on anamorphic SD): the fit compensates for it
     int width{0};            ///< Output width (canvas size)
+};
+
+/// A decoded picture, oriented and fitted to at most 3840x2160 square pixels. SDR masters are yuv444p BT.709
+/// limited range; HDR masters stay yuv444p10le BT.2020 limited range with their PQ/HLG transfer, so the
+/// presentation can pass them through or tone-map them as the output allows.
+struct StillImage {
+    std::unique_ptr<AVFrame, FreeAVFrame> frame; ///< The master (software frame)
+    HdrStreamInfo hdr;                           ///< kind != Sdr marks an HDR master, with its static metadata
+    double peakNits{0.0};                        ///< HDR master: measured peak light, the SDR tone map's top
+    std::string source; ///< Codec, size and transfer as stored ("mjpeg 6000x4000"), for the file info
 };
 
 /// Output-size canvas of TV-range black: NV12 or P010. nullptr on an allocation failure or another format.
@@ -70,6 +69,11 @@ struct StillCanvasSpec {
 /// native decoder only drives a hardware accelerator.
 [[nodiscard]] auto CanDecodeStill(AVCodecID codec) -> bool;
 
+/// LoadStillFromUri() on a demuxer already open, such as one probed to tell a picture from a film: no second fetch,
+/// and the packets read while probing are decoded from its buffer. @p formatCtx stays the caller's.
+[[nodiscard]] auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stop,
+                                        const std::atomic<bool> *interrupt) -> std::shared_ptr<const StillImage>;
+
 /// Decode an embedded picture (an audio file's cover art: AVStream::attached_pic) into a master; nullptr on
 /// failure (logged). CPU work: call it off the VDR main thread.
 [[nodiscard]] auto LoadStillFromPacket(const AVPacket *packet, const AVCodecParameters *codecpar)
@@ -79,11 +83,6 @@ struct StillCanvasSpec {
 /// @p interrupt (optional) abort a blocking network read. CPU work: call it off the VDR main thread.
 [[nodiscard]] auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stop = nullptr,
                                     const std::atomic<bool> *interrupt = nullptr) -> std::shared_ptr<const StillImage>;
-
-/// LoadStillFromUri() on a demuxer already open, such as one probed to tell a picture from a film: no second fetch,
-/// and the packets read while probing are decoded from its buffer. @p formatCtx stays the caller's.
-[[nodiscard]] auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stop,
-                                        const std::atomic<bool> *interrupt) -> std::shared_ptr<const StillImage>;
 
 /// Black output-size canvas with @p image (nullptr: none) fitted into @p spec.box: NV12 BT.709 limited range, or
 /// P010 for an HDR master when @p spec.hdrOutput. nullptr on failure (logged).

@@ -228,8 +228,7 @@ class IMediaSource {
     IMediaSource() = default;                   ///< Interface: no state.
     virtual ~IMediaSource() noexcept = default; ///< Virtual: callers delete through the interface.
     ///@{
-    /// Implementations own I/O state: no copies, no moves.
-    IMediaSource(const IMediaSource &) = delete;
+    IMediaSource(const IMediaSource &) = delete; ///< Implementations own I/O state: no copies, no moves.
     IMediaSource(IMediaSource &&) noexcept = delete;
     auto operator=(const IMediaSource &) -> IMediaSource & = delete;
     auto operator=(IMediaSource &&) noexcept -> IMediaSource & = delete;

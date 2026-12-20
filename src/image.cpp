@@ -74,23 +74,23 @@ namespace {
 // === CONSTANTS ===
 // ============================================================================
 
-/// Peak of HLG's nominal display (BT.2100); zimg scales HLG to it, so PQ and HLG land in the same linear range.
-constexpr double IMAGE_HLG_PEAK_NITS = 1000.0;
-/// Diffuse white of an HDR picture (BT.2408 reference white): linear 1.0 of the SDR tone map.
-constexpr int IMAGE_HDR_WHITE_NITS = 203;
-/// Percentile of the per-pixel max(R,G,B) taken as a picture's peak: a few specular pixels do not darken it all.
-constexpr double IMAGE_HDR_PEAK_PERCENTILE = 99.9;
 /// Decoder pixel cap (AVCodecContext::max_pixels): a medium-format 100 MP photo still decodes, a crafted header
 /// claiming gigapixels is refused before the decoder allocates for it.
-constexpr int64_t IMAGE_DECODE_PIXELS_MAX = 100'000'000;
+constexpr int64_t IMAGE_DECODE_MAX_PIXELS = 100'000'000;
+/// Slice threads of a one-shot filter graph: a pool as wide as the machine costs more to start than it saves on one
+/// frame (faster at UHD too).
+constexpr int IMAGE_FILTER_THREAD_LIMIT = 4;
+/// Percentile of the per-pixel max(R,G,B) taken as a picture's peak: a few specular pixels do not darken it all.
+constexpr double IMAGE_HDR_PEAK_PERCENTILE = 99.9;
+/// Diffuse white of an HDR picture (BT.2408 reference white): linear 1.0 of the SDR tone map.
+constexpr int IMAGE_HDR_WHITE_NITS = 203;
+/// Peak of HLG's nominal display (BT.2100); zimg scales HLG to it, so PQ and HLG land in the same linear range.
+constexpr double IMAGE_HLG_PEAK_NITS = 1000.0;
 ///@{
 /// Master size cap: no output needs more than UHD, and every presentation scales from the master.
 constexpr int IMAGE_MASTER_HEIGHT_MAX = 2160;
 constexpr int IMAGE_MASTER_WIDTH_MAX = 3840;
 ///@}
-/// Slice threads of a one-shot filter graph: a pool as wide as the machine costs more to start than it saves on one
-/// frame (faster at UHD too).
-constexpr int IMAGE_FILTER_THREAD_LIMIT = 4;
 /// Packets read while looking for the picture's own stream (a container may lead with other data).
 constexpr int IMAGE_READ_PACKET_LIMIT = 64;
 /// swscale flags of every picture pass: lanczos keeps downscaled detail, the rest keep the colors exact.
@@ -105,18 +105,6 @@ struct StillLoadAbort {
     const std::atomic<bool> *interrupt{nullptr}; ///< A pending player command
     const std::atomic<bool> *stop{nullptr};      ///< Player shutdown
 };
-
-/// libavformat interrupt_callback; @p opaque is the StillLoadAbort.
-// NOLINTNEXTLINE(misc-const-correctness) -- C-API: AVIOInterruptCB fixes the callback as int (*)(void *)
-extern "C" auto InterruptStillLoad(void *opaque) -> int {
-    const auto *abort = static_cast<const StillLoadAbort *>(opaque);
-    if (abort == nullptr) {
-        return 0;
-    }
-    const bool stop = abort->stop != nullptr && abort->stop->load(std::memory_order_acquire);
-    const bool interrupt = abort->interrupt != nullptr && abort->interrupt->load(std::memory_order_acquire);
-    return (stop || interrupt) ? 1 : 0;
-}
 
 /// Software decoder for @p codec. AV1 by name: the native decoder only drives a hardware accelerator.
 [[nodiscard]] auto FindStillDecoder(AVCodecID codec) -> const AVCodec * {
@@ -136,7 +124,7 @@ extern "C" auto InterruptStillLoad(void *opaque) -> int {
 [[nodiscard]] auto OpenStillDecoder(const AVCodecParameters *codecpar)
     -> std::unique_ptr<AVCodecContext, FreeAVCodecContext> {
     // Checked here too: not every decoder applies max_pixels before its first allocation.
-    if (static_cast<int64_t>(codecpar->width) * codecpar->height > IMAGE_DECODE_PIXELS_MAX) {
+    if (static_cast<int64_t>(codecpar->width) * codecpar->height > IMAGE_DECODE_MAX_PIXELS) {
         esyslog("vaapivideo/image: %dx%d picture over the size limit", codecpar->width, codecpar->height);
         return nullptr;
     }
@@ -154,7 +142,7 @@ extern "C" auto InterruptStillLoad(void *opaque) -> int {
         esyslog("vaapivideo/image: avcodec_parameters_to_context failed: %s", AvErr(ret).data());
         return nullptr;
     }
-    ctx->max_pixels = IMAGE_DECODE_PIXELS_MAX;
+    ctx->max_pixels = IMAGE_DECODE_MAX_PIXELS;
     ctx->thread_count = 0; // auto: a large JPEG or AVIF decodes in slices or tiles, a grid's tiles in parallel
     if (const int ret = avcodec_open2(ctx.get(), codec, nullptr); ret < 0) {
         esyslog("vaapivideo/image: avcodec_open2(%s) failed: %s", codec->name, AvErr(ret).data());
@@ -189,6 +177,18 @@ extern "C" auto InterruptStillLoad(void *opaque) -> int {
         return nullptr;
     }
     return frame;
+}
+
+/// libavformat interrupt_callback; @p opaque is the StillLoadAbort.
+// NOLINTNEXTLINE(misc-const-correctness) -- C-API: AVIOInterruptCB fixes the callback as int (*)(void *)
+extern "C" auto InterruptStillLoad(void *opaque) -> int {
+    const auto *abort = static_cast<const StillLoadAbort *>(opaque);
+    if (abort == nullptr) {
+        return 0;
+    }
+    const bool stop = abort->stop != nullptr && abort->stop->load(std::memory_order_acquire);
+    const bool interrupt = abort->interrupt != nullptr && abort->interrupt->load(std::memory_order_acquire);
+    return (stop || interrupt) ? 1 : 0;
 }
 
 // ============================================================================
@@ -260,54 +260,6 @@ constexpr std::array<std::string_view, 9> IMAGE_EXIF_ORIENTATION_FILTERS{{
 // === COLOR ===
 // ============================================================================
 
-/// swscale's name for the matrix of YUV samples in @p space.
-[[nodiscard]] constexpr auto ScaleMatrixName(AVColorSpace space) noexcept -> std::string_view {
-    switch (space) {
-        case AVCOL_SPC_BT709:
-            return "bt709";
-        case AVCOL_SPC_BT2020_NCL:
-        case AVCOL_SPC_BT2020_CL:
-            return "bt2020";
-        case AVCOL_SPC_FCC:
-            return "fcc";
-        case AVCOL_SPC_SMPTE240M:
-            return "smpte240m";
-        default:
-            return "bt601";
-    }
-}
-
-/// Stamp the color the samples of @p frame are in: what the file declares, else what picture formats mean when
-/// they declare nothing. RGB is RGB; untagged YUV is BT.601 (JFIF, WebP and MIAF define it so), and full range,
-/// which JPEG and every grayscale format use. True for an RGB frame.
-auto ResolveSourceColor(AVFrame *frame, const AVPixFmtDescriptor *desc) noexcept -> bool {
-    if ((desc->flags & AV_PIX_FMT_FLAG_RGB) != 0) {
-        frame->colorspace = AVCOL_SPC_RGB;
-        frame->color_range = AVCOL_RANGE_JPEG;
-        return true;
-    }
-    if (frame->colorspace == AVCOL_SPC_UNSPECIFIED || frame->colorspace == AVCOL_SPC_RESERVED ||
-        frame->colorspace == AVCOL_SPC_RGB) {
-        frame->colorspace = AVCOL_SPC_BT470BG;
-    }
-    if (frame->color_range == AVCOL_RANGE_UNSPECIFIED) {
-        frame->color_range = AVCOL_RANGE_JPEG;
-    }
-    return false;
-}
-
-/// HDR kind a picture's transfer declares; the primaries are converted to BT.2020 either way.
-[[nodiscard]] constexpr auto PictureHdrKind(AVColorTransferCharacteristic trc) noexcept -> StreamHdrKind {
-    switch (trc) {
-        case AVCOL_TRC_SMPTE2084:
-            return StreamHdrKind::Hdr10;
-        case AVCOL_TRC_ARIB_STD_B67:
-            return StreamHdrKind::Hlg;
-        default:
-            return StreamHdrKind::Sdr;
-    }
-}
-
 /// Light in nits of a BT.2100 signal @p signal (0..1) with transfer @p trc (PQ or HLG; HLG through its OOTF).
 [[nodiscard]] auto SignalToNits(double signal, AVColorTransferCharacteristic trc) -> double {
     if (trc == AVCOL_TRC_ARIB_STD_B67) {
@@ -371,15 +323,57 @@ auto ResolveSourceColor(AVFrame *frame, const AVPixFmtDescriptor *desc) noexcept
     return SignalToNits(static_cast<double>(bin) / (kBins - 1), master.color_trc);
 }
 
+/// HDR kind a picture's transfer declares; the primaries are converted to BT.2020 either way.
+[[nodiscard]] constexpr auto PictureHdrKind(AVColorTransferCharacteristic trc) noexcept -> StreamHdrKind {
+    switch (trc) {
+        case AVCOL_TRC_SMPTE2084:
+            return StreamHdrKind::Hdr10;
+        case AVCOL_TRC_ARIB_STD_B67:
+            return StreamHdrKind::Hlg;
+        default:
+            return StreamHdrKind::Sdr;
+    }
+}
+
+/// Stamp the color the samples of @p frame are in: what the file declares, else what picture formats mean when
+/// they declare nothing. RGB is RGB; untagged YUV is BT.601 (JFIF, WebP and MIAF define it so), and full range,
+/// which JPEG and every grayscale format use. True for an RGB frame.
+auto ResolveSourceColor(AVFrame *frame, const AVPixFmtDescriptor *desc) noexcept -> bool {
+    if ((desc->flags & AV_PIX_FMT_FLAG_RGB) != 0) {
+        frame->colorspace = AVCOL_SPC_RGB;
+        frame->color_range = AVCOL_RANGE_JPEG;
+        return true;
+    }
+    if (frame->colorspace == AVCOL_SPC_UNSPECIFIED || frame->colorspace == AVCOL_SPC_RESERVED ||
+        frame->colorspace == AVCOL_SPC_RGB) {
+        frame->colorspace = AVCOL_SPC_BT470BG;
+    }
+    if (frame->color_range == AVCOL_RANGE_UNSPECIFIED) {
+        frame->color_range = AVCOL_RANGE_JPEG;
+    }
+    return false;
+}
+
+/// swscale's name for the matrix of YUV samples in @p space.
+[[nodiscard]] constexpr auto ScaleMatrixName(AVColorSpace space) noexcept -> std::string_view {
+    switch (space) {
+        case AVCOL_SPC_BT709:
+            return "bt709";
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            return "bt2020";
+        case AVCOL_SPC_FCC:
+            return "fcc";
+        case AVCOL_SPC_SMPTE240M:
+            return "smpte240m";
+        default:
+            return "bt601";
+    }
+}
+
 // ============================================================================
 // === MASTER ===
 // ============================================================================
-
-/// True when FFmpeg has zscale (libzimg): HDR pictures and gamut conversions need it.
-[[nodiscard]] auto HasZscale() -> bool {
-    static const bool available = avfilter_get_by_name("zscale") != nullptr;
-    return available;
-}
 
 /// True when @p frame declares primaries other than BT.709 and the transfer to reach linear light by.
 [[nodiscard]] auto HasOtherGamut(const AVFrame &frame) noexcept -> bool {
@@ -389,6 +383,12 @@ auto ResolveSourceColor(AVFrame *frame, const AVPixFmtDescriptor *desc) noexcept
            frame.color_trc != AVCOL_TRC_RESERVED;
 }
 
+/// True when FFmpeg has zscale (libzimg): HDR pictures and gamut conversions need it.
+[[nodiscard]] auto HasZscale() -> bool {
+    static const bool available = avfilter_get_by_name("zscale") != nullptr;
+    return available;
+}
+
 /// Turn a decoded picture into the master: alpha over black, fitted to UHD in square pixels, upright, and in the
 /// master format (see StillImage). @p label names the picture in the log.
 [[nodiscard]] auto BuildMaster(AVFrame *decoded, const AVCodecParameters *codecpar, std::string_view label)
@@ -396,7 +396,7 @@ auto ResolveSourceColor(AVFrame *frame, const AVPixFmtDescriptor *desc) noexcept
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(decoded->format));
     // The size again: a decoder that learns it only while decoding may hand out more than the header said.
     if (desc == nullptr || decoded->width <= 0 || decoded->height <= 0 ||
-        static_cast<int64_t>(decoded->width) * decoded->height > IMAGE_DECODE_PIXELS_MAX) [[unlikely]] {
+        static_cast<int64_t>(decoded->width) * decoded->height > IMAGE_DECODE_MAX_PIXELS) [[unlikely]] {
         esyslog("vaapivideo/image: %.*s -- unusable decoded picture", static_cast<int>(label.size()), label.data());
         return nullptr;
     }
@@ -543,70 +543,6 @@ struct TileGrid {
     const AVStreamGroupTileGrid *layout{nullptr}; ///< Placement of the tiles; nullptr = no grid
 };
 
-/// The tile grid a HEIF or AVIF file presents as its primary picture (phone cameras store 512x512 tiles); no
-/// layout for a single coded picture.
-[[nodiscard]] auto FindTileGrid(const AVFormatContext *formatCtx) noexcept -> TileGrid {
-    for (unsigned i = 0; i < formatCtx->nb_stream_groups; ++i) {
-        const AVStreamGroup *group = formatCtx->stream_groups[i];
-        if (group->type != AV_STREAM_GROUP_PARAMS_TILE_GRID || (group->disposition & AV_DISPOSITION_DEFAULT) == 0 ||
-            group->nb_streams == 0) {
-            continue;
-        }
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access) -- C-API: AVStreamGroup.params, tagged by type
-        const AVStreamGroupTileGrid *layout = group->params.tile_grid;
-        if (layout != nullptr && layout->nb_tiles > 0) {
-            return {.group = group, .layout = layout};
-        }
-    }
-    return {};
-}
-
-/// Read the packet of each coded tile of @p grid into @p packets, indexed like the group's streams (a tile placed
-/// twice is one stream); false if the file ends first (logged).
-[[nodiscard]] auto ReadTilePackets(AVFormatContext *formatCtx, const TileGrid &grid,
-                                   std::vector<std::unique_ptr<AVPacket, FreeAVPacket>> &packets,
-                                   const std::string &path) -> bool {
-    const AVStreamGroupTileGrid &layout = *grid.layout;
-    std::vector<size_t> tileOfStream(formatCtx->nb_streams, packets.size()); // packets.size() = not a tile
-    for (unsigned i = 0; i < layout.nb_tiles; ++i) {
-        const unsigned idx = layout.offsets[i].idx;
-        if (idx >= grid.group->nb_streams) [[unlikely]] {
-            esyslog("vaapivideo/image: cannot show '%s' -- broken tile grid", path.c_str());
-            return false;
-        }
-        tileOfStream.at(static_cast<size_t>(grid.group->streams[idx]->index)) = idx;
-    }
-    const std::unique_ptr<AVPacket, FreeAVPacket> packet{av_packet_alloc()};
-    if (!packet) [[unlikely]] {
-        return false;
-    }
-    // One packet per picture; other pictures (thumbnail, alpha, depth) may come first.
-    size_t missing = packets.size();
-    for (unsigned n = 0; missing > 0 && n < formatCtx->nb_streams + IMAGE_READ_PACKET_LIMIT; ++n) {
-        if (const int ret = av_read_frame(formatCtx, packet.get()); ret < 0) {
-            if (ret != AVERROR_EXIT) {
-                esyslog("vaapivideo/image: failed to read '%s': %s", path.c_str(), AvErr(ret).data());
-            }
-            return false;
-        }
-        const auto stream = static_cast<size_t>(packet->stream_index);
-        if (const size_t idx = stream < tileOfStream.size() ? tileOfStream.at(stream) : packets.size();
-            idx < packets.size() && !packets.at(idx)) {
-            packets.at(idx).reset(av_packet_clone(packet.get()));
-            if (!packets.at(idx)) [[unlikely]] {
-                return false;
-            }
-            --missing;
-        }
-        av_packet_unref(packet.get());
-    }
-    if (missing > 0) {
-        esyslog("vaapivideo/image: '%s' lacks %zu of its %zu tiles", path.c_str(), missing, packets.size());
-        return false;
-    }
-    return true;
-}
-
 /// Move every frame @p ctx has ready into @p tiles at the index its pts carries, each charged to @p pixelBudget;
 /// 0 once none is left, else the decode error.
 [[nodiscard]] auto ReceiveTiles(AVCodecContext *ctx, std::vector<std::unique_ptr<AVFrame, FreeAVFrame>> &tiles,
@@ -641,7 +577,7 @@ struct TileGrid {
     }
     // Frame threading decodes the tiles in parallel and hands them out late; the pts names each one's tile.
     std::vector<std::unique_ptr<AVFrame, FreeAVFrame>> tiles(packets.size());
-    int64_t pixelBudget = IMAGE_DECODE_PIXELS_MAX;
+    int64_t pixelBudget = IMAGE_DECODE_MAX_PIXELS;
     int ret = 0;
     for (size_t i = 0; i < packets.size() && ret >= 0; ++i) {
         // A large grid decodes for seconds: a skip or stop must not wait for all of it.
@@ -722,13 +658,59 @@ struct TileGrid {
     return true;
 }
 
+/// Read the packet of each coded tile of @p grid into @p packets, indexed like the group's streams (a tile placed
+/// twice is one stream); false if the file ends first (logged).
+[[nodiscard]] auto ReadTilePackets(AVFormatContext *formatCtx, const TileGrid &grid,
+                                   std::vector<std::unique_ptr<AVPacket, FreeAVPacket>> &packets,
+                                   const std::string &path) -> bool {
+    const AVStreamGroupTileGrid &layout = *grid.layout;
+    std::vector<size_t> tileOfStream(formatCtx->nb_streams, packets.size()); // packets.size() = not a tile
+    for (unsigned i = 0; i < layout.nb_tiles; ++i) {
+        const unsigned idx = layout.offsets[i].idx;
+        if (idx >= grid.group->nb_streams) [[unlikely]] {
+            esyslog("vaapivideo/image: cannot show '%s' -- broken tile grid", path.c_str());
+            return false;
+        }
+        tileOfStream.at(static_cast<size_t>(grid.group->streams[idx]->index)) = idx;
+    }
+    const std::unique_ptr<AVPacket, FreeAVPacket> packet{av_packet_alloc()};
+    if (!packet) [[unlikely]] {
+        return false;
+    }
+    // One packet per picture; other pictures (thumbnail, alpha, depth) may come first.
+    size_t missing = packets.size();
+    for (unsigned n = 0; missing > 0 && n < formatCtx->nb_streams + IMAGE_READ_PACKET_LIMIT; ++n) {
+        if (const int ret = av_read_frame(formatCtx, packet.get()); ret < 0) {
+            if (ret != AVERROR_EXIT) {
+                esyslog("vaapivideo/image: failed to read '%s': %s", path.c_str(), AvErr(ret).data());
+            }
+            return false;
+        }
+        const auto stream = static_cast<size_t>(packet->stream_index);
+        if (const size_t idx = stream < tileOfStream.size() ? tileOfStream.at(stream) : packets.size();
+            idx < packets.size() && !packets.at(idx)) {
+            packets.at(idx).reset(av_packet_clone(packet.get()));
+            if (!packets.at(idx)) [[unlikely]] {
+                return false;
+            }
+            --missing;
+        }
+        av_packet_unref(packet.get());
+    }
+    if (missing > 0) {
+        esyslog("vaapivideo/image: '%s' lacks %zu of its %zu tiles", path.c_str(), missing, packets.size());
+        return false;
+    }
+    return true;
+}
+
 /// The picture of @p grid: its tiles decoded and pasted onto the presented area, with the grid's orientation;
 /// nullptr on failure (logged) or once @p abort fires.
 [[nodiscard]] auto ComposeTileGrid(AVFormatContext *formatCtx, const TileGrid &grid, const std::string &path,
                                    StillLoadAbort &abort) -> std::unique_ptr<AVFrame, FreeAVFrame> {
     const AVStreamGroupTileGrid &layout = *grid.layout;
     if (layout.width <= 0 || layout.height <= 0 ||
-        static_cast<int64_t>(layout.width) * layout.height > IMAGE_DECODE_PIXELS_MAX) {
+        static_cast<int64_t>(layout.width) * layout.height > IMAGE_DECODE_MAX_PIXELS) {
         esyslog("vaapivideo/image: %dx%d picture over the size limit", layout.width, layout.height);
         return nullptr;
     }
@@ -806,6 +788,24 @@ struct TileGrid {
     return canvas;
 }
 
+/// The tile grid a HEIF or AVIF file presents as its primary picture (phone cameras store 512x512 tiles); no
+/// layout for a single coded picture.
+[[nodiscard]] auto FindTileGrid(const AVFormatContext *formatCtx) noexcept -> TileGrid {
+    for (unsigned i = 0; i < formatCtx->nb_stream_groups; ++i) {
+        const AVStreamGroup *group = formatCtx->stream_groups[i];
+        if (group->type != AV_STREAM_GROUP_PARAMS_TILE_GRID || (group->disposition & AV_DISPOSITION_DEFAULT) == 0 ||
+            group->nb_streams == 0) {
+            continue;
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access) -- C-API: AVStreamGroup.params, tagged by type
+        const AVStreamGroupTileGrid *layout = group->params.tile_grid;
+        if (layout != nullptr && layout->nb_tiles > 0) {
+            return {.group = group, .layout = layout};
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 // ============================================================================
@@ -843,48 +843,6 @@ auto AllocBlackCanvas(int width, int height, AVPixelFormat format) -> std::uniqu
 }
 
 auto CanDecodeStill(AVCodecID codec) -> bool { return FindStillDecoder(codec) != nullptr; }
-
-auto LoadStillFromPacket(const AVPacket *packet, const AVCodecParameters *codecpar)
-    -> std::shared_ptr<const StillImage> {
-    if (packet == nullptr || packet->size <= 0 || codecpar == nullptr) [[unlikely]] {
-        return nullptr;
-    }
-    const auto frame = DecodePicture(codecpar, packet);
-    return frame ? BuildMaster(frame.get(), codecpar, "cover art") : nullptr;
-}
-
-auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stop, const std::atomic<bool> *interrupt)
-    -> std::shared_ptr<const StillImage> {
-    const std::string path{uri};
-    // Declared before the context it serves, so it outlives the close.
-    StillLoadAbort abort{.interrupt = interrupt, .stop = stop};
-    AVFormatContext *raw = avformat_alloc_context();
-    if (raw == nullptr) [[unlikely]] {
-        return nullptr;
-    }
-    raw->interrupt_callback.callback = InterruptStillLoad;
-    raw->interrupt_callback.opaque = &abort;
-    // A literal name: image2 would read a "%d" in it as a frame-number pattern.
-    AVDictionary *options = nullptr;
-    if (av_dict_set(&options, "pattern_type", "none", 0) < 0 ||
-        av_dict_set_int(&options, "rw_timeout", NETWORK_IO_TIMEOUT_US, 0) < 0) [[unlikely]] {
-        av_dict_free(&options);
-        avformat_free_context(raw);
-        return nullptr;
-    }
-    const int openRet = avformat_open_input(&raw, path.c_str(), nullptr, &options); // frees raw on failure
-    av_dict_free(&options);
-    if (openRet < 0) {
-        if (openRet != AVERROR_EXIT) {
-            esyslog("vaapivideo/image: failed to open '%s': %s", path.c_str(), AvErr(openRet).data());
-        }
-        return nullptr;
-    }
-    const std::unique_ptr<AVFormatContext, FreeAVFormatContext> formatCtx{raw};
-    // No avformat_find_stream_info(): picture demuxers know the codec from the header or the name, and probing
-    // would decode the picture a second time.
-    return LoadStillFromDemuxer(formatCtx.get(), uri, stop, interrupt);
-}
 
 auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stop,
                           const std::atomic<bool> *interrupt) -> std::shared_ptr<const StillImage> {
@@ -935,6 +893,48 @@ auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, cons
         return nullptr;
     }
     return BuildMaster(frame.get(), codecpar, label);
+}
+
+auto LoadStillFromPacket(const AVPacket *packet, const AVCodecParameters *codecpar)
+    -> std::shared_ptr<const StillImage> {
+    if (packet == nullptr || packet->size <= 0 || codecpar == nullptr) [[unlikely]] {
+        return nullptr;
+    }
+    const auto frame = DecodePicture(codecpar, packet);
+    return frame ? BuildMaster(frame.get(), codecpar, "cover art") : nullptr;
+}
+
+auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stop, const std::atomic<bool> *interrupt)
+    -> std::shared_ptr<const StillImage> {
+    const std::string path{uri};
+    // Declared before the context it serves, so it outlives the close.
+    StillLoadAbort abort{.interrupt = interrupt, .stop = stop};
+    AVFormatContext *raw = avformat_alloc_context();
+    if (raw == nullptr) [[unlikely]] {
+        return nullptr;
+    }
+    raw->interrupt_callback.callback = InterruptStillLoad;
+    raw->interrupt_callback.opaque = &abort;
+    // A literal name: image2 would read a "%d" in it as a frame-number pattern.
+    AVDictionary *options = nullptr;
+    if (av_dict_set(&options, "pattern_type", "none", 0) < 0 ||
+        av_dict_set_int(&options, "rw_timeout", NETWORK_IO_TIMEOUT_US, 0) < 0) [[unlikely]] {
+        av_dict_free(&options);
+        avformat_free_context(raw);
+        return nullptr;
+    }
+    const int openRet = avformat_open_input(&raw, path.c_str(), nullptr, &options); // frees raw on failure
+    av_dict_free(&options);
+    if (openRet < 0) {
+        if (openRet != AVERROR_EXIT) {
+            esyslog("vaapivideo/image: failed to open '%s': %s", path.c_str(), AvErr(openRet).data());
+        }
+        return nullptr;
+    }
+    const std::unique_ptr<AVFormatContext, FreeAVFormatContext> formatCtx{raw};
+    // No avformat_find_stream_info(): picture demuxers know the codec from the header or the name, and probing
+    // would decode the picture a second time.
+    return LoadStillFromDemuxer(formatCtx.get(), uri, stop, interrupt);
 }
 
 auto RenderStillCanvas(const StillImage *image, const StillCanvasSpec &spec) -> std::unique_ptr<AVFrame, FreeAVFrame> {

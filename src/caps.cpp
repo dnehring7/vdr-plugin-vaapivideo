@@ -63,15 +63,15 @@ namespace {
 /// libva requires.
 class ProbeVaDisplay {
   public:
-    /// Takes over @p display and its render node @p fd.
-    ProbeVaDisplay(VADisplay display, int fd) noexcept : display_{display}, fd_{fd} {}
+    /// Takes over @p vaDisplay and its render node @p renderFd.
+    ProbeVaDisplay(VADisplay vaDisplay, int renderFd) noexcept : display{vaDisplay}, fd{renderFd} {}
     /// vaTerminate() first: the display still uses the fd.
     ~ProbeVaDisplay() noexcept {
-        if (display_) {
-            vaTerminate(display_);
+        if (display) {
+            vaTerminate(display);
         }
-        if (fd_ >= 0) {
-            close(fd_);
+        if (fd >= 0) {
+            close(fd);
         }
     }
     ///@{
@@ -83,8 +83,8 @@ class ProbeVaDisplay {
     ///@}
 
   private:
-    VADisplay display_; ///< Terminated first
-    int fd_;            ///< Render node; closed after vaTerminate()
+    VADisplay display; ///< Terminated first
+    int fd;            ///< Render node; closed after vaTerminate()
 };
 
 /// True if the driver allocates a 64x64 surface with exactly @p fourcc. RT formats (YUV420,
@@ -143,7 +143,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     const std::string renderPath{renderNode};
     const int renderFd = open(renderPath.c_str(), O_RDWR | O_CLOEXEC);
     if (renderFd < 0) [[unlikely]] {
-        esyslog("vaapivideo/caps: VPP probe failed -- cannot open render node: %s", std::strerror(errno));
+        esyslog("vaapivideo/caps: failed to open '%s': %s", renderPath.c_str(), std::strerror(errno));
         return std::nullopt;
     }
 
@@ -175,14 +175,14 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
 #endif
     VADisplay vaDisplay = vaGetDisplayDRM(renderFd);
     if (!vaDisplay) [[unlikely]] {
-        esyslog("vaapivideo/caps: VPP probe failed -- vaGetDisplayDRM error");
+        esyslog("vaapivideo/caps: vaGetDisplayDRM failed on '%s'", renderPath.c_str());
         return std::nullopt;
     }
 
     int vaMajor = 0;
     int vaMinor = 0;
-    if (vaInitialize(vaDisplay, &vaMajor, &vaMinor) != VA_STATUS_SUCCESS) [[unlikely]] {
-        esyslog("vaapivideo/caps: VPP probe failed -- vaInitialize error");
+    if (const VAStatus status = vaInitialize(vaDisplay, &vaMajor, &vaMinor); status != VA_STATUS_SUCCESS) [[unlikely]] {
+        esyslog("vaapivideo/caps: vaInitialize failed: %s", vaErrorStr(status));
         return std::nullopt;
     }
 #if defined(__GNUC__) && !defined(__clang__)
@@ -201,7 +201,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // neither bit implies the other. Only the codecs the plugin decodes are probed.
     const int maxProfiles = vaMaxNumProfiles(vaDisplay);
     if (maxProfiles <= 0) [[unlikely]] {
-        esyslog("vaapivideo/caps: VPP probe failed -- vaMaxNumProfiles error");
+        esyslog("vaapivideo/caps: vaMaxNumProfiles returned %d", maxProfiles);
         return std::nullopt;
     }
     std::vector<VAProfile> profiles(static_cast<size_t>(maxProfiles));
@@ -295,9 +295,9 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // vaQueryVideoProcFilters() needs a live context (config + surface + context): a minimal 64x64
     // one, destroyed explicitly before vaRaii runs.
     VAConfigID configId = VA_INVALID_ID;
-    if (vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &configId) != VA_STATUS_SUCCESS)
-        [[unlikely]] {
-        esyslog("vaapivideo/caps: VPP probe failed -- no VAEntrypointVideoProc");
+    if (const VAStatus status = vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &configId);
+        status != VA_STATUS_SUCCESS) [[unlikely]] {
+        esyslog("vaapivideo/caps: vaCreateConfig(VAEntrypointVideoProc) failed: %s", vaErrorStr(status));
         return std::nullopt;
     }
 
@@ -306,14 +306,14 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // video plane consumes it, with no fallback.
     if (!CanCreateSurfaceFourcc(vaDisplay, VA_RT_FORMAT_YUV420, VA_FOURCC_NV12)) [[unlikely]] {
         vaDestroyConfig(vaDisplay, configId);
-        esyslog("vaapivideo/caps: VPP probe failed -- the driver allocates no NV12 surfaces");
+        esyslog("vaapivideo/caps: cannot allocate an NV12 surface");
         return std::nullopt;
     }
     VASurfaceID surface = VA_INVALID_SURFACE;
-    if (vaCreateSurfaces(vaDisplay, VA_RT_FORMAT_YUV420, 64, 64, &surface, 1, nullptr, 0) != VA_STATUS_SUCCESS)
-        [[unlikely]] {
+    if (const VAStatus status = vaCreateSurfaces(vaDisplay, VA_RT_FORMAT_YUV420, 64, 64, &surface, 1, nullptr, 0);
+        status != VA_STATUS_SUCCESS) [[unlikely]] {
         vaDestroyConfig(vaDisplay, configId);
-        esyslog("vaapivideo/caps: VPP probe failed -- vaCreateSurfaces error");
+        esyslog("vaapivideo/caps: vaCreateSurfaces failed: %s", vaErrorStr(status));
         return std::nullopt;
     }
 
@@ -322,10 +322,11 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     caps.vppP010 = CanCreateSurfaceFourcc(vaDisplay, VA_RT_FORMAT_YUV420_10, VA_FOURCC_P010);
 
     VAContextID contextId = VA_INVALID_ID;
-    if (vaCreateContext(vaDisplay, configId, 64, 64, 0, &surface, 1, &contextId) != VA_STATUS_SUCCESS) [[unlikely]] {
+    if (const VAStatus status = vaCreateContext(vaDisplay, configId, 64, 64, 0, &surface, 1, &contextId);
+        status != VA_STATUS_SUCCESS) [[unlikely]] {
         vaDestroySurfaces(vaDisplay, &surface, 1);
         vaDestroyConfig(vaDisplay, configId);
-        esyslog("vaapivideo/caps: VPP probe failed -- vaCreateContext error");
+        esyslog("vaapivideo/caps: vaCreateContext failed: %s", vaErrorStr(status));
         return std::nullopt;
     }
 
@@ -415,6 +416,15 @@ auto DisplayCaps::CanDriveHdrPlane() const noexcept -> bool {
            planeSupportsP010 && planeColorEncodingBt709 && planeColorEncodingBt2020;
 }
 
+auto DisplayCaps::SupportsDeepColor(uint32_t modeClockKhz) const noexcept -> bool {
+    if (!planeSupportsP010 || !planeColorEncodingBt709 || !hasMaxBpc || maxBpcSupported < 10 || !sinkDeepColor30) {
+        return false;
+    }
+    // 10 bpc RGB raises the TMDS clock by 10/8. 64-bit: a 4K mode's 594000 kHz times 10 still fits 32 bits, but
+    // the product of a bogus EDID clock may not.
+    return sinkMaxTmdsKhz == 0 || (static_cast<uint64_t>(modeClockKhz) * 10U) / 8U <= sinkMaxTmdsKhz;
+}
+
 auto DisplayCaps::SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool {
     if (!CanDriveHdrPlane()) {
         return false;
@@ -428,15 +438,6 @@ auto DisplayCaps::SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool {
             return sinkHlg && sinkBt2020Ycc;
     }
     return false;
-}
-
-auto DisplayCaps::SupportsDeepColor(uint32_t modeClockKhz) const noexcept -> bool {
-    if (!planeSupportsP010 || !planeColorEncodingBt709 || !hasMaxBpc || maxBpcSupported < 10 || !sinkDeepColor30) {
-        return false;
-    }
-    // 10 bpc RGB raises the TMDS clock by 10/8. 64-bit: a 4K mode's 594000 kHz times 10 still fits 32 bits, but
-    // the product of a bogus EDID clock may not.
-    return sinkMaxTmdsKhz == 0 || (static_cast<uint64_t>(modeClockKhz) * 10U) / 8U <= sinkMaxTmdsKhz;
 }
 
 namespace {
@@ -627,6 +628,8 @@ constexpr std::array<std::pair<uint8_t, int>, 7> CEA_LPCM_RATE_BITS{{
     {0x20, 176400},
     {0x40, 192000},
 }};
+constexpr uint8_t CEA_LPCM_SIZE_MASK = 0x07; ///< CEA-861 LPCM SAD byte 2: bit0 16, bit1 20, bit2 24 bits
+constexpr uint8_t CEA_LPCM_SIZE_WIDE = 0x06; ///< The 20- and 24-bit sizes
 
 } // namespace
 
@@ -681,6 +684,11 @@ auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<Au
                     if ((sadByte1 & bit) != 0) {
                         caps.pcmRates.push_back(hz);
                     }
+                }
+                const auto sizes = static_cast<uint8_t>(eld[sadAt + 2] & CEA_LPCM_SIZE_MASK);
+                caps.pcmSampleSizes |= sizes;
+                if ((sizes & CEA_LPCM_SIZE_WIDE) != 0) {
+                    caps.pcmWideChannels = static_cast<uint8_t>(std::max<unsigned>(caps.pcmWideChannels, channels));
                 }
                 break;
             }

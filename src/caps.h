@@ -20,7 +20,7 @@
  * Invariants: DisplayCaps carries capability bits only; the DRM property IDs for atomic commits
  * (DrmPlaneProps, HdrConnectorProps, ModesetProps) are mutable runtime state inside
  * cVaapiDisplay. AudioSinkCaps is the single source for passthrough eligibility and the PCM
- * channel cap, GpuCaps for the hardware codec/VPP flags.
+ * channel and sample-size caps, GpuCaps for the hardware codec/VPP flags.
  */
 
 #ifndef VDR_VAAPIVIDEO_CAPS_H
@@ -130,15 +130,15 @@ struct DisplayCaps {
     /// flags on purpose: HdrMode::On bypasses the sink check.
     [[nodiscard]] auto CanDriveHdrPlane() const noexcept -> bool;
 
-    /// True iff both the display hardware and the sink declare support for @p kind.
-    /// Used by HdrMode::Auto; HdrMode::On skips this and relies on CanDriveHdrPlane().
-    [[nodiscard]] auto SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool;
-
     /// True iff 10-bit SDR reaches the sink in a mode of @p modeClockKhz: a P010 video plane with the BT.709
     /// COLOR_ENCODING, a "max bpc" that reaches 10, a sink that declares 30-bit deep color, and a 10 bpc TMDS
     /// clock (1.25x the pixel clock) within its declared limit. Beyond that limit the kernel falls back to
     /// 8 bpc on its own, and a P010 plane would only cost bandwidth.
     [[nodiscard]] auto SupportsDeepColor(uint32_t modeClockKhz) const noexcept -> bool;
+
+    /// True iff both the display hardware and the sink declare support for @p kind.
+    /// Used by HdrMode::Auto; HdrMode::On skips this and relies on CanDriveHdrPlane().
+    [[nodiscard]] auto SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool;
 };
 
 /// OR the sink bits (HDR EOTFs, BT.2020 YCC, deep color, TMDS limit) from a raw EDID blob into @p caps.
@@ -160,8 +160,12 @@ struct AudioSinkCaps {
     // ========================================================================
     // === PCM BASELINE ===
     // ========================================================================
-    uint8_t pcmMaxChannels{2}; ///< Max linear-PCM channel count from the LPCM SADs; range 2..8
-    std::vector<int> pcmRates; ///< LPCM sample rates (Hz), ascending, unique; empty = {48000}. Diagnostics only
+    uint8_t pcmMaxChannels{2};    ///< Max linear-PCM channel count from the LPCM SADs; range 2..8
+    std::vector<int> pcmRates;    ///< LPCM sample rates (Hz), ascending, unique; empty = {48000}. Diagnostics only
+    uint8_t pcmSampleSizes{0x01}; ///< Sizes of all LPCM SADs (byte 2: bit0 16, bit1 20, bit2 24 bits); diagnostics only
+    /// Channels of the widest LPCM SAD that takes 20- or 24-bit samples, 0 if none: a SAD pairs its channel count
+    /// with its sizes, so a sink may take 24 bits in stereo but only 16 in 7.1.
+    uint8_t pcmWideChannels{0};
     /// CEA-861 Speaker Allocation mask (ELD byte 7, bits 6:0), 0 when absent: bit0 FL/FR, bit1 LFE, bit2 FC,
     /// bit3 RL/RR, bit4 RC, bit5 FLC/FRC, bit6 RLC/RRC. Diagnostics only; pcmMaxChannels drives the PCM cap.
     uint8_t speakerAlloc{0};
@@ -194,7 +198,7 @@ struct AudioSinkCaps {
 
 /// Parse a raw HDMI ELD (the byte blob from the ALSA "ELD" control) into AudioSinkCaps. Pure (no
 /// ALSA dependency, unit-testable): decodes the CEA-861 Short Audio Descriptors (passthrough flags,
-/// LPCM max channels and rates) and the byte-7 speaker-allocation mask. Returns std::nullopt when
+/// LPCM max channels, rates and sample sizes) and the byte-7 speaker-allocation mask. Returns std::nullopt when
 /// @p eld is shorter than the fixed header, all zero (disconnected) or has a truncated SAD block;
 /// otherwise @c hasEld is true (a PCM-only sink with zero SADs is still a valid ELD).
 [[nodiscard]] auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<AudioSinkCaps>;

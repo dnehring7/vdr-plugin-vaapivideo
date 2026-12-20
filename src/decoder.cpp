@@ -170,11 +170,6 @@ constexpr int64_t DECODER_SYNC_LOG_AVG_STEP_90K = PTS_TICKS_PER_MS;
 constexpr int DECODER_SYNC_LOG_HEARTBEAT_MS = 30000;
 constexpr int DECODER_SYNC_LOG_INTERVAL_MS = 2000; ///< Sync-stats evaluation cadence (not every check emits a line).
 
-// --- Stream-start trace milestones (cVaapiDecoder::startTrace; see StreamStartTrace in common.h) ---
-constexpr uint32_t TRACE_DECODED = 1U << 0;   ///< First frame out of the codec + filter (decode thread)
-constexpr uint32_t TRACE_PRESENTED = 1U << 1; ///< First frame handed to the display (present thread; usually freerun)
-constexpr uint32_t TRACE_PACED = 1U << 2;     ///< First clock-gated submit: A/V locked from here on
-
 // --- Present-thread drain ---
 // DECODER_RESERVE_CAPACITY lives in decoder.h (statically coupled to the mediaplayer backpressure gate).
 /// Drop a head more than this far ahead of the audio clock: a real PTS discontinuity (ATTA anchor swap, broadcast
@@ -195,14 +190,22 @@ constexpr uint64_t DECODER_NO_CLOCK_HOLD_MS = 1500;
 // --- Trick-play pacing ---
 /// Floor on any PTS-derived trick hold: a near-zero step would compute a zero hold and free-run.
 constexpr uint64_t DECODER_TRICK_HOLD_MIN_MS = 10;
-/// Ceiling on any PTS-derived trick hold: a PTS discontinuity (recording join, PCR break) can measure minutes.
+/// Ceiling on a PTS-derived fast or slow-forward hold: a PTS discontinuity (recording join, PCR break) can measure
+/// minutes. Slow reverse is bounded by DECODER_TRICK_REVERSE_STEP_MAX_MS instead.
 constexpr uint64_t DECODER_TRICK_HOLD_MAX_MS = 2000;
+/// Fast-trick hold for a step without two PTS (about one field period at 50 Hz); slow forward paces on content.
+constexpr uint64_t DECODER_TRICK_HOLD_DEFAULT_MS = 20;
 /// Content one slow-reverse step may count (~one broadcast GOP). More is a discontinuity or a very long GOP: better
 /// faster than 1/speed than one picture held for many seconds.
 constexpr uint64_t DECODER_TRICK_REVERSE_STEP_MAX_MS = 1000;
 /// Nominal content per reverse step (dvbplayer.c steps back d = 0.4 * fps, snapped to the I-frame below); slow
 /// reverse's fallback for a step without two PTS.
 constexpr uint64_t DECODER_TRICK_REVERSE_STEP_MS = 400;
+
+// --- Stream-start trace milestones (cVaapiDecoder::startTrace; see StreamStartTrace in common.h) ---
+constexpr uint32_t TRACE_DECODED = 1U << 0;   ///< First frame out of the codec + filter (decode thread)
+constexpr uint32_t TRACE_PRESENTED = 1U << 1; ///< First frame handed to the display (present thread; usually freerun)
+constexpr uint32_t TRACE_PACED = 1U << 2;     ///< First clock-gated submit: A/V locked from here on
 
 } // namespace
 
@@ -218,7 +221,7 @@ VaapiFrame::~VaapiFrame() noexcept {
 }
 
 // ============================================================================
-// === DECODER CLASS ===
+// === DECODER ===
 // ============================================================================
 
 cVaapiDecoder::cVaapiDecoder(cVaapiDisplay *displayPtr, VaapiContext *vaapiCtxPtr)
@@ -251,14 +254,14 @@ cVaapiDecoder::~cVaapiDecoder() noexcept {
     stopping.store(false, std::memory_order_release);
     hasExited.store(false, std::memory_order_release);
     presentExited.store(false, std::memory_order_release);
-    ready.store(true, std::memory_order_release);
+    initialized.store(true, std::memory_order_release);
     // Presenter first, so it is parked on handoffCondition before the first handoff. On failure start no decode
     // thread, and mark both exited so Shutdown() returns at once.
     if (!presenter.Start()) {
         esyslog("vaapivideo/decoder: failed to start presentation thread");
         hasExited.store(true, std::memory_order_release);
         presentExited.store(true, std::memory_order_release);
-        ready.store(false, std::memory_order_release);
+        initialized.store(false, std::memory_order_release);
         return false;
     }
     // On a pthread_create failure Action() never runs: hasExited would stay false and Shutdown()'s spin would wait
@@ -266,7 +269,7 @@ cVaapiDecoder::~cVaapiDecoder() noexcept {
     if (!Start()) { // decode thread
         esyslog("vaapivideo/decoder: failed to start decode thread");
         hasExited.store(true, std::memory_order_release);
-        ready.store(false, std::memory_order_release);
+        initialized.store(false, std::memory_order_release);
         stopping.store(true, std::memory_order_release);
         {
             const cMutexLock hl(&handoffMutex);
@@ -281,7 +284,9 @@ cVaapiDecoder::~cVaapiDecoder() noexcept {
     return true;
 }
 
-[[nodiscard]] auto cVaapiDecoder::IsReady() const noexcept -> bool { return ready.load(std::memory_order_acquire); }
+[[nodiscard]] auto cVaapiDecoder::IsInitialized() const noexcept -> bool {
+    return initialized.load(std::memory_order_acquire);
+}
 
 auto cVaapiDecoder::SetAudioProcessor(cAudioProcessor *audio) -> void {
     audioProcessor.store(audio, std::memory_order_release);
@@ -303,7 +308,7 @@ auto cVaapiDecoder::Shutdown() -> void {
     // hw_frames_ctx and VAAPI surfaces.
     const bool wasStopping = stopping.exchange(true, std::memory_order_acq_rel);
     // Close the public gate so a concurrent OpenCodecWithInfo() bails out (the feeds check stopping).
-    ready.store(false, std::memory_order_release);
+    initialized.store(false, std::memory_order_release);
     if (!wasStopping) {
         dsyslog("vaapivideo/decoder: shutting down");
     }
@@ -424,7 +429,7 @@ namespace {
     const cMutexLock decodeLock(&codecMutex);
     const cMutexLock parseLock(&parserMutex);
 
-    if (!ready.load(std::memory_order_acquire) || stopping.load(std::memory_order_acquire)) [[unlikely]] {
+    if (!initialized.load(std::memory_order_acquire) || stopping.load(std::memory_order_acquire)) [[unlikely]] {
         dsyslog("vaapivideo/decoder: not initialized or shutting down");
         return false;
     }
@@ -1744,6 +1749,14 @@ auto cVaapiDecoder::WakePresenter() noexcept -> void {
 
 namespace {
 
+/// The sequence-level headers an MPEG-2 AU opens with, as far as its display size goes.
+struct Mpeg2SequenceHeaders {
+    size_t extensionsEnd{0};      ///< Offset of the first start code after the sequence extension; 0 = none (MPEG-1)
+    unsigned width{0};            ///< Coded size, with the sequence extension's high bits
+    unsigned height{0};           ///< Coded height, likewise
+    bool displayExtension{false}; ///< A sequence_display_extension follows the sequence header
+};
+
 /// A sequence_display_extension giving the coded size as the display size, the default when there is none.
 [[nodiscard]] constexpr auto BuildMpeg2DisplayExtension(unsigned width, unsigned height) noexcept
     -> std::array<uint8_t, 9> {
@@ -1777,14 +1790,6 @@ namespace {
     }
     return ((au[header + 5] >> 3) & 0x07) == AV_PICTURE_TYPE_I;
 }
-
-/// The sequence-level headers an MPEG-2 AU opens with, as far as its display size goes.
-struct Mpeg2SequenceHeaders {
-    size_t extensionsEnd{0};      ///< Offset of the first start code after the sequence extension; 0 = none (MPEG-1)
-    unsigned width{0};            ///< Coded size, with the sequence extension's high bits
-    unsigned height{0};           ///< Coded height, likewise
-    bool displayExtension{false}; ///< A sequence_display_extension follows the sequence header
-};
 
 /// Scans @p au from its sequence header to the GOP or picture header; all zero when it has none.
 [[nodiscard]] auto ParseMpeg2SequenceHeaders(std::span<const uint8_t> au) noexcept -> Mpeg2SequenceHeaders {
@@ -2298,18 +2303,6 @@ auto cVaapiDecoder::FillMissingFramePts(AVFrame *frame) noexcept -> void {
     }
 }
 
-[[nodiscard]] auto cVaapiDecoder::PrepareDecodedFrame() noexcept -> int {
-    // A container field_order hint describes frames; it must not deinterlace a field.
-    fieldPictures = ShowFieldAsFrame(codecCtx->codec_id, decodedFrame.get());
-    if (fieldPictures) {
-        streamInterlaced = false;
-    }
-    const int pictureHeight = decodedFrame->height * (fieldPictures ? 2 : 1);
-    ApplyContainerColorHints(decodedFrame.get());
-    ApplyColorDefaults(decodedFrame.get(), pictureHeight);
-    return pictureHeight;
-}
-
 auto cVaapiDecoder::FlushCodecAndFrames() -> void {
     // The hwaccel reset is a VA call (hence vaDriverMutex). It drops the reference pictures, so the NOPTS label chain
     // restarts with the next stamped frame.
@@ -2430,6 +2423,18 @@ auto cVaapiDecoder::NoteStarvationTick(const AVPacket *pkt) noexcept -> void {
                 kf == 0 ? "no keyframe on the wire (upstream silent / off-air?)"
                         : "keyframe arrived but decoder is not producing output (HW decoder stall)");
     }
+}
+
+[[nodiscard]] auto cVaapiDecoder::PrepareDecodedFrame() noexcept -> int {
+    // A container field_order hint describes frames; it must not deinterlace a field.
+    fieldPictures = ShowFieldAsFrame(codecCtx->codec_id, decodedFrame.get());
+    if (fieldPictures) {
+        streamInterlaced = false;
+    }
+    const int pictureHeight = decodedFrame->height * (fieldPictures ? 2 : 1);
+    ApplyContainerColorHints(decodedFrame.get());
+    ApplyColorDefaults(decodedFrame.get(), pictureHeight);
+    return pictureHeight;
 }
 
 // ============================================================================

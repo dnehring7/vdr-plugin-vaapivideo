@@ -27,15 +27,14 @@
 // === CONSTANTS ===
 // ============================================================================
 
-/// DVB PTS clock: 90 ticks per ms. Equals VDR's PTSTICKS / 1000 (remux.h); a static_assert in audio.cpp pins the
-/// relationship. Kept literal here so config.h stays free of vdr/remux.h.
-inline constexpr int64_t PTS_TICKS_PER_MS = 90;
 /// Fallback aspect ratio for a zero display or mode height
 inline constexpr double CONFIG_DISPLAY_ASPECT_DEFAULT = 16.0 / 9.0;
 inline constexpr uint32_t CONFIG_DISPLAY_HEIGHT_DEFAULT = 1080;   ///< Output height without --resolution (px)
 inline constexpr uint32_t CONFIG_DISPLAY_REFRESH_DEFAULT_HZ = 50; ///< Output refresh without --resolution (Hz)
 inline constexpr uint32_t CONFIG_DISPLAY_WIDTH_DEFAULT = 1920;    ///< Output width without --resolution (px)
-// DISPLAY_PRERENDER_CAPACITY lives in display.cpp, its only user, beside the underrun threshold derived from it.
+/// DVB PTS clock: 90 ticks per ms. Equals VDR's PTSTICKS / 1000 (remux.h); a static_assert in audio.cpp pins the
+/// relationship. Kept literal here so config.h stays free of vdr/remux.h.
+inline constexpr int64_t PTS_TICKS_PER_MS = 90;
 
 // ============================================================================
 // === DISPLAY CONFIGURATION ===
@@ -118,6 +117,13 @@ inline constexpr int CONFIG_PCM_CHANNEL_MODE_COUNT = static_cast<int>(PcmChannel
     }
     return "?"; // unreachable; keeps -Wreturn-type quiet
 }
+
+// ============================================================================
+// === AUDIO LATENCY BOUNDS ===
+// ============================================================================
+
+inline constexpr int CONFIG_AUDIO_LATENCY_MIN_MS = -200; ///< Lower bound for PCM/passthrough latency compensation (ms)
+inline constexpr int CONFIG_AUDIO_LATENCY_MAX_MS = 200;  ///< Upper bound for PCM/passthrough latency compensation (ms)
 
 // ============================================================================
 // === HDR PASSTHROUGH MODE ===
@@ -494,30 +500,15 @@ inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::A
 // === ZOOM BOUNDS ===
 // ============================================================================
 
-inline constexpr int CONFIG_ZOOM_PRESET_COUNT = 5; ///< Editable zoom levels; cycling skips 0 and adds an Off stop
 inline constexpr int CONFIG_ZOOM_LEVEL_MIN = 0;   ///< Min zoom-in factor (tenths-of-%, 0 = disabled / skipped in cycle)
 inline constexpr int CONFIG_ZOOM_LEVEL_MAX = 499; ///< Max zoom-in factor (tenths-of-%, = +49.9% / 1.499x)
+inline constexpr int CONFIG_ZOOM_PRESET_COUNT = 5; ///< Editable zoom levels; cycling skips 0 and adds an Off stop
 
 // ============================================================================
 // === HYPERION ===
 // ============================================================================
 
-inline constexpr std::string_view CONFIG_HYPERION_PORT_DEFAULT = "19400"; ///< Port of a server given without one
-/// Longest "host[:port]" in bytes, terminator included: a 253-character DNS name, a colon and five digits.
-inline constexpr size_t CONFIG_HYPERION_SERVER_CAPACITY = 260;
-/// Hyperion.ng's FlatBuffers server on this host, at its default port.
-inline constexpr std::string_view CONFIG_HYPERION_SERVER_DEFAULT = "localhost:19400";
-
-/// A Hyperion server setting split for getaddrinfo(); both views point into the parsed text or the default port.
-struct HyperionServerAddress {
-    std::string_view host; ///< Host name, IPv4, or IPv6 without brackets (with a "%interface" scope if given)
-    std::string_view port; ///< Decimal port, 1-65535
-};
-
-/// Split and check "host[:port]", "[IPv6]:port" or a bare IPv6 address; nullopt when malformed. Setup page,
-/// setup.conf and connect share it, so they agree on what is valid.
-[[nodiscard]] auto ParseHyperionServer(std::string_view server) -> std::optional<HyperionServerAddress>;
-
+// --- Ambient light ---
 /// What the ambient light shows, picked on the remote (quick menu, SVDRP AMBI). Runtime only: VDR starts with the
 /// video.
 enum class AmbientMode : uint8_t {
@@ -535,6 +526,24 @@ struct AmbientSetting {
 /// "video", "off" or "effect <name>", untranslated, for the log and SVDRP.
 [[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string;
 
+// --- Server address ---
+inline constexpr std::string_view CONFIG_HYPERION_PORT_DEFAULT = "19400"; ///< Port of a server given without one
+/// Longest "host[:port]" in bytes, terminator included: a 253-character DNS name, a colon and five digits.
+inline constexpr size_t CONFIG_HYPERION_SERVER_CAPACITY = 260;
+/// Hyperion.ng's FlatBuffers server on this host, at its default port.
+inline constexpr std::string_view CONFIG_HYPERION_SERVER_DEFAULT = "localhost:19400";
+
+/// A Hyperion server setting split for getaddrinfo(); both views point into the parsed text or the default port.
+struct HyperionServerAddress {
+    std::string_view host; ///< Host name, IPv4, or IPv6 without brackets (with a "%interface" scope if given)
+    std::string_view port; ///< Decimal port, 1-65535
+};
+
+/// Split and check "host[:port]", "[IPv6]:port" or a bare IPv6 address; nullopt when malformed. Setup page,
+/// setup.conf and connect share it, so they agree on what is valid.
+[[nodiscard]] auto ParseHyperionServer(std::string_view server) -> std::optional<HyperionServerAddress>;
+
+// --- Client status ---
 /// What the Hyperion client is doing, for the setup page and SVDRP AMBI.
 enum class HyperionActivity : uint8_t {
     Inactive, ///< Hyperion switched off, or no client (detached)
@@ -544,15 +553,6 @@ enum class HyperionActivity : uint8_t {
     Off,      ///< Nothing picked: Hyperion's other sources have the LEDs
     Test,     ///< Sending a test pattern
     Failing,  ///< What is picked does not reach Hyperion; HyperionStatus::problem says why
-};
-
-/// The Hyperion client's report.
-struct HyperionStatus {
-    HyperionActivity activity{HyperionActivity::Inactive}; ///< What it does
-    std::string problem; ///< Why it fails, untranslated as in the log; empty unless HyperionActivity::Failing
-
-    /// Lets the client and the setup page publish and redraw only on a change.
-    [[nodiscard]] auto operator==(const HyperionStatus &) const -> bool = default;
 };
 
 /// English name of @p activity, marked for translation: SVDRP shows it as it is, the OSD tr()s it.
@@ -575,6 +575,15 @@ struct HyperionStatus {
     }
     return "?"; // unreachable; keeps -Wreturn-type quiet
 }
+
+/// The Hyperion client's report.
+struct HyperionStatus {
+    HyperionActivity activity{HyperionActivity::Inactive}; ///< What it does
+    std::string problem; ///< Why it fails, untranslated as in the log; empty unless HyperionActivity::Failing
+
+    /// Lets the client and the setup page publish and redraw only on a change.
+    [[nodiscard]] auto operator==(const HyperionStatus &) const -> bool = default;
+};
 
 // ============================================================================
 // === MEDIA BOOKMARKS ===
@@ -619,8 +628,7 @@ struct VaapiConfig {
     /// Diagnostic tracing (-t / --trace, SVDRP TRACE on|off); never persisted. Hot paths read it relaxed via
     /// IsTraceEnabled().
     std::atomic<bool> trace{false};
-    /// Active cycle stop (0=Off, 1..CONFIG_ZOOM_PRESET_COUNT=preset); transient, never persisted
-    std::atomic<int> zoomActive{0};
+    std::atomic<int> zoomActive{0}; ///< Active cycle stop (0=Off, 1..CONFIG_ZOOM_PRESET_COUNT=preset); never persisted
     /// Zoom-in factor per preset, in tenths-of-% (344 = +34.4%, the picture enlarged 1.344x); the decoder derives
     /// the equal per-side crop, and the kept region refills the screen (aspect preserved). 0 disables a level and
     /// skips it while cycling. Defaults fill the two common theatrical ratios on a 16:9 screen: 1 = 2.39:1 scope
@@ -630,9 +638,8 @@ struct VaapiConfig {
     // --- Hyperion and the ambient light ---
     /// Ambient light picked on the remote; never persisted. Locked access only, through GetAmbient() / SetAmbient().
     AmbientSetting ambient;
-    /// Bumped by every SetAmbient() that changes the pick, so the client acts on it at once.
-    std::atomic<uint32_t> ambientGeneration{0};
-    std::atomic<bool> hyperion{false}; ///< Send the video on screen to Hyperion (hyperion.h)
+    std::atomic<uint32_t> ambientGeneration{0}; ///< Bumped when SetAmbient() changes the pick: the client acts at once
+    std::atomic<bool> hyperion{false};          ///< Send the video on screen to Hyperion (hyperion.h)
     /// Hyperion's effect names as the client last read them, sorted. Locked access only, through
     /// GetHyperionEffects() / SetHyperionEffects().
     std::vector<std::string> hyperionEffects;
@@ -672,8 +679,7 @@ struct VaapiConfig {
     // --- Audio ---
     std::atomic<int> passthroughLatency{0}; ///< A/V offset (ms, signed) for IEC61937 passthrough; + delays audio
     std::atomic<PassthroughMode> passthroughMode{PassthroughMode::Auto}; ///< Re-read on every codec change
-    /// Decoded-PCM channel policy; re-read per decoded frame
-    std::atomic<PcmChannelMode> pcmChannelMode{PcmChannelMode::Auto};
+    std::atomic<PcmChannelMode> pcmChannelMode{PcmChannelMode::Auto};    ///< Decoded-PCM channel policy, read per frame
     std::atomic<int> pcmLatency{0}; ///< A/V offset (ms, signed) for PCM decode path; + delays audio
 
     // --- Access and setup.conf ---
@@ -692,19 +698,11 @@ struct VaapiConfig {
     /// Store @p server under the lock, empty for the default; a change bumps hyperionServerGeneration. False, and the
     /// setting kept, when ParseHyperionServer() refuses it.
     [[nodiscard]] auto SetHyperionServer(std::string_view server) -> bool;
-    /// Store the client's report; a change bumps hyperionStatusGeneration.
-    auto SetHyperionStatus(HyperionStatus status) -> void;
+    auto SetHyperionStatus(HyperionStatus status) -> void; ///< Store @p status; a change bumps hyperionStatusGeneration
     /// Called by VDR per setup.conf key. A key we own returns true even for a bad value, as false makes VDR log an
     /// unknown parameter; a bad value is logged here and leaves the target as it was.
     [[nodiscard]] auto SetupParse(const char *name, const char *value) -> bool;
 };
-
-// ============================================================================
-// === LATENCY BOUNDS ===
-// ============================================================================
-
-inline constexpr int CONFIG_AUDIO_LATENCY_MIN_MS = -200; ///< Lower bound for PCM/passthrough latency compensation (ms)
-inline constexpr int CONFIG_AUDIO_LATENCY_MAX_MS = 200;  ///< Upper bound for PCM/passthrough latency compensation (ms)
 
 // ============================================================================
 // === GLOBAL INSTANCE ===

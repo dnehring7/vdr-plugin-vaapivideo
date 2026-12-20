@@ -135,7 +135,7 @@ constexpr uint64_t DEVICE_EOS_DRAIN_REPORTED = std::numeric_limits<uint64_t>::ma
 #endif
 /// Decoded-reserve depth that backpressures the mediaplayer demux, only while the audio clock is NOPTS.
 /// With audio, the audio high-water covers that window; for video-only streams this is the sole gate against
-/// a demuxer reading at file speed. Once the clock anchors, IsMediaPlayerBackpressured() drops it: a video
+/// a demuxer reading at file speed. Once the clock anchors, IsMediaplayerBackpressured() drops it: a video
 /// gate on the single demux cursor would starve the audio queue. 3/4 of the reserve cap, so it engages before
 /// the drop-oldest runaway guard (which would never throttle the demuxer).
 constexpr size_t DEVICE_MEDIAPLAYER_BACKPRESSURE_FRAMES = (DECODER_RESERVE_CAPACITY * 3) / 4;
@@ -159,16 +159,6 @@ constexpr int DEVICE_RADIO_SPLASH_POLL_MS = 2000;
 /// (latency, not correctness).
 constexpr int VDR_PES_CHUNK_BYTES = 0xFFF0 + 6;
 
-// --- Stream-start trace milestones (cVaapiDevice::startTrace; see StreamStartTrace in common.h) ---
-constexpr uint32_t TRACE_AUDIO_PES = 1U << 0;   ///< First audio PES reached PlayAudio()
-constexpr uint32_t TRACE_AUDIO_CODEC = 1U << 1; ///< Audio codec confirmed and opened
-constexpr uint32_t TRACE_VIDEO_PES = 1U << 2;   ///< First video PES reached PlayVideo()
-constexpr uint32_t TRACE_VIDEO_KEY = 1U << 3;   ///< First keyframe PES (the first one the codec detector accepts)
-constexpr uint32_t TRACE_VIDEO_CODEC = 1U << 4; ///< Video codec opened; the decoder takes over from here
-/// All of the above: the milestones a switch arms.
-constexpr uint32_t TRACE_DEVICE_ALL =
-    TRACE_AUDIO_PES | TRACE_AUDIO_CODEC | TRACE_VIDEO_PES | TRACE_VIDEO_KEY | TRACE_VIDEO_CODEC;
-
 // --- Runtime display-mode switching (stability / rate-limit / matcher tolerances) ---
 /// Tier-A rate tolerance (0.02%): rounding noise only. Keeps 59.94 and 60 distinct.
 constexpr uint32_t DEVICE_DISPLAY_MODE_EXACT_TOLERANCE_PPM = 200;
@@ -186,6 +176,16 @@ constexpr uint32_t DEVICE_DISPLAY_MODE_RATE_MULTIPLE_MAX = 8; ///< Highest k con
 /// faster than this while the tuner settles, so only the one the viewer landed on gets through.
 constexpr uint64_t DEVICE_DISPLAY_MODE_STABLE_MS = 1500;
 
+// --- Stream-start trace milestones (cVaapiDevice::startTrace; see StreamStartTrace in common.h) ---
+constexpr uint32_t TRACE_AUDIO_PES = 1U << 0;   ///< First audio PES reached PlayAudio()
+constexpr uint32_t TRACE_AUDIO_CODEC = 1U << 1; ///< Audio codec confirmed and opened
+constexpr uint32_t TRACE_VIDEO_PES = 1U << 2;   ///< First video PES reached PlayVideo()
+constexpr uint32_t TRACE_VIDEO_KEY = 1U << 3;   ///< First keyframe PES (the first one the codec detector accepts)
+constexpr uint32_t TRACE_VIDEO_CODEC = 1U << 4; ///< Video codec opened; the decoder takes over from here
+/// All of the above: the milestones a switch arms.
+constexpr uint32_t TRACE_DEVICE_ALL =
+    TRACE_AUDIO_PES | TRACE_AUDIO_CODEC | TRACE_VIDEO_PES | TRACE_VIDEO_KEY | TRACE_VIDEO_CODEC;
+
 } // namespace
 
 // ============================================================================
@@ -193,17 +193,6 @@ constexpr uint64_t DEVICE_DISPLAY_MODE_STABLE_MS = 1500;
 // ============================================================================
 
 namespace {
-
-/// Relative difference between two rates, in parts per million: fine enough for the exact tier (200 ppm)
-/// to keep 59.94 and 60 apart.
-[[nodiscard]] auto RateErrorPpm(uint32_t actualMilliHz, uint32_t targetMilliHz) noexcept -> uint32_t {
-    if (targetMilliHz == 0) [[unlikely]] {
-        return UINT32_MAX;
-    }
-    const uint64_t delta =
-        actualMilliHz > targetMilliHz ? actualMilliHz - targetMilliHz : targetMilliHz - actualMilliHz;
-    return static_cast<uint32_t>(std::min<uint64_t>(delta * 1000000ULL / targetMilliHz, UINT32_MAX));
-}
 
 /// Timing identity, stricter than IsSameOutputMode(): a CEA and a DMT 1080p60 look alike but are
 /// different rasters. Compares every programmed field (equal totals can still split into a different
@@ -214,6 +203,17 @@ namespace {
            a.hsync_end == b.hsync_end && a.htotal == b.htotal && a.hskew == b.hskew && a.vdisplay == b.vdisplay &&
            a.vsync_start == b.vsync_start && a.vsync_end == b.vsync_end && a.vtotal == b.vtotal && a.vscan == b.vscan &&
            (a.flags & ~ignoredFlags) == (b.flags & ~ignoredFlags);
+}
+
+/// Relative difference between two rates, in parts per million: fine enough for the exact tier (200 ppm)
+/// to keep 59.94 and 60 apart.
+[[nodiscard]] auto RateErrorPpm(uint32_t actualMilliHz, uint32_t targetMilliHz) noexcept -> uint32_t {
+    if (targetMilliHz == 0) [[unlikely]] {
+        return UINT32_MAX;
+    }
+    const uint64_t delta =
+        actualMilliHz > targetMilliHz ? actualMilliHz - targetMilliHz : targetMilliHz - actualMilliHz;
+    return static_cast<uint32_t>(std::min<uint64_t>(delta * 1000000ULL / targetMilliHz, UINT32_MAX));
 }
 
 /// Refresh stage, restricted to candidates already at the target resolution.
@@ -490,7 +490,7 @@ namespace {
 }
 
 // ============================================================================
-// === DRM DEVICES CLASS ===
+// === DRM DEVICES ===
 // ============================================================================
 
 DrmDevices::~DrmDevices() noexcept {
@@ -534,7 +534,7 @@ DrmDevices::~DrmDevices() noexcept {
 [[nodiscard]] auto DrmDevices::HasDevices() const noexcept -> bool { return !deviceList.empty(); }
 
 // ============================================================================
-// === VAAPI DEVICE CLASS ===
+// === VAAPI DEVICE ===
 // ============================================================================
 
 namespace {
@@ -1098,7 +1098,7 @@ constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
 [[nodiscard]] auto cVaapiDevice::HasDecoder() const -> bool {
     // IsHardwareReady() first: its acquire makes the `decoder` read safe against an attach published on
     // another thread (VDR and GetVideoSize() poll this from the main thread).
-    return IsHardwareReady() && decoder && decoder->IsReady();
+    return IsHardwareReady() && decoder && decoder->IsInitialized();
 }
 
 [[nodiscard]] auto cVaapiDevice::HasIBPTrickSpeed() -> bool {
@@ -1359,12 +1359,6 @@ constexpr int DEVICE_VT_SWITCH_TIMEOUT_MS = 1500;
 std::atomic<bool> capWarned{false};  ///< VT_ACTIVATE denial logged at INFO once; repeats go to debug
 std::atomic<bool> noVtHinted{false}; ///< "stdin is not a VT" logged once
 
-/// The foreground VT, or -1 when it cannot be queried.
-[[nodiscard]] auto GetActiveVt() -> int {
-    vt_stat state{};
-    return ioctl(STDIN_FILENO, VT_GETSTATE, &state) == 0 ? static_cast<int>(state.v_active) : -1;
-}
-
 /// VDR's own VT (the tty on stdin), or 0 when stdin is not a VT.
 [[nodiscard]] auto GetOwnVt() -> int {
     // /dev/ttyN is major 4, minor N (1..63); minor 0 is the current-VT alias.
@@ -1374,6 +1368,12 @@ std::atomic<bool> noVtHinted{false}; ///< "stdin is not a VT" logged once
     }
     const auto vt = static_cast<int>(minor(st.st_rdev));
     return (vt >= 1 && vt <= 63) ? vt : 0;
+}
+
+/// The foreground VT, or -1 when it cannot be queried.
+[[nodiscard]] auto GetActiveVt() -> int {
+    vt_stat state{};
+    return ioctl(STDIN_FILENO, VT_GETSTATE, &state) == 0 ? static_cast<int>(state.v_active) : -1;
 }
 
 /// Bring @p vt to the foreground and wait, bounded, until it is; false when denied or timed out.
@@ -1498,11 +1498,6 @@ auto cVaapiDevice::Detach() -> bool {
     return vtYielded;
 }
 
-[[nodiscard]] auto cVaapiDevice::GetFirstPicture() const noexcept -> uint64_t {
-    // Without a picture to come a consumer must not wait for one. No decoder check: none is open mid-zap.
-    return IsHardwareReady() && IsPrimaryDevice(/*CheckDecoder=*/false) ? cVaapiDisplay::GetFirstPicture() : 0;
-}
-
 [[nodiscard]] auto cVaapiDevice::Initialize(std::string_view drmDevicePath, std::string_view audioDevicePath,
                                             std::string_view connectorNameFilter, bool deferred) -> bool {
     // Once per device lifetime; later attach cycles reuse the latched arguments.
@@ -1529,15 +1524,27 @@ auto cVaapiDevice::Detach() -> bool {
     return AttachHardware();
 }
 
+auto cVaapiDevice::MarkStartupComplete() noexcept -> void { startupComplete.store(true, std::memory_order_release); }
+
+// ============================================================================
+// === PLUGIN SERVICES ===
+// ============================================================================
+
+[[nodiscard]] auto cVaapiDevice::GetFirstPicture() const noexcept -> uint64_t {
+    // Without a picture to come a consumer must not wait for one. No decoder check: none is open mid-zap.
+    return IsHardwareReady() && IsPrimaryDevice(/*CheckDecoder=*/false) ? cVaapiDisplay::GetFirstPicture() : 0;
+}
+
 namespace {
 
 /// zapcache's "ZapCache-v1.0" service. Its Service() writes all five members, so all are declared; two are used.
 struct ZapCacheService {
-    bool (*spliceArmed)();
+    bool (*spliceArmed)(); ///< True while a switch may start with buffered packets; cheap enough per TS packet
+    /// Plays the packets buffered since the last I-frame through @p play before @p data, the new channel's first.
     int (*splice)(const uchar *data, int startThresholdMs, int (*play)(void *, const uchar *, int), void *context);
-    void (*reportSwitchEvent)(int event);
-    void (*reportFrameCorrection)(int dropped, int repeated);
-    void (*setOutputAvailable)(bool available);
+    void (*reportSwitchEvent)(int event);                     ///< Unused: switch timing for zapcache's statistics
+    void (*reportFrameCorrection)(int dropped, int repeated); ///< Unused: A/V-sync corrections for its statistics
+    void (*setOutputAvailable)(bool available);               ///< Unused: lets zapcache release its tuners
 };
 
 } // namespace
@@ -1551,8 +1558,6 @@ auto cVaapiDevice::LookupZapCache() -> void {
         isyslog("vaapivideo/device: zapcache found -- live channel switches start with its buffered packets");
     }
 }
-
-auto cVaapiDevice::MarkStartupComplete() noexcept -> void { startupComplete.store(true, std::memory_order_release); }
 
 // ============================================================================
 // === ZOOM AND VIDEO FILTERS ===
@@ -1725,7 +1730,7 @@ namespace {
             return vaapiConfig.modeSwitchLiveTv.load(std::memory_order_relaxed);
         case PlaybackSource::Replay:
             return vaapiConfig.modeSwitchReplay.load(std::memory_order_relaxed);
-        case PlaybackSource::MediaPlayer:
+        case PlaybackSource::Mediaplayer:
             return vaapiConfig.modeSwitchMediaplayer.load(std::memory_order_relaxed);
     }
     return false;
@@ -1855,10 +1860,10 @@ auto cVaapiDevice::EvaluateDisplayMode(const StreamModeRequest &request, Playbac
 }
 
 [[nodiscard]] auto cVaapiDevice::GetCurrentPlaybackSource() const noexcept -> PlaybackSource {
-    // mediaPlayerAudioActive spans an open mediaplayer entry; liveMode is latched from Transferring() on the
+    // mediaplayerAudioActive spans an open mediaplayer entry; liveMode is latched from Transferring() on the
     // first PES. Anything else is cDvbPlayer replay.
-    if (mediaPlayerAudioActive.load(std::memory_order_acquire)) {
-        return PlaybackSource::MediaPlayer;
+    if (mediaplayerAudioActive.load(std::memory_order_acquire)) {
+        return PlaybackSource::Mediaplayer;
     }
     return liveMode.load(std::memory_order_relaxed) ? PlaybackSource::LiveTv : PlaybackSource::Replay;
 }
@@ -1959,12 +1964,12 @@ auto cVaapiDevice::ResetDisplayModeToDefault() -> void {
 // === MEDIAPLAYER FEED SURFACE ===
 // ============================================================================
 
-auto cVaapiDevice::ClearForMediaPlayer() -> void {
+auto cVaapiDevice::ClearForMediaplayer() -> void {
     // The next frame rebuilds the filter chain with the new entry's parameters; codec contexts stay open.
     // Leaving mediaplayer mode re-enables HandleAudioTrackChange(). A held still stays on screen until the next
     // entry's first picture replaces it, but is no longer repainted.
     ClearStill();
-    mediaPlayerAudioActive.store(false, std::memory_order_release);
+    mediaplayerAudioActive.store(false, std::memory_order_release);
     if (display) [[likely]] {
         display->BeginStreamSwitch();
     }
@@ -1980,7 +1985,7 @@ auto cVaapiDevice::ClearForMediaPlayer() -> void {
 }
 
 auto cVaapiDevice::FlushForSeek() -> void {
-    // As ClearForMediaPlayer() but keeps the filter graph (unless it holds an fps filter): parameters do not
+    // As ClearForMediaplayer() but keeps the filter graph (unless it holds an fps filter): parameters do not
     // change across a seek inside one file, so the ~100 ms rebuild would be pure overhead.
     if (display) [[likely]] {
         display->BeginStreamSwitch();
@@ -2026,7 +2031,7 @@ auto cVaapiDevice::FlushForSeek() -> void {
     return depth;
 }
 
-[[nodiscard]] auto cVaapiDevice::IsMediaPlayerBackpressured() const noexcept -> bool {
+[[nodiscard]] auto cVaapiDevice::IsMediaplayerBackpressured() const noexcept -> bool {
     const bool videoFull = decoder && decoder->IsQueueFull();
     // Gates both the audio high-water and the reanchor escape: a video-only stream's audio queue reads empty
     // forever, which would keep the escape open and let the decoder overrun the reserve cap at startup.
@@ -2053,7 +2058,7 @@ auto cVaapiDevice::FlushForSeek() -> void {
     return videoFull || audioHighwater || jitterFull;
 }
 
-[[nodiscard]] auto cVaapiDevice::IsMediaPlayerTrickReady() const noexcept -> bool {
+[[nodiscard]] auto cVaapiDevice::IsMediaplayerTrickReady() const noexcept -> bool {
     if (!IsHardwareReady() || !decoder) [[unlikely]] {
         return false;
     }
@@ -2063,7 +2068,7 @@ auto cVaapiDevice::FlushForSeek() -> void {
     return decoder->IsReadyForNextTrickFrame() && decoder->GetQueueSize() < DECODER_TRICK_QUEUE_CAPACITY;
 }
 
-[[nodiscard]] auto cVaapiDevice::OpenForMediaPlayer(const VideoStreamInfo &video, const AudioStreamInfo &audio)
+[[nodiscard]] auto cVaapiDevice::OpenForMediaplayer(const VideoStreamInfo &video, const AudioStreamInfo &audio)
     -> bool {
     if (!IsHardwareReady()) [[unlikely]] {
         esyslog("vaapivideo/device: cannot open the media stream -- hardware not attached");
@@ -2118,7 +2123,7 @@ auto cVaapiDevice::FlushForSeek() -> void {
     decoder->NotifyAudioChange();
 
     // Track switches go through cVaapiPlayer::SetAudioTrack; HandleAudioTrackChange() stands down.
-    mediaPlayerAudioActive.store(true, std::memory_order_release);
+    mediaplayerAudioActive.store(true, std::memory_order_release);
 
     dsyslog("vaapivideo/device: mediaplayer open -- video=%s%s audio=%s",
             hasVideo ? avcodec_get_name(video.codecId) : "none", Stereo3dLabel(video.stereo3d),
@@ -2126,7 +2131,7 @@ auto cVaapiDevice::FlushForSeek() -> void {
     return true;
 }
 
-[[nodiscard]] auto cVaapiDevice::ReopenMediaPlayerAudio(const AudioStreamInfo &audio) -> bool {
+[[nodiscard]] auto cVaapiDevice::ReopenMediaplayerAudio(const AudioStreamInfo &audio) -> bool {
     if (!IsHardwareReady()) [[unlikely]] {
         esyslog("vaapivideo/device: cannot reopen the media audio -- hardware not attached");
         return false;
@@ -2222,7 +2227,7 @@ auto cVaapiDevice::RequestEosDrain() -> void {
 // ============================================================================
 
 [[nodiscard]] auto cVaapiDevice::CanReplay() const -> bool {
-    return (initState.load(std::memory_order_acquire) == 2) && decoder && decoder->IsReady();
+    return (initState.load(std::memory_order_acquire) == 2) && decoder && decoder->IsInitialized();
 }
 
 #if APIVERSNUM >= 30014
@@ -2590,7 +2595,7 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
         return Length;
     }
 
-    if (!decoder || !decoder->IsReady()) [[unlikely]] {
+    if (!decoder || !decoder->IsInitialized()) [[unlikely]] {
         return Length;
     }
 
@@ -3152,8 +3157,8 @@ auto cVaapiDevice::DetachHardware() -> void {
 
     // VAAPI needs the render node; drmGetDevice2() resolves the one matching the open card node.
     ::drmDevicePtr rawDevInfo = nullptr;
-    if (drmGetDevice2(drmFd, 0, &rawDevInfo) != 0 || !rawDevInfo) [[unlikely]] {
-        esyslog("vaapivideo/device: drmGetDevice2 failed");
+    if (const int ret = drmGetDevice2(drmFd, 0, &rawDevInfo); ret != 0 || !rawDevInfo) [[unlikely]] {
+        esyslog("vaapivideo/device: drmGetDevice2 failed: %s", std::strerror(-ret));
         close(drmFd);
         drmFd = -1;
         return false;
@@ -3169,7 +3174,7 @@ auto cVaapiDevice::DetachHardware() -> void {
     }
 
     const std::string renderNode = devInfo->nodes[DRM_NODE_RENDER];
-    dsyslog("vaapivideo/device: render node %s (primary %s)", renderNode.c_str(), drmPath.c_str());
+    dsyslog("vaapivideo/device: render node '%s' (primary '%s')", renderNode.c_str(), drmPath.c_str());
 
     AVBufferRef *hwDevice = nullptr;
     const int ret = av_hwdevice_ctx_create(&hwDevice, AV_HWDEVICE_TYPE_VAAPI, renderNode.c_str(), nullptr, 0);
@@ -3232,6 +3237,23 @@ struct CloseFile {
     auto operator()(std::FILE *file) const noexcept -> void { (void)std::fclose(file); }
 };
 
+/// Property id of @p name on DRM object @p objectId, or 0 when the object has no such property.
+[[nodiscard]] auto FindDrmPropertyId(int fd, uint32_t objectId, uint32_t objectType, std::string_view name)
+    -> uint32_t {
+    const std::unique_ptr<drmModeObjectProperties, FreeDrmObjectProperties> props{
+        drmModeObjectGetProperties(fd, objectId, objectType)};
+    if (!props) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        const std::unique_ptr<drmModePropertyRes, FreeDrmProperty> prop{drmModeGetProperty(fd, props->props[i])};
+        if (prop && name == prop->name) {
+            return prop->prop_id;
+        }
+    }
+    return 0;
+}
+
 /// First line of a sysfs attribute, without the newline; empty when it cannot be read.
 [[nodiscard]] auto ReadSysfsLine(const std::string &path) -> std::string {
     const std::unique_ptr<std::FILE, CloseFile> file{std::fopen(path.c_str(), "re")};
@@ -3253,23 +3275,6 @@ struct CloseFile {
 /// none (no runtime PM, or not a device-backed card).
 [[nodiscard]] auto ReadCardPowerState(int card) -> std::string {
     return ReadSysfsLine(std::format("/sys/class/sound/card{}/device/power/runtime_status", card));
-}
-
-/// Property id of @p name on DRM object @p objectId, or 0 when the object has no such property.
-[[nodiscard]] auto FindDrmPropertyId(int fd, uint32_t objectId, uint32_t objectType, std::string_view name)
-    -> uint32_t {
-    const std::unique_ptr<drmModeObjectProperties, FreeDrmObjectProperties> props{
-        drmModeObjectGetProperties(fd, objectId, objectType)};
-    if (!props) {
-        return 0;
-    }
-    for (uint32_t i = 0; i < props->count_props; ++i) {
-        const std::unique_ptr<drmModePropertyRes, FreeDrmProperty> prop{drmModeGetProperty(fd, props->props[i])};
-        if (prop && name == prop->name) {
-            return prop->prop_id;
-        }
-    }
-    return 0;
 }
 
 } // namespace
@@ -3334,13 +3339,13 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
 
     std::unique_ptr<drmModeRes, FreeDrmResources> resources{drmModeGetResources(drmFd)};
     if (!resources) [[unlikely]] {
-        esyslog("vaapivideo/device: drmModeGetResources failed");
+        esyslog("vaapivideo/device: drmModeGetResources failed: %s", std::strerror(errno));
         return false;
     }
 
     // Existence check only (the display queries planes itself): fail fast without plane resources.
     if (!std::unique_ptr<drmModePlaneRes, FreeDrmPlaneResources>{drmModeGetPlaneResources(drmFd)}) [[unlikely]] {
-        esyslog("vaapivideo/device: drmModeGetPlaneResources failed");
+        esyslog("vaapivideo/device: drmModeGetPlaneResources failed: %s", std::strerror(errno));
         return false;
     }
 
@@ -3400,7 +3405,7 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
     const char *typeName = drmModeGetConnectorTypeName(connector->connector_type);
     const auto name = std::format("{}-{}", typeName ? typeName : "Unknown", connector->connector_type_id);
     if (!connectorName.empty() && name != connectorName) {
-        dsyslog("vaapivideo/device: skipping connector %s (want %s)", name.c_str(), connectorName.c_str());
+        dsyslog("vaapivideo/device: skipping connector '%s' (want '%s')", name.c_str(), connectorName.c_str());
         return false;
     }
 
@@ -3594,7 +3599,7 @@ auto cVaapiDevice::HandleAudioTrackChange(const char *reason, bool enteringDolby
     // replay track switch bypasses them; Clear() resets the codec for it.
 
     // In mediaplayer mode cVaapiPlayer::SetAudioTrack owns audio; this PES reset would only fight it.
-    if (mediaPlayerAudioActive.load(std::memory_order_acquire)) {
+    if (mediaplayerAudioActive.load(std::memory_order_acquire)) {
         dsyslog("vaapivideo/device: %s ignored -- the mediaplayer drives its own audio", reason);
         return;
     }
@@ -3718,7 +3723,7 @@ auto cVaapiDevice::ResetAudioCodecState() -> void {
 
 [[nodiscard]] auto cVaapiDevice::ToPesDomain(int64_t pts) const noexcept -> int64_t {
     // The mediaplayer's timeline is rebased and never wraps: masking would only break a file past 26.5 h.
-    if (pts == AV_NOPTS_VALUE || mediaPlayerAudioActive.load(std::memory_order_acquire)) {
+    if (pts == AV_NOPTS_VALUE || mediaplayerAudioActive.load(std::memory_order_acquire)) {
         return pts;
     }
     return pts & MAX33BIT;
@@ -3828,7 +3833,7 @@ constexpr uint64_t DEVICE_STILL_GENERATION_DIRTY = UINT64_MAX;
 constexpr int DEVICE_STILL_PAINT_ATTEMPT_LIMIT = 3;
 
 /// Bake horizontally centered caption text into the NV12 luma plane; chroma stays neutral, so glyphs render gray.
-/// '\n' splits lines; the block starts at row @p top, or is centered vertically when @p top < 0. Safe off the
+/// `'\n'` splits lines; the block starts at row @p top, or is centered vertically when @p top < 0. Safe off the
 /// main thread: cFont::CreateFont() gives a font with its own FreeType state, so never cache or share one. Writes
 /// only data[0].
 auto DrawCenteredLuma(const AVFrame *nv12, std::string_view text, int top = -1) -> void {
@@ -4161,23 +4166,6 @@ auto cVaapiDevice::ClearStill() -> void {
     stillCaption.clear();
 }
 
-auto cVaapiDevice::PresentStill(std::shared_ptr<const StillImage> image, std::string caption) -> bool {
-    const cMutexLock lock(&stillMutex);
-    stillImage = std::move(image);
-    stillCaption = std::move(caption);
-    stillPaintAttempts = 0;
-    stillHeld.store(true, std::memory_order_release);
-    return PaintHeldStillLocked();
-}
-
-auto cVaapiDevice::RepaintHeldStill() -> void {
-    const cMutexLock lock(&stillMutex);
-    if (stillHeld.load(std::memory_order_acquire)) {
-        stillPaintAttempts = 0;
-        stillGeneration.store(DEVICE_STILL_GENERATION_DIRTY, std::memory_order_release);
-    }
-}
-
 [[nodiscard]] auto cVaapiDevice::IsHdrStillOutputAllowed(StreamHdrKind kind) const noexcept -> bool {
     // The decoder's gate (cVaapiDecoder::ShouldUseHdrPassthrough) minus its VPP requirement: a still is uploaded as
     // P010, the VPP never sees it.
@@ -4262,6 +4250,23 @@ auto cVaapiDevice::PollHeldStill() -> void {
         videoCodecId.load(std::memory_order_relaxed) == AV_CODEC_ID_NONE &&
         radioSplashGeneration.load(std::memory_order_relaxed) != generation) [[unlikely]] {
         RefreshRadioSplash(/*force=*/true);
+    }
+}
+
+auto cVaapiDevice::PresentStill(std::shared_ptr<const StillImage> image, std::string caption) -> bool {
+    const cMutexLock lock(&stillMutex);
+    stillImage = std::move(image);
+    stillCaption = std::move(caption);
+    stillPaintAttempts = 0;
+    stillHeld.store(true, std::memory_order_release);
+    return PaintHeldStillLocked();
+}
+
+auto cVaapiDevice::RepaintHeldStill() -> void {
+    const cMutexLock lock(&stillMutex);
+    if (stillHeld.load(std::memory_order_acquire)) {
+        stillPaintAttempts = 0;
+        stillGeneration.store(DEVICE_STILL_GENERATION_DIRTY, std::memory_order_release);
     }
 }
 

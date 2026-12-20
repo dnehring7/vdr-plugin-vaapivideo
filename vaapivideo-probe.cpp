@@ -150,6 +150,13 @@ constexpr auto PROBE_DECODE_PROFILES = std::to_array<DecodeProbe>({
     {.profile = VAProfileVVCMain10, .rtFormat = VA_RT_FORMAT_YUV420_10, .name = "VVC / H.266 Main 10"},
 });
 
+/// Decode prerequisites of the conversion report, collected by ProbeDecodeProfiles.
+struct DecodeSupport {
+    bool mpeg2{};    ///< MPEG-2 decodes (the BT.601 SD path)
+    bool eightBit{}; ///< Some plugin codec decodes 8-bit 4:2:0
+    bool tenBit{};   ///< Some plugin codec decodes 10-bit 4:2:0
+};
+
 /// Report label for a VA_RT_FORMAT surface class.
 [[nodiscard]] auto RtFormatLabel(unsigned int rtFormat) -> const char * {
     switch (rtFormat) {
@@ -162,6 +169,13 @@ constexpr auto PROBE_DECODE_PROFILES = std::to_array<DecodeProbe>({
         default:
             return "?";
     }
+}
+
+/// Fixed-width "Name  (N-bit 4:2:0)" label for one probe row, in a reused buffer: valid until the next call.
+[[nodiscard]] auto FormatProbeLabel(const DecodeProbe &row) -> const char * {
+    static thread_local std::array<char, 64> buf{};
+    (void)std::snprintf(buf.data(), buf.size(), "%-29s (%s)", row.name, RtFormatLabel(row.rtFormat));
+    return buf.data();
 }
 
 /// True if the driver offers full hardware decode (the VLD entrypoint) for @p profile.
@@ -183,20 +197,6 @@ constexpr auto PROBE_DECODE_PROFILES = std::to_array<DecodeProbe>({
     const std::span<const VAEntrypoint> valid{entrypoints.data(), validCount};
     return std::ranges::find(valid, VAEntrypointVLD) != valid.end();
 }
-
-/// Fixed-width "Name  (N-bit 4:2:0)" label for one probe row, in a reused buffer: valid until the next call.
-[[nodiscard]] auto FormatProbeLabel(const DecodeProbe &row) -> const char * {
-    static thread_local std::array<char, 64> buf{};
-    (void)std::snprintf(buf.data(), buf.size(), "%-29s (%s)", row.name, RtFormatLabel(row.rtFormat));
-    return buf.data();
-}
-
-/// Decode prerequisites of the conversion report, collected by ProbeDecodeProfiles.
-struct DecodeSupport {
-    bool mpeg2{};    ///< MPEG-2 decodes (the BT.601 SD path)
-    bool eightBit{}; ///< Some plugin codec decodes 8-bit 4:2:0
-    bool tenBit{};   ///< Some plugin codec decodes 10-bit 4:2:0
-};
 
 /// Print the decode matrix (PROBE_DECODE_PROFILES) and return what the conversion report needs.
 [[nodiscard]] auto ProbeDecodeProfiles(VADisplay display) -> DecodeSupport {
@@ -581,6 +581,45 @@ auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
     return std::make_pair(value, ptr);
 }
 
+/// Marketing name for a PCI vendor:device pair from the system pci.ids database (the source lspci uses), such as
+/// 1002:1681 -> "Rembrandt [Radeon 680M]". Empty if the file or the entry is absent. Layout: vendor lines start in
+/// column 0, device lines are indented one tab, both "<hex-id>  <name>"; entries are sorted by id.
+[[nodiscard]] auto LookupPciDeviceName(uint16_t vendorId, uint16_t deviceId) -> std::string {
+    static constexpr std::array<const char *, 3> kPciIdsPaths{"/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids",
+                                                              "/usr/share/pci.ids"};
+
+    for (const char *path : kPciIdsPaths) {
+        std::ifstream file(path);
+        if (!file) {
+            continue;
+        }
+        bool inVendor = false;
+        std::string line;
+        while (std::getline(file, line)) {
+            if (line.empty() || line.starts_with('#')) {
+                continue;
+            }
+            const char *const base = line.c_str();
+            const char *const end = base + line.size();
+            if (!line.starts_with('\t')) { // vendor (or class) line
+                if (inVendor) {
+                    break; // sorted file: left our vendor's block without a match -- try the next database
+                }
+                const auto parsed = ParseHexPrefix(base, end);
+                inVendor = parsed && parsed->first == vendorId;
+            } else if (inVendor && !line.starts_with("\t\t")) { // device line (single tab)
+                const auto parsed = ParseHexPrefix(base + 1, end);
+                if (parsed && parsed->first == deviceId) {
+                    const auto namePos = line.find_first_not_of(" \t", static_cast<size_t>(parsed->second - base));
+                    return namePos == std::string::npos ? std::string{} : line.substr(namePos);
+                }
+            }
+        }
+        // No match in this database; it may be stale or partial, so fall through to the next path.
+    }
+    return {};
+}
+
 /// Friendly vendor name for the common GPU PCI vendor IDs.
 [[nodiscard]] auto PciVendorName(uint16_t vendorId) -> const char * {
     switch (vendorId) {
@@ -673,45 +712,6 @@ auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
     const std::string nodePath{dev.nodes[DRM_NODE_PRIMARY]};
     const size_t slashPos = nodePath.find_last_of('/');
     return "/sys/class/drm/" + nodePath.substr(slashPos == std::string::npos ? 0 : slashPos + 1);
-}
-
-/// Marketing name for a PCI vendor:device pair from the system pci.ids database (the source lspci uses), such as
-/// 1002:1681 -> "Rembrandt [Radeon 680M]". Empty if the file or the entry is absent. Layout: vendor lines start in
-/// column 0, device lines are indented one tab, both "<hex-id>  <name>"; entries are sorted by id.
-[[nodiscard]] auto LookupPciDeviceName(uint16_t vendorId, uint16_t deviceId) -> std::string {
-    static constexpr std::array<const char *, 3> kPciIdsPaths{"/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids",
-                                                              "/usr/share/pci.ids"};
-
-    for (const char *path : kPciIdsPaths) {
-        std::ifstream file(path);
-        if (!file) {
-            continue;
-        }
-        bool inVendor = false;
-        std::string line;
-        while (std::getline(file, line)) {
-            if (line.empty() || line.starts_with('#')) {
-                continue;
-            }
-            const char *const base = line.c_str();
-            const char *const end = base + line.size();
-            if (!line.starts_with('\t')) { // vendor (or class) line
-                if (inVendor) {
-                    break; // sorted file: left our vendor's block without a match -- try the next database
-                }
-                const auto parsed = ParseHexPrefix(base, end);
-                inVendor = parsed && parsed->first == vendorId;
-            } else if (inVendor && !line.starts_with("\t\t")) { // device line (single tab)
-                const auto parsed = ParseHexPrefix(base + 1, end);
-                if (parsed && parsed->first == deviceId) {
-                    const auto namePos = line.find_first_not_of(" \t", static_cast<size_t>(parsed->second - base));
-                    return namePos == std::string::npos ? std::string{} : line.substr(namePos);
-                }
-            }
-        }
-        // No match in this database; it may be stale or partial, so fall through to the next path.
-    }
-    return {};
 }
 
 /// Print the PCI identity, execution-unit topology and GPU clock range. PCI fields come from libdrm and work on any
@@ -970,6 +970,25 @@ struct PropEntry {
 // === SINK EDID ===
 // ============================================================================
 
+constexpr size_t EDID_BLOCK_BYTES = 128;            ///< One EDID block
+constexpr size_t EDID_CHECKSUM_OFFSET = 127;        ///< Last byte of every block: its checksum
+constexpr size_t EDID_EXTENSION_COUNT_OFFSET = 126; ///< Base-block byte: number of extension blocks
+constexpr uint32_t CEA_TMDS_STEP_KHZ = 5000;        ///< Unit of every Max_TMDS field (HDMI VSDB, HF-VSDB, HF-SCDB)
+
+/// HDMI 2.1 sec.10.3.2 Max_FRL_Rate codes 1..6 as lanes x rate; 0 = no FRL, 7+ reserved.
+constexpr auto CEA_FRL_RATES =
+    std::to_array<const char *>({"no (TMDS only)", "3 lanes x 3 Gbps", "3 lanes x 6 Gbps", "4 lanes x 6 Gbps",
+                                 "4 lanes x 8 Gbps", "4 lanes x 10 Gbps", "4 lanes x 12 Gbps"});
+
+/// The refresh rates of one resolution, split by the link depth they get.
+struct ResolutionDepths {
+    uint16_t width{};                                    ///< Mode width
+    uint16_t height{};                                   ///< Mode height
+    std::vector<std::pair<double, std::string>> deep;    ///< Rates at 10 bpc: (Hz, label)
+    std::vector<std::pair<double, std::string>> shallow; ///< Rates at 8 bpc: (Hz, label)
+    uint32_t shallowClockKhz{};                          ///< Highest pixel clock among the 8 bpc rates
+};
+
 /// What the sink advertises in its EDID -- the display half of the HDR and 10-bit output decisions (the plugin's
 /// auto gates need PQ + BT.2020 Y'CbCr, and 30-bit deep color within the TMDS limit). Mirrors src/caps.cpp plus
 /// luminance, the dynamic-HDR systems DVB broadcasts use (HDR10+, SL-HDR, Dolby Vision), the VRR ranges (HDMI 2.1
@@ -1015,29 +1034,48 @@ struct SinkHdrCaps {
     uint8_t edidDepthBpc{};  ///< EDID 1.4 digital color depth in bpc (the DP sink's statement); 0 = undefined
 };
 
-constexpr size_t EDID_BLOCK_BYTES = 128;            ///< One EDID block
-constexpr size_t EDID_CHECKSUM_OFFSET = 127;        ///< Last byte of every block: its checksum
-constexpr size_t EDID_EXTENSION_COUNT_OFFSET = 126; ///< Base-block byte: number of extension blocks
-constexpr uint32_t EDID_TMDS_STEP_KHZ = 5000;       ///< Unit of every Max_TMDS field (HDMI VSDB, HF-VSDB, HF-SCDB)
-
-/// HDMI 2.1 sec.10.3.2 Max_FRL_Rate codes 1..6 as lanes x rate; 0 = no FRL, 7+ reserved.
-constexpr auto EDID_FRL_RATES =
-    std::to_array<const char *>({"no (TMDS only)", "3 lanes x 3 Gbps", "3 lanes x 6 Gbps", "4 lanes x 6 Gbps",
-                                 "4 lanes x 8 Gbps", "4 lanes x 10 Gbps", "4 lanes x 12 Gbps"});
-
-/// The sink takes 10 bpc RGB: its HDMI VSDB says DC_30bit, or a sink without one (DisplayPort) states an EDID 1.4
-/// depth of 10 bpc or more. As DisplayCaps::sinkDeepColor30 in src/caps.cpp.
-[[nodiscard]] auto SinkTakes10Bpc(const SinkHdrCaps &caps) -> bool {
-    return caps.hdmiVsdb ? caps.dc30 : caps.edidDepthBpc >= 10;
+/// "30 36 bit" for the deep color depths set, "none" without one.
+[[nodiscard]] auto DeepColorDepths(bool bit30, bool bit36, bool bit48) -> std::string {
+    std::string out;
+    for (const auto &[set, label] :
+         std::to_array<std::pair<bool, const char *>>({{bit30, "30"}, {bit36, "36"}, {bit48, "48"}})) {
+        if (set) {
+            out += out.empty() ? label : std::format(" {}", label);
+        }
+    }
+    return out.empty() ? "none" : out + " bit";
 }
 
-/// Highest TMDS clock any HDMI block declares; 0 = none (no limit known). As DisplayCaps::sinkMaxTmdsKhz.
-[[nodiscard]] auto SinkTmdsLimitKhz(const SinkHdrCaps &caps) -> uint32_t {
-    return std::max(caps.hdmiTmdsKhz, caps.forumTmdsKhz);
+/// "59.94" for 59.940 Hz, "50" for 50.000 Hz.
+[[nodiscard]] auto FormatRefreshHz(double hz) -> std::string {
+    std::string out = std::format("{:.3f}", hz);
+    while (out.ends_with('0')) {
+        out.pop_back();
+    }
+    if (out.ends_with('.')) {
+        out.pop_back();
+    }
+    return out;
 }
 
 /// Desired-content-luminance EDID code -> cd/m^2 (CTA-861-G sec.7.5.13).
 [[nodiscard]] auto LuminanceCodeToNits(uint8_t code) -> double { return 50.0 * std::pow(2.0, code / 32.0); }
+
+/// Refresh rate of @p mode in Hz from its timings, as the kernel's drm_mode_vrefresh() (field rate when interlaced),
+/// so 59.940 Hz does not read as 60.
+[[nodiscard]] auto ModeRefreshHz(const drmModeModeInfo &mode) -> double {
+    if (mode.htotal == 0 || mode.vtotal == 0 || mode.clock == 0) {
+        return mode.vrefresh;
+    }
+    double hz = (1000.0 * mode.clock) / (static_cast<double>(mode.htotal) * mode.vtotal);
+    if ((mode.flags & DRM_MODE_FLAG_INTERLACE) != 0) {
+        hz *= 2;
+    }
+    if ((mode.flags & DRM_MODE_FLAG_DBLSCAN) != 0) {
+        hz /= 2;
+    }
+    return hz / std::max<uint16_t>(1, mode.vscan);
+}
 
 /// Parse one 128-byte CTA-861 extension block (tag 0x02), ORing into @p caps so multiple extension blocks
 /// accumulate. Mirrors src/caps.cpp ParseCtaExtension() plus the dynamic-HDR, VRR and luminance fields.
@@ -1127,7 +1165,7 @@ auto ParseCtaExtension(std::span<const uint8_t> ext, SinkHdrCaps &caps) -> void 
             (blockTag == 7 && !payload.empty() && payload[0] == 0x79);
         if (forumBlock && payload.size() >= 5) {
             caps.hdmiForum = true;
-            caps.forumTmdsKhz = std::max(caps.forumTmdsKhz, payload[4] * EDID_TMDS_STEP_KHZ);
+            caps.forumTmdsKhz = std::max(caps.forumTmdsKhz, payload[4] * CEA_TMDS_STEP_KHZ);
         }
         if (forumBlock && payload.size() >= 7) {
             caps.scdc = caps.scdc || (payload[5] & 0x80U) != 0;
@@ -1156,7 +1194,7 @@ auto ParseCtaExtension(std::span<const uint8_t> ext, SinkHdrCaps &caps) -> void 
                 caps.dcY444 = caps.dcY444 || (payload[5] & 0x08U) != 0;
             }
             if (payload.size() >= 7) {
-                caps.hdmiTmdsKhz = std::max(caps.hdmiTmdsKhz, payload[6] * EDID_TMDS_STEP_KHZ);
+                caps.hdmiTmdsKhz = std::max(caps.hdmiTmdsKhz, payload[6] * CEA_TMDS_STEP_KHZ);
             }
         }
         offset += 1 + payloadLen;
@@ -1218,135 +1256,16 @@ auto ParseEdidBaseBlock(std::span<const uint8_t> base, SinkHdrCaps &caps) -> voi
     return true;
 }
 
-/// Print the HDR and VRR half of what the sink's EDID advertises (see SinkHdrCaps).
-auto PrintSinkHdrCaps(const SinkHdrCaps &caps) -> void {
-    const auto yn = [](bool b) -> const char * { return b ? "yes" : "no"; };
-    std::printf("    Sink HDR (EDID CTA-861):\n");
-    std::printf("      HDR10 / PQ (ST 2084)    %s\n", yn(caps.hdr10Pq));
-    std::printf("      HLG (ARIB STD-B67)      %s\n", yn(caps.hlg));
-    std::printf("      BT.2020 Y'CbCr          %s\n", yn(caps.bt2020Ycc));
-    std::printf("      HDR10+ (ST 2094-40)     %s\n", yn(caps.hdr10Plus));
-    std::printf("      SL-HDR1 (TS 103 433-1)  %s\n", yn(caps.slHdr1));
-    std::printf("      SL-HDR2 (TS 103 433-2)  %s\n", yn(caps.slHdr2));
-    std::printf("      SL-HDR3 (TS 103 433-3)  %s\n", yn(caps.slHdr3));
-    std::printf("      ST 2094-10 dyn. meta    %s\n", yn(caps.dynMetaType1));
-    if (caps.hasLuminance) {
-        std::printf("      desired max luminance   ~%.0f cd/m^2 (code %u)\n", LuminanceCodeToNits(caps.maxLumaCode),
-                    caps.maxLumaCode);
-    }
-    // DV is sink capability only. The version is the EDID block layout (0..2), not the Dolby Vision generation:
-    // "Dolby Vision 2" has no published EDID signaling, so it cannot be detected here.
-    if (caps.dolbyVision) {
-        std::printf("      Dolby Vision (sink)     yes (VSVDB v%u)\n", caps.dvBlockVer);
-    } else {
-        std::printf("      Dolby Vision (sink)     no\n");
-    }
-    // Sinks signal VRR three ways: HDMI 2.1 game-VRR (HF-VSDB), AMD FreeSync (AMD VSDB; FreeSync TVs and DP/eDP
-    // panels), and the VESA range-limits descriptor with the continuous-frequency flag (vrr_capable on DP/eDP).
-    std::printf("    Sink VRR (EDID):\n");
-    const auto printRange = [](const char *label, unsigned int lo, unsigned int hi) -> void {
-        if (lo != 0 && hi != 0) {
-            std::printf("      %-24s%u-%u Hz\n", label, lo, hi);
-        } else {
-            std::printf("      %-24s(not advertised)\n", label);
-        }
-    };
-    printRange("HDMI 2.1 game-VRR", caps.vrrMin, caps.vrrMax);
-    printRange("AMD FreeSync", caps.fsMin, caps.fsMax);
-    if (caps.rangeMinHz != 0 && caps.rangeMaxHz != 0) {
-        std::printf("      %-24s%u-%u Hz (%s)\n", "VESA range limits", caps.rangeMinHz, caps.rangeMaxHz,
-                    caps.continuousFreq ? "continuous frequency" : "fixed modes only");
-    } else {
-        std::printf("      %-24s(no range descriptor)\n", "VESA range limits");
-    }
+/// The sink takes 10 bpc RGB: its HDMI VSDB says DC_30bit, or a sink without one (DisplayPort) states an EDID 1.4
+/// depth of 10 bpc or more. As DisplayCaps::sinkDeepColor30 in src/caps.cpp.
+[[nodiscard]] auto SinkTakes10Bpc(const SinkHdrCaps &caps) -> bool {
+    return caps.hdmiVsdb ? caps.dc30 : caps.edidDepthBpc >= 10;
 }
 
-/// "30 36 bit" for the deep color depths set, "none" without one.
-[[nodiscard]] auto DeepColorDepths(bool bit30, bool bit36, bool bit48) -> std::string {
-    std::string out;
-    for (const auto &[set, label] :
-         std::to_array<std::pair<bool, const char *>>({{bit30, "30"}, {bit36, "36"}, {bit48, "48"}})) {
-        if (set) {
-            out += out.empty() ? label : std::format(" {}", label);
-        }
-    }
-    return out.empty() ? "none" : out + " bit";
+/// Highest TMDS clock any HDMI block declares; 0 = none (no limit known). As DisplayCaps::sinkMaxTmdsKhz.
+[[nodiscard]] auto SinkTmdsLimitKhz(const SinkHdrCaps &caps) -> uint32_t {
+    return std::max(caps.hdmiTmdsKhz, caps.forumTmdsKhz);
 }
-
-/// Print the link half of the sink's EDID: the deep color depths it takes and the clock it can carry.
-auto PrintSinkLink(const SinkHdrCaps &caps) -> void {
-    std::printf("    Sink link (EDID):\n");
-    if (caps.hdmiVsdb) {
-        std::printf("      %-24s%s", "deep color RGB", DeepColorDepths(caps.dc30, caps.dc36, caps.dc48).c_str());
-        std::printf("%s\n", (caps.dcY444 && (caps.dc30 || caps.dc36 || caps.dc48)) ? ", also YCbCr 4:4:4" : "");
-        if (caps.hdmiTmdsKhz != 0) {
-            std::printf("      %-24s%u MHz\n", "HDMI max TMDS clock", caps.hdmiTmdsKhz / 1000U);
-        } else {
-            std::printf("      %-24s(not declared)\n", "HDMI max TMDS clock");
-        }
-    } else {
-        std::printf("      %-24sno (not an HDMI sink)\n", "HDMI VSDB");
-    }
-    if (caps.hdmiForum) {
-        // Without a rate above 340 MHz the Forum block still adds the 4:2:0 and FRL fields.
-        if (caps.forumTmdsKhz != 0) {
-            std::printf("      %-24s%u MHz (SCDC %s)\n", "HDMI 2.x TMDS rate", caps.forumTmdsKhz / 1000U,
-                        caps.scdc ? "yes" : "no");
-        } else {
-            std::printf("      %-24snone above 340 MHz\n", "HDMI 2.x TMDS rate");
-        }
-        std::printf("      %-24s%s\n", "HDMI 2.1 FRL",
-                    caps.maxFrl < EDID_FRL_RATES.size() ? EDID_FRL_RATES.at(caps.maxFrl) : "reserved code");
-        std::printf("      %-24s%s\n", "deep color 4:2:0",
-                    DeepColorDepths(caps.dc30Yuv420, caps.dc36Yuv420, caps.dc48Yuv420).c_str());
-    } else {
-        std::printf("      %-24sno (HDMI 1.x or not HDMI)\n", "HDMI Forum block");
-    }
-    std::printf("      %-24s%s\n", "YCbCr 4:2:0 modes", caps.yuv420Modes ? "yes" : "no");
-    if (caps.edidDepthBpc != 0) {
-        std::printf("      %-24s%u bpc%s\n", "EDID 1.4 color depth", caps.edidDepthBpc,
-                    caps.hdmiVsdb ? " (HDMI: the VSDB applies)" : "");
-    } else {
-        std::printf("      %-24s(undefined)\n", "EDID 1.4 color depth");
-    }
-}
-
-/// Refresh rate of @p mode in Hz from its timings, as the kernel's drm_mode_vrefresh() (field rate when interlaced),
-/// so 59.940 Hz does not read as 60.
-[[nodiscard]] auto ModeRefreshHz(const drmModeModeInfo &mode) -> double {
-    if (mode.htotal == 0 || mode.vtotal == 0 || mode.clock == 0) {
-        return mode.vrefresh;
-    }
-    double hz = (1000.0 * mode.clock) / (static_cast<double>(mode.htotal) * mode.vtotal);
-    if ((mode.flags & DRM_MODE_FLAG_INTERLACE) != 0) {
-        hz *= 2;
-    }
-    if ((mode.flags & DRM_MODE_FLAG_DBLSCAN) != 0) {
-        hz /= 2;
-    }
-    return hz / std::max<uint16_t>(1, mode.vscan);
-}
-
-/// "59.94" for 59.940 Hz, "50" for 50.000 Hz.
-[[nodiscard]] auto FormatRefreshHz(double hz) -> std::string {
-    std::string out = std::format("{:.3f}", hz);
-    while (out.ends_with('0')) {
-        out.pop_back();
-    }
-    if (out.ends_with('.')) {
-        out.pop_back();
-    }
-    return out;
-}
-
-/// The refresh rates of one resolution, split by the link depth they get.
-struct ResolutionDepths {
-    uint16_t width{};                                    ///< Mode width
-    uint16_t height{};                                   ///< Mode height
-    std::vector<std::pair<double, std::string>> deep;    ///< Rates at 10 bpc: (Hz, label)
-    std::vector<std::pair<double, std::string>> shallow; ///< Rates at 8 bpc: (Hz, label)
-    uint32_t shallowClockKhz{};                          ///< Highest pixel clock among the 8 bpc rates
-};
 
 /// Print, per resolution, which modes reach the sink at 10 bpc when "max bpc" asks for 10, as HDR passthrough and
 /// the 10-bit output setting do. Mirrors DisplayCaps::SupportsDeepColor() in src/caps.cpp: RGB at 10 bpc raises the
@@ -1421,6 +1340,87 @@ auto PrintLinkDepthByMode(const drmModeConnector &c, const SinkHdrCaps &sink, co
     }
 }
 
+/// Print the HDR and VRR half of what the sink's EDID advertises (see SinkHdrCaps).
+auto PrintSinkHdrCaps(const SinkHdrCaps &caps) -> void {
+    const auto yn = [](bool b) -> const char * { return b ? "yes" : "no"; };
+    std::printf("    Sink HDR (EDID CTA-861):\n");
+    std::printf("      HDR10 / PQ (ST 2084)    %s\n", yn(caps.hdr10Pq));
+    std::printf("      HLG (ARIB STD-B67)      %s\n", yn(caps.hlg));
+    std::printf("      BT.2020 Y'CbCr          %s\n", yn(caps.bt2020Ycc));
+    std::printf("      HDR10+ (ST 2094-40)     %s\n", yn(caps.hdr10Plus));
+    std::printf("      SL-HDR1 (TS 103 433-1)  %s\n", yn(caps.slHdr1));
+    std::printf("      SL-HDR2 (TS 103 433-2)  %s\n", yn(caps.slHdr2));
+    std::printf("      SL-HDR3 (TS 103 433-3)  %s\n", yn(caps.slHdr3));
+    std::printf("      ST 2094-10 dyn. meta    %s\n", yn(caps.dynMetaType1));
+    if (caps.hasLuminance) {
+        std::printf("      desired max luminance   ~%.0f cd/m^2 (code %u)\n", LuminanceCodeToNits(caps.maxLumaCode),
+                    caps.maxLumaCode);
+    }
+    // DV is sink capability only. The version is the EDID block layout (0..2), not the Dolby Vision generation:
+    // "Dolby Vision 2" has no published EDID signaling, so it cannot be detected here.
+    if (caps.dolbyVision) {
+        std::printf("      Dolby Vision (sink)     yes (VSVDB v%u)\n", caps.dvBlockVer);
+    } else {
+        std::printf("      Dolby Vision (sink)     no\n");
+    }
+    // Sinks signal VRR three ways: HDMI 2.1 game-VRR (HF-VSDB), AMD FreeSync (AMD VSDB; FreeSync TVs and DP/eDP
+    // panels), and the VESA range-limits descriptor with the continuous-frequency flag (vrr_capable on DP/eDP).
+    std::printf("    Sink VRR (EDID):\n");
+    const auto printRange = [](const char *label, unsigned int lo, unsigned int hi) -> void {
+        if (lo != 0 && hi != 0) {
+            std::printf("      %-24s%u-%u Hz\n", label, lo, hi);
+        } else {
+            std::printf("      %-24s(not advertised)\n", label);
+        }
+    };
+    printRange("HDMI 2.1 game-VRR", caps.vrrMin, caps.vrrMax);
+    printRange("AMD FreeSync", caps.fsMin, caps.fsMax);
+    if (caps.rangeMinHz != 0 && caps.rangeMaxHz != 0) {
+        std::printf("      %-24s%u-%u Hz (%s)\n", "VESA range limits", caps.rangeMinHz, caps.rangeMaxHz,
+                    caps.continuousFreq ? "continuous frequency" : "fixed modes only");
+    } else {
+        std::printf("      %-24s(no range descriptor)\n", "VESA range limits");
+    }
+}
+
+/// Print the link half of the sink's EDID: the deep color depths it takes and the clock it can carry.
+auto PrintSinkLink(const SinkHdrCaps &caps) -> void {
+    std::printf("    Sink link (EDID):\n");
+    if (caps.hdmiVsdb) {
+        std::printf("      %-24s%s", "deep color RGB", DeepColorDepths(caps.dc30, caps.dc36, caps.dc48).c_str());
+        std::printf("%s\n", (caps.dcY444 && (caps.dc30 || caps.dc36 || caps.dc48)) ? ", also YCbCr 4:4:4" : "");
+        if (caps.hdmiTmdsKhz != 0) {
+            std::printf("      %-24s%u MHz\n", "HDMI max TMDS clock", caps.hdmiTmdsKhz / 1000U);
+        } else {
+            std::printf("      %-24s(not declared)\n", "HDMI max TMDS clock");
+        }
+    } else {
+        std::printf("      %-24sno (not an HDMI sink)\n", "HDMI VSDB");
+    }
+    if (caps.hdmiForum) {
+        // Without a rate above 340 MHz the Forum block still adds the 4:2:0 and FRL fields.
+        if (caps.forumTmdsKhz != 0) {
+            std::printf("      %-24s%u MHz (SCDC %s)\n", "HDMI 2.x TMDS rate", caps.forumTmdsKhz / 1000U,
+                        caps.scdc ? "yes" : "no");
+        } else {
+            std::printf("      %-24snone above 340 MHz\n", "HDMI 2.x TMDS rate");
+        }
+        std::printf("      %-24s%s\n", "HDMI 2.1 FRL",
+                    caps.maxFrl < CEA_FRL_RATES.size() ? CEA_FRL_RATES.at(caps.maxFrl) : "reserved code");
+        std::printf("      %-24s%s\n", "deep color 4:2:0",
+                    DeepColorDepths(caps.dc30Yuv420, caps.dc36Yuv420, caps.dc48Yuv420).c_str());
+    } else {
+        std::printf("      %-24sno (HDMI 1.x or not HDMI)\n", "HDMI Forum block");
+    }
+    std::printf("      %-24s%s\n", "YCbCr 4:2:0 modes", caps.yuv420Modes ? "yes" : "no");
+    if (caps.edidDepthBpc != 0) {
+        std::printf("      %-24s%u bpc%s\n", "EDID 1.4 color depth", caps.edidDepthBpc,
+                    caps.hdmiVsdb ? " (HDMI: the VSDB applies)" : "");
+    } else {
+        std::printf("      %-24s(undefined)\n", "EDID 1.4 color depth");
+    }
+}
+
 // ============================================================================
 // === DRM CONNECTORS ===
 // ============================================================================
@@ -1459,19 +1459,8 @@ auto PrintLinkDepthByMode(const drmModeConnector &c, const SinkHdrCaps &sink, co
     }
 }
 
-/// One mode as "WxH{p,i}@Hz", without a newline (rate: ModeRefreshHz()), and its pixel clock.
-auto PrintMode(const char *label, const drmModeModeInfo &mode) -> void {
-    const bool interlaced = (mode.flags & DRM_MODE_FLAG_INTERLACE) != 0;
-    std::printf("    %-26s%ux%u%s", label, mode.hdisplay, mode.vdisplay, interlaced ? "i" : "p");
-    if (mode.htotal != 0 && mode.vtotal != 0 && mode.clock != 0) {
-        std::printf("@%.3f Hz, %.2f MHz", ModeRefreshHz(mode), mode.clock / 1000.0);
-    } else if (mode.vrefresh != 0) {
-        std::printf("@%u Hz", mode.vrefresh);
-    }
-}
-
-/// Print what @p link drives now on connector type @p connectorType: the depth, dither and the port clock, as
-/// TMDS rate (HDMI) or link rate per lane (DP).
+/// Print what the link of @p crtcId in @p links drives now on connector type @p connectorType: the depth, dither and
+/// the port clock, as TMDS rate (HDMI) or link rate per lane (DP).
 auto PrintKernelLink(const KernelLinks &links, uint32_t crtcId, uint32_t connectorType) -> void {
     if (!links.queried) {
         return;
@@ -1492,6 +1481,17 @@ auto PrintKernelLink(const KernelLinks &links, uint32_t crtcId, uint32_t connect
         std::printf(", DP %.2f Gbps x %u lanes\n", it->portClockKhz / 100000.0, it->lanes);
     } else {
         std::printf(", TMDS %.2f MHz\n", it->portClockKhz / 1000.0);
+    }
+}
+
+/// One mode as "WxH{p,i}@Hz", without a newline (rate: ModeRefreshHz()), and its pixel clock.
+auto PrintMode(const char *label, const drmModeModeInfo &mode) -> void {
+    const bool interlaced = (mode.flags & DRM_MODE_FLAG_INTERLACE) != 0;
+    std::printf("    %-26s%ux%u%s", label, mode.hdisplay, mode.vdisplay, interlaced ? "i" : "p");
+    if (mode.htotal != 0 && mode.vtotal != 0 && mode.clock != 0) {
+        std::printf("@%.3f Hz, %.2f MHz", ModeRefreshHz(mode), mode.clock / 1000.0);
+    } else if (mode.vrefresh != 0) {
+        std::printf("@%u Hz", mode.vrefresh);
     }
 }
 

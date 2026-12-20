@@ -132,6 +132,18 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
 // === HYPERION ===
 // ============================================================================
 
+[[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string {
+    switch (pick.mode) {
+        case AmbientMode::Video:
+            return "video";
+        case AmbientMode::Off:
+            return "off";
+        case AmbientMode::Effect:
+            break;
+    }
+    return "effect " + pick.effect;
+}
+
 [[nodiscard]] auto ParseHyperionServer(std::string_view server) -> std::optional<HyperionServerAddress> {
     // Host names as resolvers take them; "_" for local names that break the DNS rule. Also a scope's interface name.
     constexpr std::string_view kNameChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
@@ -183,18 +195,6 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
     return inet_pton(AF_INET6, literal.c_str(), bytes.data()) == 1 ? std::optional{address} : std::nullopt;
 }
 
-[[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string {
-    switch (pick.mode) {
-        case AmbientMode::Video:
-            return "video";
-        case AmbientMode::Off:
-            return "off";
-        case AmbientMode::Effect:
-            break;
-    }
-    return "effect " + pick.effect;
-}
-
 // ============================================================================
 // === MEDIA BOOKMARKS ===
 // ============================================================================
@@ -202,7 +202,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
 namespace {
 
 /// VDR's compactspace() (cSetupLine::Parse) trims a value and folds whitespace runs, and a line break ends it: so
-/// '%', control bytes and every space but a lone inner one go out as %XX.
+/// `'%'`, control bytes and every space but a lone inner one go out as `%XX`.
 [[nodiscard]] auto EscapeBookmarkUri(std::string_view uri) -> std::string {
     std::string out;
     out.reserve(uri.size());
@@ -384,14 +384,6 @@ namespace {
     return parsed;
 }
 
-/// Log a rejected setup.conf value. It says "keeping the current value", not "the default": an earlier duplicate
-/// of the key may have parsed. The bad line stays on disk until the key is stored again, and SetupStore() replaces
-/// only the first of several duplicates, so that can take more than one save.
-auto RejectValue(const char *key, const char *value, std::string_view why) -> void {
-    esyslog("vaapivideo/config: %s value '%s' %.*s -- keeping the current value", key, value,
-            static_cast<int>(why.size()), why.data());
-}
-
 /// Inverse of EscapeBookmarkUri(); nullopt on a '%' without two hex digits.
 [[nodiscard]] auto UnescapeBookmarkUri(std::string_view text) -> std::optional<std::string> {
     std::string out;
@@ -426,6 +418,14 @@ auto RejectValue(const char *key, const char *value, std::string_view why) -> vo
         return std::nullopt;
     }
     return MediaBookmark{.positionMs = *position, .uri = std::move(*uri)};
+}
+
+/// Log a rejected setup.conf value. It says "keeping the current value", not "the default": an earlier duplicate
+/// of the key may have parsed. The bad line stays on disk until the key is stored again, and SetupStore() replaces
+/// only the first of several duplicates, so that can take more than one save.
+auto RejectValue(const char *key, const char *value, std::string_view why) -> void {
+    esyslog("vaapivideo/config: %s value '%s' %.*s -- keeping the current value", key, value,
+            static_cast<int>(why.size()), why.data());
 }
 
 /// Only VDR's canonical 0/1 encoding: anything else is a corrupt line, not an implicit false.

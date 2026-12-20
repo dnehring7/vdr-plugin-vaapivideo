@@ -485,26 +485,26 @@ namespace {
 /// flag; callers check HasOverrun() before committing parsed values.
 class BitReader {
   public:
-    /// Reads @p data, which must outlive the reader.
-    explicit BitReader(std::span<const uint8_t> data) noexcept : data_{data} {}
+    /// Reads @p bytes, which must outlive the reader.
+    explicit BitReader(std::span<const uint8_t> bytes) noexcept : data{bytes} {}
 
     /// True once a read or skip ran past the end: values parsed since are garbage.
-    [[nodiscard]] auto HasOverrun() const noexcept -> bool { return overran_; }
+    [[nodiscard]] auto HasOverrun() const noexcept -> bool { return overran; }
 
     /// Read @p n bits (n in [0, 32]); returns 0 and sets overran on overrun.
     [[nodiscard]] auto ReadBits(int n) noexcept -> uint32_t {
         uint32_t value = 0;
         for (int i = 0; i < n; ++i) {
-            if (bitPos_ >= data_.size() * 8) [[unlikely]] {
-                overran_ = true;
+            if (bitPos >= data.size() * 8) [[unlikely]] {
+                overran = true;
                 return 0;
             }
-            const size_t byteIdx = bitPos_ / 8;
-            const unsigned bitInByte = 7U - static_cast<unsigned>(bitPos_ % 8);
+            const size_t byteIdx = bitPos / 8;
+            const unsigned bitInByte = 7U - static_cast<unsigned>(bitPos % 8);
             // Unsigned before the shift: int promotion trips -Wsign-conversion against 0x01U.
-            const uint32_t byteVal = data_[byteIdx];
+            const uint32_t byteVal = data[byteIdx];
             value = (value << 1U) | ((byteVal >> bitInByte) & 0x01U);
-            ++bitPos_;
+            ++bitPos;
         }
         return value;
     }
@@ -513,11 +513,11 @@ class BitReader {
     /// adversarial input) count as overrun.
     [[nodiscard]] auto ReadUe() noexcept -> uint32_t {
         int leadingZeros = 0;
-        while (leadingZeros < 32 && ReadBits(1) == 0 && !overran_) {
+        while (leadingZeros < 32 && ReadBits(1) == 0 && !overran) {
             ++leadingZeros;
         }
-        if (overran_ || leadingZeros >= 32) [[unlikely]] {
-            overran_ = true;
+        if (overran || leadingZeros >= 32) [[unlikely]] {
+            overran = true;
             return 0;
         }
         const uint32_t suffix = ReadBits(leadingZeros);
@@ -527,17 +527,17 @@ class BitReader {
     /// Skip @p n bits; past the end only sets the overrun flag.
     auto Skip(int n) noexcept -> void {
         const auto step = static_cast<size_t>(n);
-        if (bitPos_ + step > data_.size() * 8) [[unlikely]] {
-            overran_ = true;
+        if (bitPos + step > data.size() * 8) [[unlikely]] {
+            overran = true;
             return;
         }
-        bitPos_ += step;
+        bitPos += step;
     }
 
   private:
-    std::span<const uint8_t> data_; ///< Bytes being read
-    size_t bitPos_{0};              ///< Next bit, counted from the MSB of data_[0]
-    bool overran_{false};           ///< Sticky: set by the first overrun
+    std::span<const uint8_t> data; ///< Bytes being read
+    size_t bitPos{0};              ///< Next bit, counted from the MSB of data[0]
+    bool overran{false};           ///< Sticky: set by the first overrun
 };
 
 /// Returns a span over the payload (after the header) of the first Annex-B NAL of @p targetType,

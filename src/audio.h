@@ -61,7 +61,7 @@ static_assert(AUDIO_QUEUE_HIGHWATER < AUDIO_QUEUE_CAPACITY, "the active gate mus
 /// a full audio queue stops it reading video too, so the audio depth bounds the decoded video reserve. The shared
 /// 10-packet gate (~320 ms, 16 frames at 50 fps) is too shallow for the decode bursts of deinterlaced 4K, which
 /// then plays choppy. This one lets the reserve reach DECODER_RESERVE_CAPACITY (~1.3 s at 50 fps), as on the PES
-/// path, where video and audio arrive through separate calls. IsMediaPlayerBackpressured() and SubmitAudioPacket()
+/// path, where video and audio arrive through separate calls. IsMediaplayerBackpressured() and SubmitAudioPacket()
 /// gate on it.
 inline constexpr size_t AUDIO_QUEUE_HIGHWATER_MEDIAPLAYER = 32;
 static_assert(AUDIO_QUEUE_HIGHWATER_MEDIAPLAYER < AUDIO_QUEUE_CAPACITY,
@@ -83,19 +83,19 @@ struct PassthroughCarrier {
 };
 
 // ============================================================================
-// === AUDIO PROCESSOR CLASS ===
+// === AUDIO PROCESSOR ===
 // ============================================================================
 
 /// Threaded ALSA audio renderer with IEC61937 passthrough and FFmpeg PCM decode fallback. Action() dequeues
 /// compressed packets and either wraps them as IEC61937 (the sink's ELD advertises the codec, or PassthroughMode::On)
-/// or decodes them to S16LE PCM. All public methods are thread-safe; audio.cpp describes the threading model.
+/// or decodes them to PCM (S32LE where the sink takes more than 16 bits, else S16LE). All public methods are
+/// thread-safe; audio.cpp describes the threading model.
 class cAudioProcessor : public cThread {
   public:
     cAudioProcessor();                    ///< Idle until Initialize() opens the device and starts the thread.
     ~cAudioProcessor() noexcept override; ///< Calls Shutdown().
     ///@{
-    /// Owns the playback thread and the ALSA PCM: no copies, no moves.
-    cAudioProcessor(const cAudioProcessor &) = delete;
+    cAudioProcessor(const cAudioProcessor &) = delete; ///< Owns the playback thread and ALSA PCM: no copies, no moves.
     cAudioProcessor(cAudioProcessor &&) noexcept = delete;
     auto operator=(const cAudioProcessor &) -> cAudioProcessor & = delete;
     auto operator=(cAudioProcessor &&) noexcept -> cAudioProcessor & = delete;
@@ -218,6 +218,9 @@ class cAudioProcessor : public cThread {
     [[nodiscard]] auto ShouldUsePassthrough(const AudioStreamParams &params) const
         -> bool; ///< True when IEC61937 passthrough should be used; honors PassthroughMode
                  ///< (Auto = ELD-driven, On = any wrappable codec regardless of ELD, Off = never)
+    /// True when decoded PCM of @p channels goes out as S32_LE: the ELD takes more than 16 bits at that width, or
+    /// the device has no ELD control; false once the device refused. Caller holds mutex.
+    [[nodiscard]] auto WantsS32Pcm(unsigned channels) const -> bool;
 
     // ========================================================================
     // === SINK PROBE AND IEC958 CONTROL ===
@@ -265,9 +268,9 @@ class cAudioProcessor : public cThread {
     auto ReconfigurePcmOutput() -> void; ///< Action()-thread: reopens the ALSA PCM device at the channel count
                                          ///< DecodeToPcm() chose from the stream's true layout and frees the swr
                                          ///< context of the old geometry. Takes the mutex; no-op in passthrough mode.
-    /// Closes @p handle when open and opens alsaDeviceName afresh into it, without ALSA's conversions when @p exact;
-    /// false (logged) leaves it null.
-    [[nodiscard]] auto ReopenAlsaHandle(snd_pcm_t *&handle, bool exact) const -> bool;
+    /// Closes @p handle when open and opens alsaDeviceName afresh into it with the snd_pcm_open() @p mode flags
+    /// (the SND_PCM_NO_AUTO_* conversions it disables); false (logged) leaves it null.
+    [[nodiscard]] auto ReopenAlsaHandle(snd_pcm_t *&handle, int mode) const -> bool;
 
     // ========================================================================
     // === PACKET QUEUE OPERATIONS ===
@@ -282,17 +285,19 @@ class cAudioProcessor : public cThread {
     // === PCM DECODE ===
     // ========================================================================
     auto CloseDecoder() -> void; ///< Frees decoder, parser and swr once an in-flight DecodeToPcm() is done
-    /// Decodes one compressed packet and forwards S16LE PCM to WritePcmToAlsa(); a null @p packet flushes the codec
-    /// and resampler tails (EOS). The packet's skip-samples side data trims the encoder delay and end padding.
+    /// Decodes one compressed packet and forwards PCM in the device format to WritePcmToAlsa(); a null @p packet
+    /// flushes the codec and resampler tails (EOS). The packet's skip-samples side data trims the encoder delay and end
+    /// padding.
     /// @p expectedGeneration is clearGeneration at dequeue: a mismatch marks an earlier codec era's packet, dropped to
     /// avoid an INVALIDDATA cascade.
     [[nodiscard]] auto DecodeToPcm(const AVPacket *packet, uint32_t expectedGeneration) -> bool;
     /// DecodeToPcm() of a bare payload (parser output) stamped with @p pts; an empty @p data is the EOS flush.
     [[nodiscard]] auto DecodeToPcm(std::span<const uint8_t> data, int64_t pts, uint32_t expectedGeneration) -> bool;
-    [[nodiscard]] auto EmitConvertedPcm(std::span<uint8_t> pcm, unsigned frames, unsigned outCh,
+    [[nodiscard]] auto EmitConvertedPcm(std::span<uint8_t> pcm, unsigned frames, unsigned outCh, size_t sampleBytes,
                                         uint32_t expectedGeneration)
         -> bool; ///< Device channel-order permute + WritePcmToAlsa() of swr output, with DecodeToPcm()'s
-                 ///< decoderMutex released (held again on return); false = write failed or the decoder may be gone.
+                 ///< decoderMutex released (held again on return); false = write failed, the device frame changed
+                 ///< or the decoder may be gone.
     auto FlushDecoderState() -> void;       ///< avcodec_flush_buffers + resampler, error-counter and log-grace reset
     auto OpenDecoder() -> void;             ///< Allocates and opens the FFmpeg decoder + parser for streamParams
     auto RecreateParser() -> void;          ///< Close + re-init parser for the current codec; caller holds mutex.
@@ -342,7 +347,10 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === SYNCHRONIZATION ===
     // ========================================================================
-    mutable std::unique_ptr<cMutex> mutex;      ///< Serializes ALSA handle, decoder state, and seqlock writes
+    mutable std::unique_ptr<cMutex> mutex; ///< Serializes ALSA handle, decoder state, and seqlock writes
+    /// Serializes DecodeToPcm() with codec teardown and rebuild (decoder, parsers, swrCtx). Lock order:
+    /// mutex -> decoderMutex; DecodeToPcm() releases it across the ALSA write, which takes `mutex`.
+    cMutex decoderMutex;
     mutable std::unique_ptr<cMutex> queueMutex; ///< Guards packetQueue + packetCondition and the queue-side flags,
                                                 ///< apart from `mutex` so the producer (EnqueuePacket(), on the
                                                 ///< mediaplayer demux cursor) never blocks behind the mutex-held
@@ -358,10 +366,12 @@ class cAudioProcessor : public cThread {
     std::atomic<unsigned> alsaChannels{0};              ///< Negotiated channel count
     std::string alsaDeviceName;                         ///< ALSA PCM device name, such as "plughw:0,3"
     std::atomic<int> alsaErrorCount{0};                 ///< Consecutive snd_pcm_writei failures
-    std::atomic<size_t> alsaFrameBytes{0};              ///< Bytes per interleaved frame
-    snd_pcm_t *alsaHandle{nullptr};                     ///< Open PCM device handle; nullptr when closed
-    std::atomic<bool> alsaPassthroughActive{false};     ///< True in IEC61937 passthrough mode
-    std::atomic<unsigned> alsaSampleRate{0};            ///< Negotiated sample rate (Hz)
+    /// Negotiated sample format: S16_LE, or S32_LE for decoded PCM that the sink takes wider
+    std::atomic<snd_pcm_format_t> alsaFormat{SND_PCM_FORMAT_UNKNOWN};
+    std::atomic<size_t> alsaFrameBytes{0};          ///< Bytes per interleaved frame
+    snd_pcm_t *alsaHandle{nullptr};                 ///< Open PCM device handle; nullptr when closed
+    std::atomic<bool> alsaPassthroughActive{false}; ///< True in IEC61937 passthrough mode
+    std::atomic<unsigned> alsaSampleRate{0};        ///< Negotiated sample rate (Hz)
     std::atomic<int> volume{255}; ///< Volume applied in WriteToAlsa(); 255 = unity, 0 = mute (zero-filled output on
                                   ///< both PCM and passthrough), intermediate values scale PCM samples only
 
@@ -385,6 +395,8 @@ class cAudioProcessor : public cThread {
                                                         ///< device actually accepts if a wider reopen fails, so
                                                         ///< SelectOutputChannels() converges and never reopen-loops.
                                                         ///< Reset on device change (CloseDevice()).
+    bool pcmS32Refused{false}; ///< The device refused S32_LE where S16_LE opened: WantsS32Pcm() stops asking, so the
+                               ///< format converges like pcmChannelCeiling. Reset on device change (mutex).
 
     // ========================================================================
     // === IEC61937 SPDIF MUXER ===
@@ -406,9 +418,6 @@ class cAudioProcessor : public cThread {
     int consecutiveDecodeErrors{};                   ///< Consecutive avcodec_send_packet failures
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> decoder; ///< FFmpeg decoder context
     int decoderGracePackets{0};                                  ///< Send-error logs to skip after a (re)init/flush
-    /// Serializes DecodeToPcm() with codec teardown and rebuild (decoder, parsers, swrCtx). Lock order:
-    /// mutex -> decoderMutex; DecodeToPcm() releases it across the ALSA write, which takes `mutex`.
-    cMutex decoderMutex;
     /// Set by Clear() and passthrough-to-PCM switches; DecodeToPcm() consumes it and flushes the codec.
     std::atomic<bool> needsFlush{false};
     /// parserCtx's scratch context, never the decoder's: the MP2/AC-3 parsers reset ch_layout per frame, and a
@@ -421,12 +430,13 @@ class cAudioProcessor : public cThread {
     std::atomic<bool> parserNeedsReset{false};
 
     // --- Resampler ---
-    SwrContext *swrCtx{nullptr};                  ///< Conversion context to S16LE
-    AVSampleFormat swrFormat{AV_SAMPLE_FMT_NONE}; ///< swrCtx sample format
-    int swrInRate{};                              ///< swrCtx input sample rate (Hz)
-    AVChannelLayout swrLayout{};                  ///< swrCtx input layout, an owned copy (ResetResampler() frees it)
-    int swrOutChannels{};                         ///< swrCtx output channel count
-    int swrOutRate{};                             ///< swrCtx output sample rate (= device rate)
+    SwrContext *swrCtx{nullptr};                     ///< Conversion context to the device format (alsaFormat)
+    AVSampleFormat swrFormat{AV_SAMPLE_FMT_NONE};    ///< swrCtx sample format
+    int swrInRate{};                                 ///< swrCtx input sample rate (Hz)
+    AVChannelLayout swrLayout{};                     ///< swrCtx input layout, an owned copy (ResetResampler() frees it)
+    int swrOutChannels{};                            ///< swrCtx output channel count
+    AVSampleFormat swrOutFormat{AV_SAMPLE_FMT_NONE}; ///< swrCtx output sample format: S16 or S32, packed
+    int swrOutRate{};                                ///< swrCtx output sample rate (= device rate)
 
     // ========================================================================
     // === PACKET QUEUE ===
@@ -460,13 +470,13 @@ class cAudioProcessor : public cThread {
                                                        ///< kept (mute, trick, pause without hardware pause), so
                                                        ///< GetPendingWorkSize() must not read them as a phantom tail.
                                                        ///< Cleared by ResetPlaybackClock() / next WritePcmToAlsa().
-    std::atomic<bool> outputHeld{false};               ///< PauseOutput() .. ResumeOutput() / DropOutput() / Clear():
-                                                       ///< the worker pops nothing, so the queue survives the pause
-                                                       ///< (under queueMutex, like packetInFlight's clear, so
-                                                       ///< PauseOutput() and FinishPacket() agree who applies it).
-    std::atomic<int64_t> pcmNextPts{AV_NOPTS_VALUE};   ///< DVB-anchored 90 kHz PTS for next ALSA write
-    std::atomic<int64_t> playbackPts{AV_NOPTS_VALUE};  ///< Estimated PTS at DAC output
-    StreamStartTrace startTrace;                       ///< Stream-start milestones (first write / DAC running)
+    std::atomic<bool> outputHeld{false};             ///< From PauseOutput() to ResumeOutput(), DropOutput() or Clear():
+                                                     ///< the worker pops nothing, so the queue survives the pause
+                                                     ///< (under queueMutex, like packetInFlight's clear, so
+                                                     ///< PauseOutput() and FinishPacket() agree who applies it).
+    std::atomic<int64_t> pcmNextPts{AV_NOPTS_VALUE}; ///< DVB-anchored 90 kHz PTS for next ALSA write
+    std::atomic<int64_t> playbackPts{AV_NOPTS_VALUE}; ///< Estimated PTS at DAC output
+    StreamStartTrace startTrace;                      ///< Stream-start milestones (first write / DAC running)
 
     // ========================================================================
     // === SINK CAPABILITIES ===
@@ -474,9 +484,9 @@ class cAudioProcessor : public cThread {
     AudioSinkCaps sinkCaps;     ///< Compressed-audio formats + PCM caps the HDMI sink advertises (from ELD)
     bool sinkCapsCached{false}; ///< True when sinkCaps holds the ELD of sinkCapsDevice (a miss is re-probed)
     std::string sinkCapsDevice; ///< Device name for which sinkCaps was last probed; invalidated on device change
-    std::atomic<bool> sinkHasEld{false}; ///< Lock-free mirror of sinkCaps.hasEld for SelectOutputChannels()
-    /// Lock-free mirror of sinkCaps.pcmMaxChannels for SelectOutputChannels()
-    std::atomic<unsigned> sinkMaxPcmChannels{2};
+    bool sinkEldAbsent{false};  ///< The last probe found no ELD control (analog, USB, loopback): no HDMI sink to obey
+    std::atomic<bool> sinkHasEld{false};         ///< Lock-free mirror of sinkCaps.hasEld for SelectOutputChannels()
+    std::atomic<unsigned> sinkMaxPcmChannels{2}; ///< Lock-free sinkCaps.pcmMaxChannels for SelectOutputChannels()
 
     // ========================================================================
     // === STREAM ===
@@ -491,8 +501,7 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     std::atomic<bool> hasExited{false};   ///< Set by Action() just before it returns; Shutdown() polls this
     std::atomic<bool> initialized{false}; ///< True after Initialize() succeeds and before Shutdown()/CloseDevice()
-    /// Signals Action() to exit; also set on fatal ALSA error to mark processor unusable
-    std::atomic<bool> stopping{false};
+    std::atomic<bool> stopping{false}; ///< Signals Action() to exit; also set on fatal ALSA errors (processor unusable)
 
     // ========================================================================
     // === TIMING ===

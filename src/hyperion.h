@@ -33,19 +33,6 @@
 class cVaapiDisplay;
 
 // ============================================================================
-// === CONSTANTS ===
-// ============================================================================
-
-/// 25 images per second: Hyperion's smoothing updates the LEDs at 25 Hz by default, so more are never shown.
-inline constexpr int HYPERION_FRAME_INTERVAL_MS = 40;
-///@{
-/// Image sent to Hyperion, 16:9. Hyperion snaps LED areas and the black border to whole pixels: 128x72 put the edge
-/// LEDs of a letterboxed film up to two rows off, and more than 256x144 only costs Hyperion CPU and bandwidth.
-inline constexpr int HYPERION_IMAGE_HEIGHT = 144;
-inline constexpr int HYPERION_IMAGE_WIDTH = 256;
-///@}
-
-// ============================================================================
 // === TEST PATTERNS ===
 // ============================================================================
 
@@ -209,12 +196,10 @@ inline constexpr int HYPERION_TEST_PATTERN_COUNT = 4; ///< Number of HyperionTes
 /// priority, so a video image replaces a forgotten effect. A test pattern (vaapiConfig.hyperionTest) overrides both.
 class cHyperionClient : public cThread {
   public:
-    /// @p display must outlive this object; @p hwDevice is referenced.
-    cHyperionClient(cVaapiDisplay *display, AVBufferRef *hwDevice);
-    ~cHyperionClient() noexcept override; ///< Calls Shutdown() unless done.
+    cHyperionClient(cVaapiDisplay *display, AVBufferRef *hwDevice); ///< @p display must outlive it; refs @p hwDevice
+    ~cHyperionClient() noexcept override;                           ///< Calls Shutdown() unless done.
     ///@{
-    /// Owns a thread, its connection and VA state: no copies, no moves.
-    cHyperionClient(const cHyperionClient &) = delete;
+    cHyperionClient(const cHyperionClient &) = delete; ///< Owns a thread, a connection, VA state: no copies, no moves.
     cHyperionClient(cHyperionClient &&) noexcept = delete;
     auto operator=(const cHyperionClient &) -> cHyperionClient & = delete;
     auto operator=(cHyperionClient &&) noexcept -> cHyperionClient & = delete;
@@ -223,8 +208,7 @@ class cHyperionClient : public cThread {
     // ========================================================================
     // === LIFECYCLE ===
     // ========================================================================
-    /// Start the sender thread; it idles while the setting is off.
-    [[nodiscard]] auto Initialize() -> bool;
+    [[nodiscard]] auto Initialize() -> bool; ///< Start the sender thread; it idles while the setting is off.
     /// Stop the thread, then disconnect, stop our effect, release the VPP and log the counters. Idempotent; the
     /// display must still be alive.
     auto Shutdown() -> void;
@@ -239,15 +223,13 @@ class cHyperionClient : public cThread {
     // ========================================================================
     // === CONNECTION ===
     // ========================================================================
-    /// Connect to `server` and queue the registration; a failure is logged once until it changes.
-    [[nodiscard]] auto Connect() -> bool;
+    [[nodiscard]] auto Connect() -> bool; ///< Connect to `server`, queue the registration; logs each new failure once
     /// Close the connection; Hyperion drops our priority with it. A @p failure is logged and delays the retry.
     auto Disconnect(std::string_view failure = {}) -> void;
     /// Send @p packet and wait for its reply, together within HYPERION_IO_TIMEOUT_MS; false with the reason in
     /// @p failure.
     [[nodiscard]] auto Exchange(std::span<const uint8_t> packet, std::string &failure) -> bool;
-    /// Build the Register and Image requests on first use: a client idling with the setting off needs none.
-    auto PreparePackets() -> void;
+    auto PreparePackets() -> void; ///< Build the Register and Image requests on first use: an idle client needs none
     /// Consume the replies received so far; with @p wait, also wait until @p deadlineMs for the answer to our
     /// request, the one carrying our priority. False with the reason in @p failure.
     [[nodiscard]] auto ReadReplies(bool wait, uint64_t deadlineMs, std::string &failure) -> bool;
@@ -257,8 +239,7 @@ class cHyperionClient : public cThread {
     // ========================================================================
     // === EFFECTS (JSON-RPC) ===
     // ========================================================================
-    /// Close the JSON-RPC connection.
-    auto JsonDisconnect() -> void;
+    auto JsonDisconnect() -> void; ///< Close the JSON-RPC connection.
     /// True, and closed here too, when Hyperion has closed the kept JSON-RPC connection: it stopped, or its web
     /// server did.
     [[nodiscard]] auto JsonPeerClosed() -> bool;
@@ -266,12 +247,10 @@ class cHyperionClient : public cThread {
     /// answer in @p response. A kept connection Hyperion closed meanwhile is reopened once; waits watch @p abort.
     [[nodiscard]] auto JsonRequest(std::string_view body, std::string &response, std::string &failure,
                                    const std::atomic<bool> &abort) -> bool;
-    /// Read Hyperion's effect names into vaapiConfig.
-    auto ListEffects() -> void;
+    auto ListEffects() -> void; ///< Read Hyperion's effect names into vaapiConfig.
     /// Log a JSON-RPC failure once until it changes, and hold back the next request for HYPERION_RECONNECT_MS.
     auto ReportJsonFailure(std::string_view failure) -> void;
-    /// Start the effect @p name, or check that it still runs.
-    auto RunEffect(const std::string &name, uint64_t now) -> void;
+    auto RunEffect(const std::string &name, uint64_t now) -> void; ///< Start effect @p name, or check it still runs
     /// Stop the effect we started, if any; false with the reason in @p failure. Socket waits watch @p abort, the
     /// HYPERION_EFFECT_SETTLE_MS pauses between end checks do not.
     [[nodiscard]] auto StopEffect(const std::atomic<bool> &abort, std::string &failure) -> bool;

@@ -83,7 +83,7 @@ cVaapiOsdProvider::~cVaapiOsdProvider() noexcept {
             osd->provider_.store(nullptr, std::memory_order_release);
         }
         if (!state_->activeOsds.empty()) {
-            isyslog("vaapivideo/osd: provider destroyed with %zu OSDs still alive -- orphaned",
+            dsyslog("vaapivideo/osd: provider destroyed with %zu OSDs still alive -- orphaned",
                     state_->activeOsds.size());
         }
     }

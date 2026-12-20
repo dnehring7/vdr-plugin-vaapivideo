@@ -16,8 +16,8 @@
  *
  * Locking: Open/Close/Convert/Clear/Shutdown come from one thread at a time, the "demux thread" (the
  * player's thread; VDR's main thread before it starts and after it is joined). Action() is the SOLE
- * owner of the cOsd, so OSD access needs no lock; only the cue queue (cueMutex_) and the
- * hideRequested_ atomic cross threads.
+ * owner of the cOsd, so OSD access needs no lock; only the cue queue (cueMutex) and the
+ * hideRequested atomic cross threads.
  *
  * cVaapiSpuDecoder (dvd plugin): VDR's own DVD subpicture decoder, re-timed against the frame on screen.
  */
@@ -51,7 +51,7 @@ class cOsd;
 class cVaapiDevice;
 
 // ============================================================================
-// === SUBTITLE CONVERTER CLASS ===
+// === SUBTITLE CONVERTER ===
 // ============================================================================
 
 /// Threaded subtitle converter: decodes text (SubRip/ASS/mov_text) and bitmap (DVB/PGS/VobSub) cues and
@@ -59,12 +59,11 @@ class cVaapiDevice;
 /// solely owns the cOsd (see the file header).
 class cSubtitleConverter final : public cThread {
   public:
-    /// Starts the pacing thread immediately (see the note above the definition); @p device is borrowed.
-    explicit cSubtitleConverter(cVaapiDevice *device);
+    /// Starts the pacing thread immediately (see the note above the definition); @p vaapiDevice is borrowed.
+    explicit cSubtitleConverter(cVaapiDevice *vaapiDevice);
     ~cSubtitleConverter() noexcept override; ///< Calls Shutdown().
     ///@{
-    /// Owns a thread and an OSD: no copies, no moves.
-    cSubtitleConverter(const cSubtitleConverter &) = delete;
+    cSubtitleConverter(const cSubtitleConverter &) = delete; ///< Owns a thread and an OSD: no copies, no moves.
     cSubtitleConverter(cSubtitleConverter &&) noexcept = delete;
     auto operator=(const cSubtitleConverter &) -> cSubtitleConverter & = delete;
     auto operator=(cSubtitleConverter &&) noexcept -> cSubtitleConverter & = delete;
@@ -76,9 +75,9 @@ class cSubtitleConverter final : public cThread {
     /// A rendered line plus its color. Public only for the file-local markup parser in subtitle.cpp.
     /// Color is per line because broadcaster SRT/ASS can switch `<font color>` mid-cue.
     struct Line {
-        bool hasColor{false};   ///< whether the cue specified a color at all
+        bool hasColor{false};   ///< Whether the cue specified a color at all
         uint32_t rgb{0xFFFFFF}; ///< 0xRRGGBB foreground, honored only when hasColor (else white)
-        std::string text;       ///< line text, markup already stripped
+        std::string text;       ///< Line text, markup already stripped
     };
 
     // ========================================================================
@@ -118,19 +117,19 @@ class cSubtitleConverter final : public cThread {
     /// copy does not deep-copy the pixel buffer.
     struct BitmapRegion {
         std::shared_ptr<const cBitmap> bitmap; ///< VDR indexed bitmap (palette + pixels); read-only after decode
-        int x{};                               ///< top-left X on the subtitle canvas (pre-scale)
-        int y{};                               ///< top-left Y on the subtitle canvas (pre-scale)
+        int x{};                               ///< Top-left X on the subtitle canvas (pre-scale)
+        int y{};                               ///< Top-left Y on the subtitle canvas (pre-scale)
     };
 
     /// A cue is either text (lines) or bitmap (regions) -- never both: a track is purely text or
     /// purely bitmap, so Action() picks the renderer by which vector is non-empty.
     struct Cue {
-        int canvasH{};                     ///< subtitle display height (bitmap cues), for OSD scaling
-        int canvasW{};                     ///< subtitle display width (bitmap cues), for OSD scaling
+        int canvasH{};                     ///< Subtitle display height (bitmap cues), for OSD scaling
+        int canvasW{};                     ///< Subtitle display width (bitmap cues), for OSD scaling
         int64_t end90k{};                  ///< 90 kHz window end
-        std::vector<Line> lines;           ///< text path: the cue's text, one entry per source line
-        std::vector<BitmapRegion> regions; ///< bitmap path: regions, empty for text cues
-        uint64_t serial{};                 ///< monotonic queue id; dedups redraws even when two pages share a PTS
+        std::vector<Line> lines;           ///< Text path: the cue's text, one entry per source line
+        std::vector<BitmapRegion> regions; ///< Bitmap path: regions, empty for text cues
+        uint64_t serial{};                 ///< Monotonic queue id; dedups redraws even when two pages share a PTS
         int64_t start90k{};                ///< 90 kHz window start; Action() shows while start <= clock < end
     };
 
@@ -149,39 +148,39 @@ class cSubtitleConverter final : public cThread {
     // ========================================================================
     // === SYNCHRONIZATION ===
     // ========================================================================
-    mutable cMutex cueMutex_; ///< the only lock: guards cues_ across the demux <-> Action handoff
+    mutable cMutex cueMutex; ///< The only lock: guards cues across the demux <-> Action handoff
 
     // ========================================================================
     // === INPUT (demux thread) ===
     // ========================================================================
-    std::unique_ptr<AVCodecContext, FreeAVCodecContext> codecCtx_; ///< decoder; demux-thread only, hence unlocked
-    std::deque<Cue> cues_;      ///< pending cues in ascending start order, for Action()'s scan
-    cVaapiDevice *device_;      ///< borrowed (player outlives us): clock + OSD-size source
-    uint64_t nextCueSerial_{1}; ///< next serial to hand out (never 0, which means "nothing shown"); demux-thread only
+    std::unique_ptr<AVCodecContext, FreeAVCodecContext> codecCtx; ///< Decoder; demux-thread only, hence unlocked
+    std::deque<Cue> cues;      ///< Pending cues in ascending start order, for Action()'s scan
+    cVaapiDevice *device;      ///< Borrowed (player outlives us): clock + OSD-size source
+    uint64_t nextCueSerial{1}; ///< Next serial to hand out (never 0, which means "nothing shown"); demux-thread only
 
     // ========================================================================
     // === RENDERING (Action thread) ===
     // ========================================================================
-    std::atomic<bool> hideRequested_{false}; ///< Close()/Clear() ask Action() to clear the screen on its own thread
-    cOsd *osd_{};                            ///< live OSD; Action-thread only, hence unlocked
+    std::atomic<bool> hideRequested{false}; ///< Close()/Clear() ask Action() to clear the screen on its own thread
+    cOsd *osd{};                            ///< Live OSD; Action-thread only, hence unlocked
     ///@{
     /// Geometry of the live OSD (px): a same-shape successor cue reuses it (clear + redraw) instead of
-    /// reallocating the dumb buffer + KMS framebuffer. Action-thread only, valid while osd_ != nullptr.
-    /// osdLeft_ is 0 for text bands (full width); bitmap cues place the OSD at the scaled region
+    /// reallocating the dumb buffer + KMS framebuffer. Action-thread only, valid while osd != nullptr.
+    /// osdLeft is 0 for text bands (full width); bitmap cues place the OSD at the scaled region
     /// bounding box, so reuse must match the left edge too.
-    int osdAreaHeight_{};
-    int osdAreaWidth_{};
-    int osdLeft_{};
-    int osdTop_{};
+    int osdAreaHeight{};
+    int osdAreaWidth{};
+    int osdLeft{};
+    int osdTop{};
     ///@}
-    uint64_t shownCueSerial_{}; ///< Cue::serial on screen now (0 = nothing); dedups redraws. Action-thread only.
+    uint64_t shownCueSerial{}; ///< Cue::serial on screen now (0 = nothing); dedups redraws. Action-thread only.
 
     // ========================================================================
     // === THREAD CONTROL ===
     // ========================================================================
-    std::atomic<bool> hasExited_{true};    ///< Set by Action() before it returns; Shutdown() checks it after Cancel()
-    std::atomic<bool> hasShutdown_{false}; ///< guards double teardown (dtor + an explicit Shutdown())
-    std::atomic<bool> stopping_{false};    ///< Shutdown() tells Action() to exit
+    std::atomic<bool> hasExited{true};    ///< Set by Action() before it returns; Shutdown() checks it after Cancel()
+    std::atomic<bool> hasShutdown{false}; ///< Guards double teardown (dtor + an explicit Shutdown())
+    std::atomic<bool> stopping{false};    ///< Shutdown() tells Action() to exit
 };
 
 // ============================================================================
@@ -195,12 +194,11 @@ inline constexpr size_t SUBTITLE_SPU_CLUT_ENTRIES = 16; ///< DVD subpicture colo
 /// of the display: every cue would show and hide that much early.
 class cVaapiSpuDecoder final : public cDvbSpuDecoder {
   public:
-    /// @p device is borrowed: it owns this decoder.
-    explicit cVaapiSpuDecoder(cVaapiDevice &device) : device_(device) {}
+    /// @p owner is borrowed: it owns this decoder.
+    explicit cVaapiSpuDecoder(cVaapiDevice &owner) : device(owner) {}
     ~cVaapiSpuDecoder() noexcept override = default; ///< Nothing of its own to free.
     ///@{
-    /// The device owns it and is referenced back: no copies, no moves.
-    cVaapiSpuDecoder(const cVaapiSpuDecoder &) = delete;
+    cVaapiSpuDecoder(const cVaapiSpuDecoder &) = delete; ///< Owned by the device, referenced back: no copies, no moves.
     cVaapiSpuDecoder(cVaapiSpuDecoder &&) noexcept = delete;
     auto operator=(const cVaapiSpuDecoder &) -> cVaapiSpuDecoder & = delete;
     auto operator=(cVaapiSpuDecoder &&) noexcept -> cVaapiSpuDecoder & = delete;
@@ -254,13 +252,13 @@ class cVaapiSpuDecoder final : public cDvbSpuDecoder {
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    cTimeMs clockMovedAt_{0};            ///< When lastClock_ last changed
-    std::optional<Clut> clut_;           ///< CLUT at the player's read position
-    cVaapiDevice &device_;               ///< Source of the presentation clock
-    bool inBase_{false};                 ///< Inside a base-class call: its setTime()/Empty() are not the player's
-    int64_t lastClock_{AV_NOPTS_VALUE};  ///< Presentation clock at the previous call; AV_NOPTS_VALUE = none
-    std::deque<PendingSpu> pendingSpus_; ///< Read but not yet due, in stream order
-    std::optional<uint32_t> readPts_;    ///< Player's read position (an SPU's PTS may be a genuine 0)
+    cTimeMs clockMovedAt{0};            ///< When lastClock last changed
+    std::optional<Clut> clut;           ///< CLUT at the player's read position
+    cVaapiDevice &device;               ///< Source of the presentation clock
+    bool inBase{false};                 ///< Inside a base-class call: its setTime()/Empty() are not the player's
+    int64_t lastClock{AV_NOPTS_VALUE};  ///< Presentation clock at the previous call; AV_NOPTS_VALUE = none
+    std::deque<PendingSpu> pendingSpus; ///< Read but not yet due, in stream order
+    std::optional<uint32_t> readPts;    ///< Player's read position (an SPU's PTS may be a genuine 0)
 };
 
 #endif // VDR_VAAPIVIDEO_SUBTITLE_H
