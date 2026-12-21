@@ -601,6 +601,9 @@ identically.
   resumes it.
 - **SVDRP** — `PLUG vaapivideo PLAY <uri>` accepts any URI libavformat can
   open: video, music or a picture.
+- **Other plugins** — a media browser or remote frontend starts and steers it
+  through `MediaPlayer-Control-v1.0` (see
+  [Mediaplayer remote control](#mediaplayer-remote-control)).
 - **Remote key** — bind `@vaapivideo Down Ok` to a key in `keymacros.conf`,
   or just `@vaapivideo` with **Quick action** set to `mediaplayer`, which
   also hides the main-menu entry (see [Manual zoom](#manual-zoom)).
@@ -642,7 +645,8 @@ opposite key restarts the scan in the new direction. Fast rewind steps keyframes
 backward through the container (there is no VDR index file), so the effective
 rewind smoothness depends on the file's keyframe interval; audio and
 subtitles are off during all trick modes, and reaching the file start while
-rewinding resumes normal playback.
+rewinding resumes normal playback. A live stream, without a known length to
+seek in, has slow motion forward only.
 
 ### Music
 
@@ -1040,12 +1044,13 @@ is one of them.
 
 Other plugins can query device state via VDR's `cPlugin::Service()` interface:
 
-| Service ID                     | Data type    | Description                                     |
-|--------------------------------|--------------|-------------------------------------------------|
-| `VaapiVideo-Available-v1.0`    | `bool *`     | `true` if a hardware decoder is ready           |
-| `VaapiVideo-IsReady-v1.0`      | `bool *`     | `true` if the device is fully initialized       |
-| `VaapiVideo-DeviceType-v1.0`   | `cString *`  | Human-readable device type string               |
-| `VaapiVideo-FirstPicture-v1.0` | `uint64_t *` | Whether the current stream's picture is showing |
+| Service ID                     | Data type                | Description                                     |
+|--------------------------------|--------------------------|-------------------------------------------------|
+| `VaapiVideo-Available-v1.0`    | `bool *`                 | `true` if a hardware decoder is ready           |
+| `VaapiVideo-IsReady-v1.0`      | `bool *`                 | `true` if the device is fully initialized       |
+| `VaapiVideo-DeviceType-v1.0`   | `cString *`              | Human-readable device type string               |
+| `VaapiVideo-FirstPicture-v1.0` | `uint64_t *`             | Whether the current stream's picture is showing |
+| `MediaPlayer-Control-v1.0`     | `MediaPlayerServiceV1 *` | Start and steer the mediaplayer, read its state |
 
 Passing `data == nullptr` acts as a capability probe — `Service()` returns
 `true` for any known ID without writing to the buffer.
@@ -1058,6 +1063,99 @@ decoded video picture is committed, on screen at the next vblank. Painted
 screens (black, radio, encrypted notice, mediaplayer pictures) do not count.
 Read the value before the switch and uncover once bit 0 is set and bits 63..1
 differ; `0` means no picture will come (detached, or not the primary device).
+
+### Mediaplayer remote control
+
+`MediaPlayer-Control-v1.0` lets another plugin, such as a skin's media browser
+or a web frontend's bridge, play a file, URL or `.m3u` and steer it, while
+the mediaplayer keeps its remote keys, replay bar and resume bookmarks. The
+ID names no player, so a caller uses `cPluginManager::CallFirstService()` and
+needs no header from this plugin; it declares the layout itself (4480 bytes,
+no padding):
+
+```c
+struct MediaPlayerServiceV1 {
+    uint32_t size;             /* in: sizeof(struct MediaPlayerServiceV1) */
+    uint32_t command;          /* in */
+    int64_t  value;            /* in: seek target or delta in ms, track index */
+    char     returnPlugin[64]; /* in, Play: plugin whose main menu opens at the end */
+    uint32_t result;           /* out */
+    uint32_t state;            /* out */
+    uint32_t kind;             /* out: 0 none, 1 video, 2 audio, 3 picture */
+    uint32_t session;          /* out: bumped by every playback start */
+    uint32_t entry, entries;   /* out: 1-based entry, playlist length */
+    int32_t  positionMs;       /* out */
+    int32_t  durationMs;       /* out: 0 = unknown (live stream, picture) */
+    int32_t  audioTrack;       /* out: selected audio track, -1 = none */
+    uint32_t audioTracks;      /* out */
+    int32_t  subtitleTrack;    /* out: selected subtitle track, -1 = off */
+    uint32_t subtitleTracks;   /* out */
+    char     title[256];       /* out: UTF-8 */
+    char     uri[4096];        /* in, Play: file, URL or .m3u; out: the entry playing */
+};
+```
+
+| Value | `command`      | `result`    | `state`     |
+|-------|----------------|-------------|-------------|
+| 0     | Status         | Ok          | Idle        |
+| 1     | Play           | Inactive    | Opening     |
+| 2     | Stop           | Invalid     | Playing     |
+| 3     | Pause          | WrongThread | Paused      |
+| 4     | Resume         | Failed      | FastForward |
+| 5     | SeekAbsolute   |             | FastRewind  |
+| 6     | SeekRelative   |             | SlowForward |
+| 7     | Next           |             | SlowRewind  |
+| 8     | Previous       |             |             |
+| 9     | FastForward    |             |             |
+| 10    | FastRewind     |             |             |
+| 11    | SelectAudio    |             |             |
+| 12    | SelectSubtitle |             |             |
+
+- Every call fills in the state, so a command's reply already carries it.
+  `Ok` means accepted: Play and Stop take effect in the plugin's
+  `MainThreadHook()`, after VDR has finished dispatching the key that may
+  have led to the call, and seeks, steps and opens finish on the demux
+  thread, so the reply may still show the old phase. `Inactive`: nothing
+  plays, or an entry still opens (only Stop, Next and Previous act then).
+  `Invalid` also answers a seek or trick command on a picture or on an entry
+  without a known length (`durationMs` 0, a live stream). `Failed`: Play
+  found no ready vaapivideo device or an empty playlist.
+- Play of a local song or picture plays its folder's files of that kind from
+  it, sorted by name, as the file browser does: an album plays on, pictures
+  step and run as a slideshow.
+- SelectAudio and SelectSubtitle (`value` -1 = off) go through VDR's device,
+  as its Audio and Subtitles menus, which therefore show the pick. Track `n`
+  is VDR's `ttAudioFirst + n` or `ttSubtitleFirst + n`, so
+  `cDevice::PrimaryDevice()->GetTrack()` gives its language and description.
+- Status works on any thread; off the VDR main thread it answers with the
+  state sampled in the last main-loop pass (up to a second old), as the
+  control and VDR's setup must not be touched there. Every other command
+  needs the main thread (the caller's OSD or `MainThreadHook()`), as it
+  drives the state machine of the replay keys; it shows no replay bar, as a
+  caller's menu may hold the OSD.
+- `returnPlugin` (a plugin name, `""` for the file browser) is opened with
+  `cRemote::CallPlugin()` when the viewer leaves with Stop or Back, and at
+  the end of playback; its `MainMenuAction()` decides what to show, for
+  example the browser again. The Stop command returns to live TV: the caller
+  is in charge then. A playback that ends behind an open menu ends without
+  that return, which would replace the menu.
+- When state, kind, entry, session or a selected track differ from the last
+  event, the player calls `CallAllServices("MediaPlayer-Event-v1.0", &state)`
+  on the main thread with the same struct, so a listener follows the playback
+  without polling and polls Status only for the position. It compares once
+  per main-loop pass: two quick changes can arrive as one event, and the last
+  event always matches the player. The buffer lives for the call only: copy
+  it (`memcpy`) to keep it.
+
+```cpp
+MediaPlayerServiceV1 req{};
+req.size = sizeof(req);
+req.command = 1; // Play
+std::snprintf(req.uri, sizeof(req.uri), "%s", path);
+std::snprintf(req.returnPlugin, sizeof(req.returnPlugin), "%s", "myskin");
+if (cPluginManager::CallFirstService("MediaPlayer-Control-v1.0", &req) && req.result == 0)
+    return osEnd; // close the menu, the player takes over
+```
 
 
 ## Troubleshooting

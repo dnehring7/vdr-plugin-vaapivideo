@@ -11,6 +11,7 @@
  *   4. Initialize()   -- cVaapiDevice created; hardware opened unless --detached
  *   5. Start()        -- attached: confirm primary; detached: arm the attach gate
  *   6. Housekeeping() -- periodic main-loop tick: saves bookmarks staged off the main thread
+ *      MainThreadHook() -- every main-loop pass: runs staged mediaplayer service commands, announces its state
  *   7. Stop()         -- plugin cleanup; VDR still owns cVaapiDevice
  *   8. Destructor     -- trivial; VDR destroys cVaapiDevice via cDevice::Shutdown()
  */
@@ -926,6 +927,7 @@ class cVaapiVideoPlugin : public cPlugin {
     [[nodiscard]] auto Initialize() -> bool override;
     [[nodiscard]] auto MainMenuAction() -> cOsdObject * override;
     [[nodiscard]] auto MainMenuEntry() -> const char * override;
+    auto MainThreadHook() -> void override;
     [[nodiscard]] auto ProcessArgs(int argc, char **argv) -> bool override;
     [[nodiscard]] auto Service(const char *serviceId, void *data = nullptr) -> bool override;
     [[nodiscard]] auto SetupMenu() -> cMenuSetupPage * override;
@@ -1062,6 +1064,8 @@ auto cVaapiVideoPlugin::MainMenuEntry() -> const char * {
     return vaapiConfig.quickAction.load(std::memory_order_relaxed) == QuickAction::Off ? tr("VAAPI Video") : nullptr;
 }
 
+auto cVaapiVideoPlugin::MainThreadHook() -> void { MediaPlayerMainThreadHook(); }
+
 auto cVaapiVideoPlugin::ProcessArgs(int argc, char **argv) -> bool {
     static constexpr std::array<option, 8> kLongOptions = {
         {{.name = "audio", .has_arg = required_argument, .flag = nullptr, .val = 'a'},
@@ -1142,6 +1146,7 @@ auto cVaapiVideoPlugin::ProcessArgs(int argc, char **argv) -> bool {
 //   "VaapiVideo-IsReady-v1.0"      -- bool*     -- device fully initialized (not detached)
 //   "VaapiVideo-DeviceType-v1.0"   -- cString*  -- device type ("VAAPI"; "N/A" without a device)
 //   "VaapiVideo-FirstPicture-v1.0" -- uint64_t* -- stream count << 1 | first picture committed; 0: none to come
+//   "MediaPlayer-Control-v1.0"     -- MediaPlayerServiceV1* -- mediaplayer command in, playback state out
 auto cVaapiVideoPlugin::Service(const char *serviceId, void *data) -> bool {
     if (serviceId == nullptr) {
         return false;
@@ -1172,6 +1177,25 @@ auto cVaapiVideoPlugin::Service(const char *serviceId, void *data) -> bool {
         if (data != nullptr) {
             *static_cast<uint64_t *>(data) = vaapiDevice ? vaapiDevice->GetFirstPicture() : 0;
         }
+        return true;
+    }
+
+    // Player-neutral ID: the caller need not know which plugin plays. Another size is another layout: false lets
+    // CallFirstService() try the next plugin.
+    if (strcmp(serviceId, "MediaPlayer-Control-v1.0") == 0) {
+        if (data == nullptr) {
+            return true;
+        }
+        // Copied in and out, not cast: the buffer is an object of the caller's own declaration of the layout.
+        uint32_t size = 0;
+        std::memcpy(&size, data, sizeof(size));
+        if (size != sizeof(MediaPlayerServiceV1)) {
+            return false;
+        }
+        MediaPlayerServiceV1 request;
+        std::memcpy(&request, data, sizeof(request));
+        ServeMediaPlayerRequest(request);
+        std::memcpy(data, &request, sizeof(request));
         return true;
     }
 

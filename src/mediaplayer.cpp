@@ -57,6 +57,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -83,6 +84,7 @@ extern "C" {
 #include <libavcodec/defs.h>
 #include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
+#include <libavformat/avio.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/common.h>
@@ -205,7 +207,7 @@ constexpr std::array<std::string_view, 2> MEDIAPLAYER_PLAYLIST_EXTENSIONS{{".m3u
 constexpr size_t MEDIAPLAYER_PLAYLIST_MAX_BYTES = size_t{8} * 1024 * 1024;
 
 /// URI schemes handed straight to libavformat, never resolved as paths: HLS .m3u8 over http(s) skips the
-/// local m3u parser, and an M3U line with a `file://` URL is not mangled into `<playlist-dir>/file:...`.
+/// local m3u parser, and an M3U line with a `file:` URL is not mangled into `<playlist-dir>/file:...`.
 constexpr std::array<std::string_view, 4> MEDIAPLAYER_URL_SCHEMES{{"file://", "http://", "https://", "ftp://"}};
 
 /// std::tolower() for a char: the unsigned char cast keeps bytes >= 0x80 out of undefined behavior.
@@ -316,6 +318,36 @@ constexpr std::array<std::string_view, 4> MEDIAPLAYER_URL_SCHEMES{{"file://", "h
 [[nodiscard]] auto IsNamedPipe(std::string_view path) -> bool {
     std::error_code ec;
     return !HasUrlScheme(path) && std::filesystem::is_fifo(std::filesystem::path{path}, ec);
+}
+
+/// @p uri (a local song or picture) and its folder's files of that kind in browser order, so an album plays on and
+/// pictures run as a slideshow; @p uri keeps its spelling, as StartPlayback() looks it up. Else empty.
+[[nodiscard]] auto ListFolderOfKind(const std::string &uri) -> std::vector<PlaylistEntry> {
+    const bool audio = IsAudioUri(uri);
+    // As the browser classifies: a video extension or URL wins (".dts" also ends in ".ts").
+    const auto isKind = [audio](std::string_view name) -> bool {
+        return !IsMediaUri(name) && (audio ? IsAudioUri(name) : IsPictureUri(name));
+    };
+    if (!isKind(uri)) {
+        return {};
+    }
+    const std::string dir = Dirname(uri);
+    const std::string prefix = dir == "/" ? dir : dir + '/';
+    const std::string selected = Basename(uri);
+    std::vector<PlaylistEntry> folder;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it{dir, ec}, end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        std::error_code typeEc;
+        if (!name.starts_with('.') && isKind(name) && it->is_regular_file(typeEc)) {
+            folder.push_back({.title = name, .uri = name == selected ? uri : prefix + name});
+        }
+    }
+    std::ranges::sort(folder, {}, &PlaylistEntry::title);
+    if (ec || std::ranges::find(folder, uri, &PlaylistEntry::uri) == folder.end()) {
+        return {};
+    }
+    return folder;
 }
 
 /// One canonical spelling for the bookmark identity (matches the browser's canonicalized currentDir).
@@ -659,6 +691,12 @@ namespace {
     static bool pending = false;
     return pending;
 }
+
+/// A service Play for MediaPlayerMainThreadHook() to launch. Main thread only, no lock.
+[[nodiscard]] auto PendingLaunch() -> std::function<void()> & {
+    static std::function<void()> launch;
+    return launch;
+}
 } // namespace
 
 auto RequestBrowserReopen() -> void {
@@ -671,7 +709,8 @@ auto RequestBrowserReopen() -> void {
     }
 }
 
-auto StartPlayback(PlaylistEntry origin, std::vector<PlaylistEntry> folder) -> StartPlaybackResult {
+auto StartPlayback(PlaylistEntry origin, std::vector<PlaylistEntry> folder, const char *returnPlugin, bool deferLaunch)
+    -> StartPlaybackResult {
     if (origin.uri.empty()) [[unlikely]] {
         esyslog("vaapivideo/mediaplayer: cannot play -- empty URI");
         return StartPlaybackResult::EmptyPlaylist;
@@ -733,11 +772,212 @@ auto StartPlayback(PlaylistEntry origin, std::vector<PlaylistEntry> folder) -> S
         }
     }
     // cControl::Launch takes ownership and destroys via cControl::Shutdown / next Launch.
-    cControl::Launch(new cVaapiControl(std::move(origin.uri), std::move(entries), startIndex, resumeMs, isPlaylist));
+    auto launch = [uri = std::move(origin.uri), rows = std::move(entries), startIndex, resumeMs, isPlaylist,
+                   returnPlugin]() mutable -> void {
+        cControl::Launch(
+            new cVaapiControl(std::move(uri), std::move(rows), startIndex, resumeMs, isPlaylist, returnPlugin));
+    };
+    if (deferLaunch) {
+        PendingLaunch() = std::move(launch);
+    } else {
+        launch();
+    }
     return StartPlaybackResult::Started;
 }
 
 auto TakeBrowserReopen() noexcept -> bool { return std::exchange(PendingBrowserReopen(), false); }
+
+// ============================================================================
+// === REMOTE CONTROL SERVICE ===
+// ============================================================================
+
+namespace {
+/// The fields whose change MediaPlayer-Event-v1.0 announces; position ticks are left out.
+struct EventKey {
+    uint32_t state{0};         ///< MediaPlayerServiceV1::state
+    uint32_t kind{0};          ///< MediaPlayerServiceV1::kind
+    uint32_t session{0};       ///< MediaPlayerServiceV1::session
+    uint32_t entry{0};         ///< MediaPlayerServiceV1::entry
+    int32_t audioTrack{-1};    ///< MediaPlayerServiceV1::audioTrack
+    int32_t subtitleTrack{-1}; ///< MediaPlayerServiceV1::subtitleTrack
+
+    /// Lets MediaPlayerMainThreadHook() broadcast only on a change.
+    [[nodiscard]] auto operator==(const EventKey &) const noexcept -> bool = default;
+};
+
+/// The hook's last state, for Status off the main thread: there cControl::Control() gives up after 100 ms (a false
+/// Idle), and GetReplayMode() reads VDR's Setup, which menus rewrite unlocked.
+struct StateSample {
+    cMutex mutex;               ///< Guards state
+    MediaPlayerServiceV1 state; ///< As FillServiceState() left it
+};
+
+/// Key of the event broadcast last. Main thread only, no lock.
+[[nodiscard]] auto LastEventKey() -> EventKey & {
+    static EventKey last;
+    return last;
+}
+
+/// The state MediaPlayerMainThreadHook() sampled last.
+[[nodiscard]] auto LatestSample() -> StateSample & {
+    static StateSample sample;
+    return sample;
+}
+
+/// Number of the latest playback (MediaPlayerServiceV1::session): bumped by every control, kept once it ended.
+[[nodiscard]] auto LatestSession() -> std::atomic<uint32_t> & {
+    static std::atomic<uint32_t> latest{0};
+    return latest;
+}
+
+/// A service Stop for MediaPlayerMainThreadHook() to carry out. Main thread only, no lock.
+[[nodiscard]] auto PendingStop() -> bool & {
+    static bool pending = false;
+    return pending;
+}
+
+/// Write @p text into the fixed service field @p field, NUL-padded; cut short at a UTF-8 character boundary.
+auto CopyServiceText(std::span<char> field, std::string_view text) -> void {
+    size_t length = std::min(text.size(), field.size() - 1);
+    while (length > 0 && length < text.size() && (static_cast<unsigned char>(text.at(length)) & 0xC0U) == 0x80U) {
+        --length; // a continuation byte: the cut would split a character
+    }
+    std::fill(std::ranges::copy(text.substr(0, length), field.begin()).out, field.end(), '\0');
+}
+
+/// Reset the state fields of @p out to Idle, then let a running mediaplayer control fill them in. Main thread.
+auto FillServiceState(MediaPlayerServiceV1 &out) -> void {
+    out.state = static_cast<uint32_t>(MediaPlayerState::Idle);
+    out.kind = static_cast<uint32_t>(MediaPlayerKind::None);
+    out.session = LatestSession().load(std::memory_order_acquire);
+    out.entry = 0;
+    out.entries = 0;
+    out.positionMs = 0;
+    out.durationMs = 0;
+    out.audioTrack = -1;
+    out.audioTracks = 0;
+    out.subtitleTrack = -1;
+    out.subtitleTracks = 0;
+    CopyServiceText(out.title, {});
+    CopyServiceText(out.uri, {});
+    // The lock keeps a Launch() or Shutdown() on another thread from deleting the control under the read.
+    cMutexLock lock;
+    if (const auto *control = dynamic_cast<const cVaapiControl *>(cControl::Control(lock, true))) {
+        control->ReportState(out);
+    }
+}
+
+/// The text of a fixed service field up to its NUL; the whole field when it has none.
+[[nodiscard]] auto ServiceText(std::span<const char> field) noexcept -> std::string_view {
+    return {field.data(), static_cast<size_t>(std::ranges::find(field, '\0') - field.begin())};
+}
+
+/// Play: validate the request's strings, then start the URI with its folder, as the browser does.
+[[nodiscard]] auto StartRemotePlayback(const MediaPlayerServiceV1 &request) -> MediaPlayerResult {
+    const std::string_view uri = ServiceText(request.uri);
+    const std::string_view returnTo = ServiceText(request.returnPlugin);
+    if (uri.empty() || uri.size() == request.uri.size() || returnTo.size() == request.returnPlugin.size()) {
+        return MediaPlayerResult::Invalid; // no URI, or a field without its NUL
+    }
+    const char *returnPlugin = nullptr;
+    if (!returnTo.empty()) {
+        cPlugin *plugin = cPluginManager::GetPlugin(request.returnPlugin.data());
+        if (plugin == nullptr) {
+            return MediaPlayerResult::Invalid;
+        }
+        returnPlugin = plugin->Name(); // not the caller's buffer: cRemote::CallPlugin() keeps the pointer
+    }
+    const StartPlaybackResult started = StartPlayback(PlaylistEntry{.title = Basename(uri), .uri = std::string{uri}},
+                                                      ListFolderOfKind(std::string{uri}), returnPlugin,
+                                                      /*deferLaunch=*/true);
+    return started == StartPlaybackResult::Started ? MediaPlayerResult::Ok : MediaPlayerResult::Failed;
+}
+
+/// Run @p request's command, any but Status; returns its result.
+[[nodiscard]] auto RunServiceCommand(const MediaPlayerServiceV1 &request) -> MediaPlayerResult {
+    if (request.command > static_cast<uint32_t>(MediaPlayerCommand::SelectSubtitle)) [[unlikely]] {
+        return MediaPlayerResult::Invalid;
+    }
+    if (cThread::IsMainThread() == 0) [[unlikely]] {
+        return MediaPlayerResult::WrongThread; // the replay state machine belongs to the main thread, as its keys
+    }
+    const auto command = static_cast<MediaPlayerCommand>(request.command);
+    if (command == MediaPlayerCommand::Play) {
+        return StartRemotePlayback(request);
+    }
+    cMutexLock lock;
+    auto *control = dynamic_cast<cVaapiControl *>(cControl::Control(lock, true));
+    if (command == MediaPlayerCommand::Stop) {
+        // A pending Play is dropped, a playback (even a finished one behind a menu) ends in the hook.
+        const bool launchDropped = static_cast<bool>(std::exchange(PendingLaunch(), {}));
+        PendingStop() = control != nullptr;
+        return control != nullptr || launchDropped ? MediaPlayerResult::Ok : MediaPlayerResult::Inactive;
+    }
+    if (control == nullptr) {
+        return MediaPlayerResult::Inactive;
+    }
+    return control->RemoteCommand(command, request.value);
+}
+} // namespace
+
+auto MediaPlayerMainThreadHook() -> void {
+    // Here, not in the service call: after a MainMenuAction() that returns no menu, VDR's key dispatch still uses
+    // the control it fetched before.
+    const bool stop = std::exchange(PendingStop(), false);
+    {
+        cMutexLock lock;
+        if (auto *control = dynamic_cast<cVaapiControl *>(cControl::Control(lock, true));
+            control != nullptr && (stop || control->EndsBehindMenu())) {
+            cControl::Shutdown(); // as VDR's main loop on osEnd: the bookmark is saved, the control deleted
+        }
+    }
+    if (const auto launch = std::exchange(PendingLaunch(), {})) {
+        launch();
+    }
+    MediaPlayerServiceV1 event;
+    FillServiceState(event);
+    {
+        StateSample &sample = LatestSample();
+        const cMutexLock lock(&sample.mutex);
+        sample.state = event;
+    }
+    const EventKey key{.state = event.state,
+                       .kind = event.kind,
+                       .session = event.session,
+                       .entry = event.entry,
+                       .audioTrack = event.audioTrack,
+                       .subtitleTrack = event.subtitleTrack};
+    if (key == LastEventKey()) {
+        return;
+    }
+    LastEventKey() = key;
+    (void)cPluginManager::CallAllServices("MediaPlayer-Event-v1.0", &event);
+}
+
+auto ServeMediaPlayerRequest(MediaPlayerServiceV1 &request) -> void {
+    MediaPlayerResult result = MediaPlayerResult::Ok;
+    if (request.command != static_cast<uint32_t>(MediaPlayerCommand::Status)) {
+        result = RunServiceCommand(request);
+        dsyslog("vaapivideo/mediaplayer: service command %u -- result %u", request.command,
+                static_cast<unsigned>(result));
+    }
+    if (cThread::IsMainThread() != 0) {
+        FillServiceState(request);
+    } else {
+        MediaPlayerServiceV1 reply;
+        {
+            StateSample &sample = LatestSample();
+            const cMutexLock lock(&sample.mutex);
+            reply = sample.state;
+        }
+        reply.size = request.size; // the in fields stay the caller's
+        reply.command = request.command;
+        reply.value = request.value;
+        reply.returnPlugin = request.returnPlugin;
+        request = reply;
+    }
+    request.result = static_cast<uint32_t>(result);
+}
 
 // ============================================================================
 // === MEDIA SOURCE ===
@@ -1186,6 +1426,12 @@ auto cVaapiMediaSource::Close() noexcept -> void {
     // Upfront, so a failed seek leaves no stale discard window armed.
     discardAudioBefore90k = AV_NOPTS_VALUE;
     discardVideoBefore90k = AV_NOPTS_VALUE;
+    // A live stream (no length, no byte seeks) cannot seek, yet the failing timestamp search can rewind the read
+    // into the probe buffer: packets older than the audio high-water mark would come again and stall the demux.
+    if (formatCtx->duration <= 0 && formatCtx->pb != nullptr && (formatCtx->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0) {
+        dsyslog("vaapivideo/mediaplayer: cannot seek -- live stream");
+        return false;
+    }
     // Zero-based 90 kHz target plus the origin, in the seek stream's time base (av_seek_frame's units).
     const AVRational dstTb = formatCtx->streams[seekStreamIndex]->time_base;
     // As in Rebase90k: av_rescale_q divides by dstTb.num here, so a corrupt zero would raise SIGFPE.
@@ -1778,13 +2024,15 @@ auto cVaapiPlayer::RequestEntryStep(int step) -> void {
     WakeDemux();
 }
 
-auto cVaapiPlayer::RequestJump(SeekOrigin origin) -> void {
-    // Delta before origin, the reverse of Action()'s consume order: a racing consume never pairs the new
-    // origin with a stale delta.
-    ArmDemuxInterrupt();
-    seekDeltaMs.store(0, std::memory_order_relaxed);
-    seekOrigin.store(origin, std::memory_order_release);
-    seekPending.store(true, std::memory_order_release);
+auto cVaapiPlayer::RequestJump(SeekOrigin origin, int64_t deltaMs) -> void {
+    {
+        // One locked request: a consume between separate stores would pair the origin with another delta.
+        const cMutexLock lock(&seekMutex);
+        ArmDemuxInterrupt();
+        seekOrigin = origin;
+        seekDeltaMs = deltaMs;
+        seekPending.store(true, std::memory_order_release);
+    }
     WakeDemux();
 }
 
@@ -1792,11 +2040,14 @@ auto cVaapiPlayer::RequestSeek(int64_t deltaMs) -> void {
     if (deltaMs == 0) {
         return;
     }
-    // fetch_add, not store, so rapid repeats sum: 5x kRight in one demux cycle = +50 s, not +10 s.
-    // Repeat-rate shaping is VDR's RcRepeatDelay/RcRepeatDelta.
-    ArmDemuxInterrupt();
-    seekDeltaMs.fetch_add(deltaMs, std::memory_order_relaxed);
-    seekPending.store(true, std::memory_order_release);
+    {
+        // Added, so rapid repeats sum (5x kRight in one demux cycle = +50 s), also onto a staged jump.
+        // Repeat-rate shaping is VDR's RcRepeatDelay/RcRepeatDelta.
+        const cMutexLock lock(&seekMutex);
+        ArmDemuxInterrupt();
+        seekDeltaMs += deltaMs;
+        seekPending.store(true, std::memory_order_release);
+    }
     WakeDemux();
 }
 
@@ -1829,7 +2080,7 @@ auto cVaapiPlayer::RequestSeek(int64_t deltaMs) -> void {
     return bm;
 }
 
-[[nodiscard]] auto cVaapiPlayer::GetCurrentEntryUri() const -> std::string {
+[[nodiscard]] auto cVaapiPlayer::GetCurrentEntryUri() const -> const std::string & {
     const size_t idx = currentIndex.load(std::memory_order_acquire);
     return idx < playlist.size() ? playlist.at(idx).uri : originUri;
 }
@@ -2016,18 +2267,19 @@ auto cVaapiPlayer::RunDemux() -> void {
     // and dispatch one packet (or one reverse trick step). EOF advances the playlist; EAGAIN sleeps.
     while (!stopping.load(std::memory_order_acquire)) {
         // -- seek ----------------------------------------------------------------
-        // Seeks arriving between iterations coalesce via RequestSeek()'s fetch_add, on top of a staged jump.
-        if (seekPending.exchange(false, std::memory_order_acq_rel)) {
-            // The command is latched, so the interrupt has done its job. Clear it before PerformSeek():
-            // av_seek_frame() polls the same callback, and a still-set flag would abort the seek. A newer
-            // seek during PerformSeek re-arms it and is serviced next iteration.
-            ioInterrupt.store(false, std::memory_order_release);
-            // Origin before delta, the reverse of RequestJump()'s staging order.
-            const SeekOrigin origin = seekOrigin.exchange(SeekOrigin::Current, std::memory_order_acq_rel);
-            // seekPending + seekDeltaMs is not atomic: a key between the two swaps can leave seekPending set
-            // with the delta already taken, and a relative seek by 0 would flush for no movement.
-            if (const int64_t deltaMs = seekDeltaMs.exchange(0, std::memory_order_relaxed);
-                origin != SeekOrigin::Current || deltaMs != 0) {
+        if (seekPending.load(std::memory_order_acquire)) {
+            SeekOrigin origin = SeekOrigin::Current;
+            int64_t deltaMs = 0;
+            {
+                const cMutexLock lock(&seekMutex);
+                // Latched, so the interrupt is done; cleared first, as av_seek_frame() polls the same callback and
+                // would abort. A newer request re-arms it.
+                ioInterrupt.store(false, std::memory_order_release);
+                origin = std::exchange(seekOrigin, SeekOrigin::Current);
+                deltaMs = std::exchange(seekDeltaMs, 0);
+                seekPending.store(false, std::memory_order_release);
+            }
+            if (origin != SeekOrigin::Current || deltaMs != 0) { // +x and -x before a consume cancel out
                 // A held pre-seek AU after the flush would push an old-PTS frame through the new GOP and
                 // trigger stale-jitter / catch-up cycles. A failed seek moved nothing: the AU stays next.
                 const bool moved = PerformSeek(origin, deltaMs);
@@ -2382,6 +2634,7 @@ auto cVaapiPlayer::CloseCurrentEntry() noexcept -> void {
     {
         const cMutexLock infoLock(&entryInfoMutex);
         entryInfoText.clear();
+        entryTitle.clear(); // while the next entry opens, GetTitle() gives its label, not this entry's tags
     }
     source.reset();
     pictureInput.reset();
@@ -2930,9 +3183,10 @@ auto cVaapiPlayer::EnterTrick(PlayMode mode, bool forward, int firstStep) -> voi
     if (entryKind.load(std::memory_order_acquire) != MediaKind::Video) {
         return;
     }
-    if (!forward && durationMs == 0) {
-        // Reverse needs seekable, bounded input (cf. cDvbPlayer gating trick play on the index file).
-        isyslog("vaapivideo/mediaplayer: reverse trick play refused -- source has no known duration");
+    if (durationMs == 0 && (mode == PlayMode::Fast || !forward)) {
+        // Fast and reverse entries purge the queues and re-anchor with a seek, which a stream without a length
+        // cannot do (cDvbPlayer likewise needs its index for trick play).
+        isyslog("vaapivideo/mediaplayer: trick play refused -- source has no known duration");
         return;
     }
     // Anchor FIRST: StepTrickSpeed's generation flush wipes the decoder's lastPts, leaving the demux side
@@ -3280,7 +3534,9 @@ auto cVaapiPlayer::WakeDemux() -> void {
 // === CONTROL ===
 // ============================================================================
 
-cVaapiControl::cVaapiControl(cVaapiPlayer *typedPlayer) : cControl(typedPlayer), player(typedPlayer) {
+cVaapiControl::cVaapiControl(cVaapiPlayer *typedPlayer, const char *returnTo)
+    : cControl(typedPlayer), returnPlugin(returnTo),
+      session(LatestSession().fetch_add(1, std::memory_order_acq_rel) + 1), player(typedPlayer) {
     barTimeout.Set(0);
     lastBarRefresh.Set(0);
 
@@ -3351,12 +3607,9 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
         return osEnd;
     }
     if (player->IsFinished()) {
-        // Nothing played: say so on screen, the log alone tells the viewer nothing.
-        if (!player->HasPlaybackStarted()) {
-            Skins.QueueMessage(mtError, tr("Cannot start playback"));
-        }
-        // EOF / failed open: reopen the browser instead of dropping to live TV, like Stop below.
-        RequestBrowserReopen();
+        ReportFailedStart();
+        // EOF / failed open: back to the caller or the browser instead of live TV, like Stop below.
+        ReturnToCaller();
         return osEnd;
     }
     if (!player->IsEntryOpen()) {
@@ -3364,7 +3617,7 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
         // closed or on a half-set-up one. Leaving works, and Next/Prev step on, cutting a slow open short.
         const auto plain = static_cast<eKeys>(Key & ~k_Repeat);
         if (plain == kBack || plain == kStop) {
-            RequestBrowserReopen();
+            ReturnToCaller();
             return osEnd;
         }
         if ((plain == kNext || plain == kPrev) && plain == Key) {
@@ -3464,13 +3717,180 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
 
         case kBack:
         case kStop:
-            // Reopen the browser, not live TV; the dtor saves the bookmark its cursor lands on.
-            dsyslog("vaapivideo/mediaplayer: key Back/Stop -- return to file browser");
-            RequestBrowserReopen();
+            // Back to the caller or the browser, not live TV; the dtor saves the bookmark the cursor lands on.
+            dsyslog("vaapivideo/mediaplayer: key Back/Stop -- leave playback");
+            ReturnToCaller();
             return osEnd;
 
         default:
             return osContinue;
+    }
+}
+
+// ============================================================================
+// === REMOTE CONTROL SERVICE ===
+// ============================================================================
+
+[[nodiscard]] auto cVaapiControl::EndsBehindMenu() -> bool {
+    if (player && !player->IsFinished()) {
+        return false;
+    }
+    // One pass is ProcessKey()'s chance to end it and return to the caller; after that a menu has the keys, and a
+    // return would replace it.
+    if (!std::exchange(endSeen, true)) {
+        return false;
+    }
+    ReportFailedStart();
+    return true;
+}
+
+[[nodiscard]] auto cVaapiControl::RemoteCommand(MediaPlayerCommand command, int64_t value) -> MediaPlayerResult {
+    if (!player || player->IsFinished()) {
+        return MediaPlayerResult::Inactive;
+    }
+    // As ProcessKey(): while an entry opens only stepping acts.
+    if (command == MediaPlayerCommand::Next || command == MediaPlayerCommand::Previous) {
+        player->RequestEntryStep(command == MediaPlayerCommand::Next ? +1 : -1);
+        return MediaPlayerResult::Ok;
+    }
+    if (!player->IsEntryOpen()) {
+        return MediaPlayerResult::Inactive;
+    }
+    const cVaapiPlayer::MediaKind kind = player->GetMediaKind();
+    // A picture or a live stream (no length) cannot seek, and trick play steps with seeks. Checked before a seek
+    // leaves a trick mode.
+    int position = 0;
+    int duration = 0;
+    const bool bounded =
+        kind != cVaapiPlayer::MediaKind::Picture && player->GetIndex(position, duration) && duration > 0;
+    // The ABI's millisecond range: no seek sum downstream can overflow.
+    value = std::clamp<int64_t>(value, -std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+    switch (command) {
+        case MediaPlayerCommand::Pause:
+            if (!player->IsPaused()) {
+                player->Pause(); // Pause() toggles; on a picture it only stops the slideshow
+            }
+            return MediaPlayerResult::Ok;
+        case MediaPlayerCommand::Resume:
+            player->Play();
+            return MediaPlayerResult::Ok;
+        case MediaPlayerCommand::SeekAbsolute:
+        case MediaPlayerCommand::SeekRelative: {
+            if (!bounded || (command == MediaPlayerCommand::SeekAbsolute && value < 0)) {
+                return MediaPlayerResult::Invalid;
+            }
+            if (command == MediaPlayerCommand::SeekRelative && value == 0) {
+                return MediaPlayerResult::Ok; // no seek, so no reason to leave a trick mode
+            }
+            player->LeaveTrickWithoutReanchor(); // the seek re-anchors, as HandleSeekKey()
+            if (command == MediaPlayerCommand::SeekAbsolute) {
+                player->RequestJump(cVaapiPlayer::SeekOrigin::Start, value);
+            } else {
+                player->RequestSeek(value);
+            }
+            return MediaPlayerResult::Ok;
+        }
+        case MediaPlayerCommand::FastForward:
+        case MediaPlayerCommand::FastRewind:
+            if (kind != cVaapiPlayer::MediaKind::Video || !bounded) {
+                return MediaPlayerResult::Invalid; // no keyframes to step, or no seek to step with
+            }
+            if (command == MediaPlayerCommand::FastForward) {
+                player->Forward();
+            } else {
+                player->Backward();
+            }
+            return MediaPlayerResult::Ok;
+        // Through cDevice, as the Audio and Subtitles menus, so they show the pick.
+        case MediaPlayerCommand::SelectAudio:
+            if (value < 0 || value >= player->GetAudioTrackSelection().second) {
+                return MediaPlayerResult::Invalid;
+            }
+            (void)cDevice::PrimaryDevice()->SetCurrentAudioTrack(
+                static_cast<eTrackType>(static_cast<int>(ttAudioFirst) + static_cast<int>(value)));
+            return MediaPlayerResult::Ok;
+        case MediaPlayerCommand::SelectSubtitle:
+            if (value < -1 || value >= player->GetSubtitleTrackSelection().second) {
+                return MediaPlayerResult::Invalid;
+            }
+            (void)cDevice::PrimaryDevice()->SetCurrentSubtitleTrack(
+                value < 0 ? ttNone
+                          : static_cast<eTrackType>(static_cast<int>(ttSubtitleFirst) + static_cast<int>(value)),
+                true);
+            return MediaPlayerResult::Ok;
+        default:
+            return MediaPlayerResult::Invalid;
+    }
+}
+
+auto cVaapiControl::ReportState(MediaPlayerServiceV1 &out) const -> void {
+    out.session = session;
+    if (!player || player->IsFinished()) {
+        return; // ended: Idle, as the caller reset it
+    }
+    const auto [number, count] = player->GetPlaylistPosition();
+    out.entry = static_cast<uint32_t>(std::min<size_t>(number, std::numeric_limits<uint32_t>::max()));
+    out.entries = static_cast<uint32_t>(std::min<size_t>(count, std::numeric_limits<uint32_t>::max()));
+    CopyServiceText(out.title, player->GetTitle());
+    CopyServiceText(out.uri, player->GetCurrentEntryUri());
+    if (!player->IsEntryOpen()) {
+        out.state = static_cast<uint32_t>(MediaPlayerState::Opening);
+        return;
+    }
+    bool play = true;
+    bool forward = true;
+    int speed = -1;
+    (void)player->GetReplayMode(play, forward, speed);
+    MediaPlayerState state = play ? MediaPlayerState::Playing : MediaPlayerState::Paused;
+    if (speed >= 0 && play) {
+        state = forward ? MediaPlayerState::FastForward : MediaPlayerState::FastRewind;
+    } else if (speed >= 0) {
+        state = forward ? MediaPlayerState::SlowForward : MediaPlayerState::SlowRewind;
+    }
+    out.state = static_cast<uint32_t>(state);
+    const auto [audioTrack, audioTracks] = player->GetAudioTrackSelection();
+    const auto [subtitleTrack, subtitleTracks] = player->GetSubtitleTrackSelection();
+    out.audioTrack = audioTrack;
+    out.audioTracks = static_cast<uint32_t>(audioTracks);
+    out.subtitleTrack = subtitleTrack;
+    out.subtitleTracks = static_cast<uint32_t>(subtitleTracks);
+    switch (player->GetMediaKind()) {
+        case cVaapiPlayer::MediaKind::Video:
+            out.kind = static_cast<uint32_t>(MediaPlayerKind::Video);
+            break;
+        case cVaapiPlayer::MediaKind::Audio:
+            out.kind = static_cast<uint32_t>(MediaPlayerKind::Audio);
+            break;
+        case cVaapiPlayer::MediaKind::Picture:
+            out.kind = static_cast<uint32_t>(MediaPlayerKind::Picture);
+            return; // GetIndex() counts pictures, not milliseconds
+    }
+    int current = 0;
+    int total = 0;
+    if (player->GetIndex(current, total)) {
+        out.positionMs = current;
+        out.durationMs = std::max(total, 0);
+    }
+}
+
+// ============================================================================
+// === EXIT ===
+// ============================================================================
+
+auto cVaapiControl::ReportFailedStart() const -> void {
+    // The log alone tells the viewer nothing.
+    if (player && !player->HasPlaybackStarted()) {
+        Skins.QueueMessage(mtError, tr("Cannot start playback"));
+    }
+}
+
+auto cVaapiControl::ReturnToCaller() -> void {
+    if (returnPlugin == nullptr) {
+        RequestBrowserReopen();
+        return;
+    }
+    if (!cRemote::CallPlugin(returnPlugin)) [[unlikely]] {
+        esyslog("vaapivideo/mediaplayer: cannot return to plugin '%s' -- CallPlugin busy", returnPlugin);
     }
 }
 
@@ -3613,8 +4033,8 @@ auto cVaapiControl::ShowReplayBar() -> void {
             return osContinue;
         case kBack:
         case kStop:
-            dsyslog("vaapivideo/mediaplayer: key Back/Stop -- return to file browser");
-            RequestBrowserReopen();
+            dsyslog("vaapivideo/mediaplayer: key Back/Stop -- leave playback");
+            ReturnToCaller();
             return osEnd;
         default:
             return osContinue; // seek, trick and zoom keys mean nothing on a picture
