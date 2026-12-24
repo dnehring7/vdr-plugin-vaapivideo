@@ -306,7 +306,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // video plane consumes it, with no fallback.
     if (!CanCreateSurfaceFourcc(vaDisplay, VA_RT_FORMAT_YUV420, VA_FOURCC_NV12)) [[unlikely]] {
         vaDestroyConfig(vaDisplay, configId);
-        esyslog("vaapivideo/caps: cannot allocate an NV12 surface");
+        esyslog("vaapivideo/caps: failed to allocate an NV12 surface");
         return std::nullopt;
     }
     VASurfaceID surface = VA_INVALID_SURFACE;
@@ -389,7 +389,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     vaDestroyConfig(vaDisplay, configId);
     // vaRaii terminates the display and closes the fd on return.
 
-    // The full advertised set, so ClampDeinterlaceMode()'s choice on limited drivers is explainable.
+    // The full advertised set, best first, so ClampDeinterlaceMode()'s choice on limited drivers is explainable.
     std::string deintModes;
     for (int rank = 0; rank < CONFIG_VPP_DEINT_MODE_COUNT; ++rank) {
         if ((caps.deinterlaceModeMask & (1U << static_cast<unsigned>(rank))) != 0) {
@@ -399,10 +399,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
             deintModes += VppDeintModeArg(static_cast<VppDeintMode>(rank));
         }
     }
-    isyslog("vaapivideo/caps: VPP -- denoise=%s sharpen=%s deinterlace=%s (best=%s) p010=%s",
-            caps.vppDenoise ? "yes" : "no", caps.vppSharpness ? "yes" : "no",
-            deintModes.empty() ? "none" : deintModes.c_str(),
-            caps.deinterlaceMode.empty() ? "none" : caps.deinterlaceMode.c_str(), caps.vppP010 ? "yes" : "no");
+    isyslog("vaapivideo/caps: VPP -- denoise=%s sharpen=%s deinterlace=%s p010=%s", YesNo(caps.vppDenoise),
+            YesNo(caps.vppSharpness), deintModes.empty() ? "none" : deintModes.c_str(), YesNo(caps.vppP010));
     return caps;
 }
 
@@ -603,12 +601,12 @@ auto FormatSpeakerAlloc(uint8_t alloc) noexcept -> std::string {
     for (unsigned bit = 0; bit < kSpeakerNames.size(); ++bit) {
         if ((alloc & (1U << bit)) != 0U) {
             if (!out.empty()) {
-                out += ' ';
+                out += ',';
             }
             out.append(kSpeakerNames.at(bit));
         }
     }
-    return out.empty() ? std::string{"none"} : out;
+    return out.empty() ? std::string{"unspecified"} : out;
 }
 
 namespace {

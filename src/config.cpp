@@ -123,7 +123,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
     outputWidth = width;
     outputHeight = height;
     refreshRate = rate;
-    dsyslog("vaapivideo/config: resolution set to %ux%u@%u (aspect %.3f:1)", outputWidth, outputHeight, refreshRate,
+    dsyslog("vaapivideo/config: set resolution %ux%u@%uHz -- aspect=%.3f", outputWidth, outputHeight, refreshRate,
             GetAspectRatio());
     return true;
 }
@@ -248,40 +248,42 @@ namespace {
     const DenoiseMode denoise = denoiseMode.load(std::memory_order_relaxed);
     const SharpenMode sharpen = sharpenMode.load(std::memory_order_relaxed);
     const std::string postProc =
-        std::format("deint={} denoise={} deband={} sharpen={} scale={}",
+        std::format("deint='{}' denoise='{}' deband={} sharpen='{}' scale='{}'",
                     DeinterlaceModeName(deinterlaceMode.load(std::memory_order_relaxed)),
                     withLevel(DenoiseModeName(denoise), denoise == DenoiseMode::Hw, denoiseLevel),
                     deband.load(std::memory_order_relaxed) ? "on" : "off",
                     withLevel(SharpenModeName(sharpen), sharpen == SharpenMode::Hw, sharpenLevel),
                     ScaleModeName(scaleMode.load(std::memory_order_relaxed)));
-    const std::string mark = marks.empty() ? std::string{"none"}
-                                           : std::format("{} (latest: {} @ {}ms)", marks.size(), marks.front().uri,
-                                                         marks.front().positionMs);
-    // Scope switches as a "live+replay" list, "none" when all are off.
+    const std::string mark =
+        marks.empty() ? std::string{}
+                      : std::format(" latest='{}' position={}ms", marks.front().uri, marks.front().positionMs);
+    // Scope switches as a "live,replay" list, "none" when all are off.
     std::string modeScope;
     const auto appendScope = [&modeScope](bool enabled, std::string_view label) -> void {
         if (!enabled) {
             return;
         }
         if (!modeScope.empty()) {
-            modeScope += '+';
+            modeScope += ',';
         }
         modeScope += label;
     };
     appendScope(modeSwitchLiveTv.load(std::memory_order_relaxed), "live");
     appendScope(modeSwitchReplay.load(std::memory_order_relaxed), "replay");
     appendScope(modeSwitchMediaplayer.load(std::memory_order_relaxed), "media");
-    const std::string modeSwitch = std::format(
-        "rate={} res={} min={} max={} scope={}", matchRefreshRate.load(std::memory_order_relaxed) ? "on" : "off",
-        matchResolution.load(std::memory_order_relaxed) ? "on" : "off",
-        MinResolutionModeName(minResolution.load(std::memory_order_relaxed)),
-        MaxRefreshModeName(maxRefreshRate.load(std::memory_order_relaxed)), modeScope.empty() ? "none" : modeScope);
-    const std::string ambientLight = hyperion.load(std::memory_order_relaxed)
-                                         ? std::format("{} ({})", GetHyperionServer(), AmbientDescription(GetAmbient()))
-                                         : std::string{"off"};
-    return std::format("PCM Latency: {}ms, Passthrough Latency: {}ms, Passthrough: {}, PCM channels: {}, HDR: {}, "
-                       "10-bit output: {}, Clear on channel switch: {}, Quick action: {}, Trace: {}, Post-proc: {}, "
-                       "Mode switch: {}, Zoom levels (0=off): {}, Hyperion: {}, Bookmarks: {}",
+    const std::string modeSwitch = std::format("rate={} resolution={} min={} max='{}' scope={}",
+                                               matchRefreshRate.load(std::memory_order_relaxed) ? "on" : "off",
+                                               matchResolution.load(std::memory_order_relaxed) ? "on" : "off",
+                                               MinResolutionModeName(minResolution.load(std::memory_order_relaxed)),
+                                               MaxRefreshModeName(maxRefreshRate.load(std::memory_order_relaxed)),
+                                               modeScope.empty() ? "none" : modeScope);
+    const std::string ambientLight =
+        hyperion.load(std::memory_order_relaxed)
+            ? std::format("server='{}' light='{}'", GetHyperionServer(), AmbientDescription(GetAmbient()))
+            : std::string{"off"};
+    return std::format("pcm_latency={}ms passthrough_latency={}ms passthrough={} pcm_channels={} hdr={} "
+                       "10bit_output={} clear_on_switch={} quick_action='{}' trace={}; post-processing: {}; "
+                       "mode switch: {}; zoom: {}; hyperion: {}; bookmarks: count={}{}",
                        pcmLatency.load(std::memory_order_relaxed), passthroughLatency.load(std::memory_order_relaxed),
                        PassthroughModeName(passthroughMode.load(std::memory_order_relaxed)),
                        PcmChannelModeName(pcmChannelMode.load(std::memory_order_relaxed)),
@@ -290,7 +292,7 @@ namespace {
                        clearOnChannelSwitch.load(std::memory_order_relaxed) ? "on" : "off",
                        QuickActionName(quickAction.load(std::memory_order_relaxed)),
                        trace.load(std::memory_order_relaxed) ? "on" : "off", postProc, modeSwitch, zoom, ambientLight,
-                       mark);
+                       marks.size(), mark);
 }
 
 namespace {
@@ -343,10 +345,14 @@ auto VaapiConfig::SetAmbient(AmbientMode mode, std::string_view effect) -> void 
     }
 }
 
-auto VaapiConfig::SetHyperionEffects(std::vector<std::string> effects) -> void {
+[[nodiscard]] auto VaapiConfig::SetHyperionEffects(std::vector<std::string> effects) -> bool {
     const cMutexLock lock(&HyperionMutex());
+    if (effects == hyperionEffects) {
+        return false;
+    }
     hyperionEffects = std::move(effects);
     hyperionEffectsGeneration.fetch_add(1, std::memory_order_release);
+    return true;
 }
 
 [[nodiscard]] auto VaapiConfig::SetHyperionServer(std::string_view server) -> bool {

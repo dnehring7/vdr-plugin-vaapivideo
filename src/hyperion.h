@@ -224,8 +224,9 @@ class cHyperionClient : public cThread {
     // === CONNECTION ===
     // ========================================================================
     [[nodiscard]] auto Connect() -> bool; ///< Connect to `server`, queue the registration; logs each new failure once
-    /// Close the connection; Hyperion drops our priority with it. A @p failure is logged and delays the retry.
-    auto Disconnect(std::string_view failure = {}) -> void;
+    /// Close the connection; Hyperion drops our priority with it. @p reason is logged; a @p failed link delays the
+    /// retry.
+    auto Disconnect(std::string_view reason, bool failed = false) -> void;
     /// Send @p packet and wait for its reply, together within HYPERION_IO_TIMEOUT_MS; false with the reason in
     /// @p failure.
     [[nodiscard]] auto Exchange(std::span<const uint8_t> packet, std::string &failure) -> bool;

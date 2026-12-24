@@ -465,7 +465,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     /// Log and re-detect audio on a track change. @p enteringDolby: the SetDigitalAudioDevice(true) hook,
     /// which VDR fires BEFORE assigning currentAudioTrack.
-    auto HandleAudioTrackChange(const char *reason, bool enteringDolby) -> void;
+    auto HandleAudioTrackChange(bool enteringDolby) -> void;
     /// Drop the cached audio codec id and any in-flight 2-of-2 confirmation, so the next PlayAudio() packet
     /// re-runs codec detection.
     auto ResetAudioCodecState() -> void;
@@ -478,6 +478,13 @@ class cVaapiDevice : public cDevice {
     /// Place a 33-bit PES @p pts next to the last PES of either stream, so the 26.5 h wrap is no jump downstream.
     /// May go below 0 right after a wrap; NOPTS passes.
     [[nodiscard]] auto UnwrapPesPts(int64_t pts) noexcept -> int64_t;
+
+    // ========================================================================
+    // === PLAYBACK ===
+    // ========================================================================
+    /// Drop everything queued and the codec state, keep the hardware. Clear() without its log line, which would bury
+    /// the unexpected callers under one per channel change.
+    auto FlushPlayback() -> void;
 
     // ========================================================================
     // === REPLAY FEED ===
@@ -641,7 +648,8 @@ class cVaapiDevice : public cDevice {
     bool dolbyEntryUnresolved{false};         ///< Last hook was a dolby entry that found no dolby track registered
     uint16_t lastHandledAudioPid{};           ///< PID of the last handled hook; dedups PMT-churn repeats
     eTrackType lastHandledAudioTrack{ttNone}; ///< Track of the last handled hook; dedups PMT-churn repeats
-    /// Last confirmed audio codec; survives Clear() so a same-codec re-detect after a scrub seek logs nothing
+    /// Last confirmed audio codec; survives Clear() so a same-codec re-detect after a scrub seek logs nothing. A track
+    /// change clears it: the codec line names the new track.
     std::atomic<AVCodecID> previousAudioCodec{AV_CODEC_ID_NONE};
 
     // ========================================================================
@@ -677,7 +685,7 @@ class cVaapiDevice : public cDevice {
     /// soon as its last PES chunk lands, instead of waiting for the next picture's start code. See PlayVideo().
     std::atomic<bool> firstAuReleasePending{false};
     std::atomic<uint64_t> lastClearLogMs{0}; ///< Walltime of the last Clear() diagnostic log (rate-limit)
-    std::atomic<uint64_t> lastClearMs{0};    ///< Last Clear() timestamp (diagnostic)
+    std::atomic<uint64_t> lastFlushMs{0};    ///< Walltime of the last FlushPlayback() (diagnostic)
 #if APIVERSNUM < 30014
     /// PTS of the last replay audio PES queued, 90 kHz. At EOF cDvbPlayer re-pushes the last PES; decoding the
     /// repeats keeps the DAC clock alive, so radio replay never hits VDR's StuckAtEof, while dropping an exact

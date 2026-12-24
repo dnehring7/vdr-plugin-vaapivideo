@@ -96,8 +96,11 @@ inline constexpr const char *PLUGIN_VERSION = "1.12.1";  ///< Reported to VDR; M
 }
 
 // ============================================================================
-// === TRACE LOGGING ===
+// === LOGGING ===
 // ============================================================================
+
+/// Log text for a flag.
+[[nodiscard]] constexpr auto YesNo(bool value) noexcept -> const char * { return value ? "yes" : "no"; }
 
 /// Debug log line emitted only while tracing is on (-t / --trace, SVDRP TRACE on|off). Like VDR's dsyslog it
 /// leaves its arguments unevaluated while the gate is closed, so the A/V-sync hot paths can carry their per-frame

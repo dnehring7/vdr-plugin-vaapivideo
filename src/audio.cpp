@@ -212,10 +212,7 @@ auto DropAndPreparePcm(snd_pcm_t *handle) -> void {
 cAudioProcessor::cAudioProcessor()
     : cThread("vaapivideo/audio"), mutex(std::make_unique<cMutex>()), queueMutex(std::make_unique<cMutex>()) {}
 
-cAudioProcessor::~cAudioProcessor() noexcept {
-    dsyslog("vaapivideo/audio: destroying (stopping=%d)", stopping.load(std::memory_order_relaxed));
-    Shutdown();
-}
+cAudioProcessor::~cAudioProcessor() noexcept { Shutdown(); }
 
 // ============================================================================
 // === LIFECYCLE ===
@@ -251,8 +248,6 @@ cAudioProcessor::~cAudioProcessor() noexcept {
     hasExited.store(false, std::memory_order_relaxed);
     // Start() after the flag writes: a stale stopping=true from a prior Shutdown() would end Action() at once.
     Start();
-
-    dsyslog("vaapivideo/audio: initialized on '%.*s'", static_cast<int>(alsaDevice.size()), alsaDevice.data());
     return true;
 }
 
@@ -536,9 +531,9 @@ auto cAudioProcessor::SetVolume(int vol) -> void {
         // Audible only once the ring's content (~AUDIO_ALSA_START_MS) has played out: WriteToAlsa() applies it.
         const char *tag = "";
         if (clampedVol == 0) {
-            tag = " [muted]";
+            tag = " -- muted";
         } else if (oldVol == 0) {
-            tag = " [unmuted]";
+            tag = " -- unmuted";
         }
         dsyslog("vaapivideo/audio: SetVolume(%d)%s", clampedVol, tag);
     }
@@ -607,7 +602,7 @@ auto cAudioProcessor::SetVolume(int vol) -> void {
     if (ageMs > AUDIO_CLOCK_STALE_MS && !eosClockHold.load(std::memory_order_acquire)) {
         // The writer stopped publishing without ResetPlaybackClock(); log the stall once (clockStaleLogged).
         if (!clockStaleLogged.exchange(true, std::memory_order_relaxed)) {
-            dsyslog("vaapivideo/audio: clock stale (age=%lums, limit=%lums) -- GetClock() returns NOPTS",
+            dsyslog("vaapivideo/audio: clock stale -- age=%lums limit=%lums, GetClock() returns NOPTS",
                     static_cast<unsigned long>(ageMs), static_cast<unsigned long>(AUDIO_CLOCK_STALE_MS));
         }
         return AV_NOPTS_VALUE;
@@ -774,7 +769,6 @@ auto cAudioProcessor::Action() -> void {
     }
 
     hasExited.store(true, std::memory_order_release);
-    dsyslog("vaapivideo/audio: processing thread stopped");
 }
 
 // ============================================================================
@@ -846,7 +840,7 @@ auto cAudioProcessor::AdoptStreamParams(const AudioStreamParams &params) -> void
     // PassthroughMode::On ignores the ELD by design; log the override so a "no audio with On" report shows it.
     if (wantPassthrough && vaapiConfig.passthroughMode.load(std::memory_order_relaxed) == PassthroughMode::On &&
         sinkCaps.hasEld && !IsSupportedBySink(params.codecId)) {
-        isyslog("vaapivideo/audio: %s passthrough forced although the sink's ELD lacks it -- silence if the receiver "
+        isyslog("vaapivideo/audio: forcing %s passthrough -- the sink's ELD lacks it, silence if the receiver "
                 "cannot decode it",
                 avcodec_get_name(params.codecId));
     }
@@ -1067,6 +1061,48 @@ constexpr unsigned AUDIO_IEC958_CTL_SCAN_LIMIT = 16;
     return UINT_MAX;
 }
 
+/// Log text for what the sink's ELD announces.
+[[nodiscard]] auto SinkCapsLabel(const AudioSinkCaps &caps) -> std::string {
+    constexpr std::array<std::pair<bool AudioSinkCaps::*, std::string_view>, 7> kFormats{
+        {{&AudioSinkCaps::ac3, "AC-3"},
+         {&AudioSinkCaps::eac3, "E-AC-3"},
+         {&AudioSinkCaps::truehd, "TrueHD"},
+         {&AudioSinkCaps::dts, "DTS"},
+         {&AudioSinkCaps::dtshd, "DTS-HD"},
+         {&AudioSinkCaps::ac4, "AC-4"},
+         {&AudioSinkCaps::mpegh, "MPEG-H"}}};
+    constexpr std::array<std::pair<uint8_t, std::string_view>, 3> kSampleSizes{
+        {{0x01, "16"}, {0x02, "20"}, {0x04, "24"}}};
+    const auto append = [](std::string &list, std::string_view item) -> void {
+        list += std::format("{}{}", list.empty() ? "" : ",", item);
+    };
+
+    std::string passthrough;
+    for (const auto &[member, name] : kFormats) {
+        if (caps.*member) {
+            append(passthrough, name);
+        }
+    }
+    std::string bits;
+    for (const auto &[bit, name] : kSampleSizes) {
+        if ((caps.pcmSampleSizes & bit) != 0) {
+            append(bits, name);
+        }
+    }
+    std::string rates;
+    for (const int hz : caps.pcmRates) {
+        append(rates, std::to_string(hz));
+    }
+    if (caps.pcmWideChannels > 0) {
+        bits += std::format(" (over 16 up to {}ch)", caps.pcmWideChannels);
+    }
+    // The plugin does not pass AAC through: named only to explain a receiver that lists it.
+    return std::format("passthrough={}{}; pcm={}ch bits={} rates={}Hz speakers={}",
+                       passthrough.empty() ? "none" : passthrough, caps.aac ? " (AAC unused)" : "", caps.pcmMaxChannels,
+                       bits.empty() ? "16" : bits, rates.empty() ? "48000" : rates,
+                       FormatSpeakerAlloc(caps.speakerAlloc));
+}
+
 } // namespace
 
 [[nodiscard]] auto cAudioProcessor::AccessIec958NonAudio(std::optional<bool> enable) const -> std::optional<bool> {
@@ -1094,8 +1130,8 @@ constexpr unsigned AUDIO_IEC958_CTL_SCAN_LIMIT = 16;
     snd_ctl_elem_value_set_id(val, id);
 
     if (const int err = snd_ctl_elem_read(ctl, val); err < 0) {
-        dsyslog("vaapivideo/audio: IEC958 read failed on hw:%d index %u: %s", alsaCardId, alsaIec958CtlIndex,
-                snd_strerror(err));
+        dsyslog("vaapivideo/audio: failed to read the IEC958 control of 'hw:%d' at index %u: %s", alsaCardId,
+                alsaIec958CtlIndex, snd_strerror(err));
         return std::nullopt;
     }
     snd_aes_iec958_t status{};
@@ -1113,12 +1149,13 @@ constexpr unsigned AUDIO_IEC958_CTL_SCAN_LIMIT = 16;
     status.status[0] = newAes0;
     snd_ctl_elem_value_set_iec958(val, &status);
     if (const int err = snd_ctl_elem_write(ctl, val); err < 0) {
-        dsyslog("vaapivideo/audio: IEC958 write failed on hw:%d (aes0=0x%02x): %s", alsaCardId, aes0,
-                snd_strerror(err));
+        dsyslog("vaapivideo/audio: failed to write aes0=0x%02x to the IEC958 control of 'hw:%d': %s", newAes0,
+                alsaCardId, snd_strerror(err));
         return nonAudio;
     }
     if (newAes0 != aes0) {
-        dsyslog("vaapivideo/audio: IEC958 AES0 0x%02x -> 0x%02x (%s)", aes0, newAes0, *enable ? "non-audio" : "audio");
+        dsyslog("vaapivideo/audio: switched the IEC958 status of 'hw:%d' to %s -- aes0=0x%02x previous=0x%02x",
+                alsaCardId, *enable ? "non-audio" : "audio", newAes0, aes0);
     }
     return enable;
 }
@@ -1177,7 +1214,7 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
                 continue;
             }
 
-            dsyslog("vaapivideo/audio: cannot probe the sink's capabilities: %s -- PCM only until the next probe",
+            dsyslog("vaapivideo/audio: failed to probe the sink capabilities: %s -- PCM only until the next probe",
                     snd_strerror(ret));
             sinkCapsCached = false; // transient (e.g. device busy mid channel-switch): re-probe next time
             return;
@@ -1258,8 +1295,7 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
         const unsigned eldSize = snd_ctl_elem_info_get_count(elemInfo);
         constexpr unsigned kEldFixedHeader = 20; ///< ELD fixed header (bytes 0-19); see kernel sound/hda/hda_eld.c
         if (eldSize < kEldFixedHeader) {
-            dsyslog("vaapivideo/audio: ELD too small (%u bytes) at index %u", eldSize, index);
-            continue;
+            continue; // empty while the sink is off or its link still trains
         }
 
         std::vector<uint8_t> eldBuffer(eldSize);
@@ -1274,30 +1310,14 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
             sinkCaps = *parsed;
             foundValidEld = true;
         } else {
-            dsyslog("vaapivideo/audio: ELD at index %u unparsable (truncated); trying next index", index);
+            dsyslog("vaapivideo/audio: ELD at index %u is empty or truncated (%u bytes) -- trying the next index",
+                    index, eldSize);
         }
     }
 
     sinkCaps.hasEld = foundValidEld;
     sinkEldAbsent = !foundEldControl;
-    if (foundValidEld) {
-        std::string rates;
-        for (const int hz : sinkCaps.pcmRates) {
-            rates += std::format("{}{}Hz", rates.empty() ? "" : ",", hz);
-        }
-        constexpr std::array<std::pair<uint8_t, int>, 3> kSampleSizes{{{0x01, 16}, {0x02, 20}, {0x04, 24}}};
-        std::string bits;
-        for (const auto &[bit, size] : kSampleSizes) {
-            if ((sinkCaps.pcmSampleSizes & bit) != 0) {
-                bits += std::format("{}{}", bits.empty() ? "" : ",", size);
-            }
-        }
-        dsyslog(
-            "vaapivideo/audio: sink PCM capabilities: maxCh=%u bits=[%s] wideCh=%u rates=[%s] speakers=[%s] (0x%02x)",
-            sinkCaps.pcmMaxChannels, bits.c_str(), sinkCaps.pcmWideChannels,
-            rates.empty() ? "48000Hz (default)" : rates.c_str(), FormatSpeakerAlloc(sinkCaps.speakerAlloc).c_str(),
-            sinkCaps.speakerAlloc);
-    } else {
+    if (!foundValidEld) {
         // Don't cache the miss: an all-zero/absent ELD often means the receiver is off or asleep, and becomes valid
         // after a wake/hotplug. Re-probing on the next call lets multichannel light up without a VDR restart.
         sinkCapsCached = false;
@@ -1309,38 +1329,27 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
 
     ResolveIec958Control(ctl.get(), deviceId);
 
-    // No verdict yet: the sink has not stated its formats (asleep, link training), and every open probes again.
-    if (!sinkCaps.hasEld && !sinkEldAbsent) {
-        dsyslog("vaapivideo/audio: no valid ELD -- PCM only until the next probe");
+    // Once per verdict: without an ELD every open probes again, each seek of a scrub included.
+    std::string report;
+    if (sinkCaps.hasEld) {
+        report = std::format("sink capabilities on '{}' -- {}", alsaDeviceName, SinkCapsLabel(sinkCaps));
+    } else if (sinkEldAbsent) {
+        report = std::format("no sink capabilities on '{}' -- the device has no ELD, passthrough 'auto' uses PCM",
+                             alsaDeviceName);
+    } else { // asleep, or its link still trains
+        report = std::format("no sink capabilities on '{}' yet -- no valid ELD, passthrough 'auto' stays PCM until a "
+                             "later probe finds one",
+                             alsaDeviceName);
+    }
+    if (report == lastSinkReport) {
         return;
     }
-
-    // Passthrough formats the plugin can use; `hasAny` gates the "PCM-only" verdict. AAC is diagnostic-only and
-    // appended separately, so it cannot suppress "PCM-only" on a sink the plugin can only feed PCM.
-    constexpr std::array<std::pair<bool AudioSinkCaps::*, std::string_view>, 7> kFormats{
-        {{&AudioSinkCaps::ac3, "AC-3"},
-         {&AudioSinkCaps::eac3, "E-AC-3"},
-         {&AudioSinkCaps::truehd, "TrueHD"},
-         {&AudioSinkCaps::dts, "DTS"},
-         {&AudioSinkCaps::dtshd, "DTS-HD"},
-         {&AudioSinkCaps::ac4, "AC-4"},
-         {&AudioSinkCaps::mpegh, "MPEG-H"}}};
-
-    std::string msg = "sink capabilities:";
-    bool hasAny = false;
-    for (const auto &[member, name] : kFormats) {
-        if (sinkCaps.*member) {
-            msg += std::format(" {}", name);
-            hasAny = true;
-        }
+    if (sinkCaps.hasEld || sinkEldAbsent) {
+        isyslog("vaapivideo/audio: %s", report.c_str());
+    } else {
+        dsyslog("vaapivideo/audio: %s", report.c_str());
     }
-    if (!hasAny) {
-        msg += " PCM-only";
-    }
-    if (sinkCaps.aac) {
-        msg += " AAC-family(diag-only)";
-    }
-    isyslog("vaapivideo/audio: %s", msg.c_str());
+    lastSinkReport = std::move(report);
 }
 
 auto cAudioProcessor::ResolveIec958Control(snd_ctl_t *ctl, int deviceId) -> void {
@@ -1396,9 +1405,9 @@ auto cAudioProcessor::ResolveIec958Control(snd_ctl_t *ctl, int deviceId) -> void
             return; // keep the element resolved earlier for this sink; it is still the right one
         }
         // No control (dmix 'default'), or several, none tied to our device: a guess would arm the wrong port.
-        dsyslog("vaapivideo/audio: IEC958 Playback Default not resolved on hw:%d device %d (%u candidate(s)) -- the "
-                "non-audio bit stays unmanaged",
-                alsaCardId, deviceId, candidates);
+        dsyslog(
+            "vaapivideo/audio: no IEC958 control for 'hw:%d,%d' -- candidates=%u, the non-audio bit stays unmanaged",
+            alsaCardId, deviceId, candidates);
         return;
     }
 
@@ -1409,8 +1418,8 @@ auto cAudioProcessor::ResolveIec958Control(snd_ctl_t *ctl, int deviceId) -> void
     alsaIec958CtlMatched = matched;
     alsaIec958CtlMixer = mixer;
     if (!unchanged) { // re-probes of an ELD-less sink run this repeatedly; log the element once
-        dsyslog("vaapivideo/audio: IEC958 Playback Default on hw:%d -- iface=%s device=%u index=%u%s", alsaCardId,
-                mixer ? "MIXER" : "PCM", device, index, matched ? "" : " (the card's only one)");
+        dsyslog("vaapivideo/audio: found the IEC958 control on 'hw:%d' -- iface=%s device=%u index=%u%s", alsaCardId,
+                mixer ? "MIXER" : "PCM", device, index, matched ? "" : ", the card's only one");
     }
 }
 
@@ -1561,16 +1570,17 @@ auto cAudioProcessor::CloseDevice() -> void {
         return false;
     }
 
-    // The hardware may round buffer and period: log what it granted.
-    snd_pcm_uframes_t actualBuffer = 0;
-    snd_pcm_uframes_t actualPeriod = 0;
-    (void)snd_pcm_hw_params_get_buffer_size(hwParams, &actualBuffer);
-    (void)snd_pcm_hw_params_get_period_size(hwParams, &actualPeriod, nullptr);
-    const unsigned bufMs = (actualRate > 0) ? static_cast<unsigned>(actualBuffer * 1000 / actualRate) : 0;
-    const unsigned periodMs = (actualRate > 0) ? static_cast<unsigned>(actualPeriod * 1000 / actualRate) : 0;
-    const unsigned startMs = (actualRate > 0) ? static_cast<unsigned>(startThreshold * 1000 / actualRate) : 0;
-    dsyslog("vaapivideo/audio: ALSA %s buffer=%ums period=%ums start=%ums (target=%d/%dms)",
-            snd_pcm_format_name(format), bufMs, periodMs, startMs, AUDIO_ALSA_START_MS, AUDIO_ALSA_BUFFER_MS);
+    // What the device granted, not what was asked for: the set_*_near() calls above may round or cap it.
+    const auto toMs = [actualRate](snd_pcm_uframes_t frames) -> unsigned {
+        return actualRate > 0 ? static_cast<unsigned>(((frames * 1000) + (actualRate / 2)) / actualRate) : 0U;
+    };
+    // Geometry only: OpenAlsaDevice() logs rate, channels and format.
+    if (std::string report = std::format("size={}ms asked={}ms period={}ms start={}ms", toMs(bufferSize),
+                                         AUDIO_ALSA_BUFFER_MS, toMs(periodSize), toMs(startThreshold));
+        report != lastBufferReport) {
+        dsyslog("vaapivideo/audio: ALSA buffer -- %s", report.c_str());
+        lastBufferReport = std::move(report);
+    }
 
     unsigned configuredChannels = 0;
     unsigned configuredRate = 0;
@@ -1666,9 +1676,9 @@ auto cAudioProcessor::CloseDevice() -> void {
         if (opened) {
             alsaHandle = handle;
             alsaPassthroughActive.store(true, std::memory_order_release);
-            isyslog("vaapivideo/audio: opened passthrough @ %uHz %uch on '%s'%s",
+            isyslog("vaapivideo/audio: opened '%s' -- passthrough carrier %uHz %uch%s", alsaDeviceName.c_str(),
                     alsaSampleRate.load(std::memory_order_relaxed), alsaChannels.load(std::memory_order_relaxed),
-                    alsaDeviceName.c_str(), carrier.dtshdRate != 0 ? " as DTS-HD" : "");
+                    carrier.dtshdRate != 0 ? " as DTS-HD" : "");
             return true;
         }
     }
@@ -1697,9 +1707,9 @@ auto cAudioProcessor::CloseDevice() -> void {
             }
             // S16 opened where S32 did not: pinned for the same reason.
             pcmS32Refused = pcmS32Refused || (wantS32 && format == SND_PCM_FORMAT_S16_LE);
-            isyslog("vaapivideo/audio: %s @ %uHz %uch %s on '%s'", wantPassthrough ? "PCM fallback" : "opened PCM",
-                    alsaSampleRate.load(std::memory_order_relaxed), channels, snd_pcm_format_name(format),
-                    alsaDeviceName.c_str());
+            isyslog("vaapivideo/audio: opened '%s' -- %s %uHz %uch %s", alsaDeviceName.c_str(),
+                    wantPassthrough ? "PCM fallback" : "PCM", alsaSampleRate.load(std::memory_order_relaxed), channels,
+                    snd_pcm_format_name(format));
             return true;
         }
         if (channels <= 2) {
@@ -1838,7 +1848,7 @@ auto cAudioProcessor::ReconfigurePcmOutput() -> void {
         return; // already matches (mode flipped back, or a racing producer reopen got there first)
     }
 
-    isyslog("vaapivideo/audio: switching PCM output to %uch (decoded input %dch)", want,
+    isyslog("vaapivideo/audio: switching PCM output to %uch -- decoded input is %dch", want,
             inputChannels.load(std::memory_order_relaxed));
 
     // No clearGeneration bump: the triggering frame was already dropped, and the queued packets belong to this
@@ -1950,7 +1960,7 @@ auto cAudioProcessor::CloseDecoder() -> void {
         if (decoderGracePackets > 0) {
             --decoderGracePackets;
         } else if (lastDecodeErrorLog.Elapsed() > AUDIO_DECODER_ERROR_LOG_INTERVAL_MS) {
-            dsyslog("vaapivideo/audio: avcodec_send_packet failed: %s (consecutive=%d)", AvErr(sendRet).data(),
+            dsyslog("vaapivideo/audio: avcodec_send_packet failed: %s -- %d in a row", AvErr(sendRet).data(),
                     consecutiveDecodeErrors);
             lastDecodeErrorLog.Set();
         }
@@ -2020,9 +2030,9 @@ auto cAudioProcessor::CloseDecoder() -> void {
                                                 frame->sample_rate, 0, nullptr);
 
             if (ret < 0 || !swrCtx || swr_init(swrCtx) < 0) {
-                esyslog("vaapivideo/audio: swr_alloc_set_opts2 failed for %s %dch %dHz -> %s %uch %dHz",
-                        av_get_sample_fmt_name(frameFmt), frameCh, frame->sample_rate,
-                        av_get_sample_fmt_name(outFormat), outCh, outRate);
+                esyslog("vaapivideo/audio: swr_alloc_set_opts2 failed for %dHz %dch %s -> %dHz %uch %s",
+                        frame->sample_rate, frameCh, av_get_sample_fmt_name(frameFmt), outRate, outCh,
+                        av_get_sample_fmt_name(outFormat));
                 ResetResampler();
                 return false;
             }
@@ -2036,9 +2046,8 @@ auto cAudioProcessor::CloseDecoder() -> void {
             swrOutChannels = static_cast<int>(outCh);
             swrOutFormat = outFormat;
             swrOutRate = outRate;
-            dsyslog("vaapivideo/audio: initialized swresample for %s %dch %dHz -> %s %uch %dHz",
-                    av_get_sample_fmt_name(frameFmt), frameCh, frame->sample_rate, av_get_sample_fmt_name(outFormat),
-                    outCh, outRate);
+            dsyslog("vaapivideo/audio: decoded audio -- %dHz %dch %s, output %dHz %uch %s", frame->sample_rate, frameCh,
+                    av_get_sample_fmt_name(frameFmt), outRate, outCh, av_get_sample_fmt_name(outFormat));
         }
 
         const auto sampleBytes = static_cast<size_t>(av_get_bytes_per_sample(outFormat));
@@ -2258,14 +2267,13 @@ auto cAudioProcessor::OpenDecoder() -> void {
     // Fresh codec era: failure evidence gathered against the previous codec is void.
     cascadeRecoveryCount.store(0, std::memory_order_relaxed);
     codecRedetectRequested.store(false, std::memory_order_relaxed);
-    // The codec's name, not the decoder's ("mp3", not "mp3float"), as every other line names it. The channel count
-    // only when known: it is 0 until a frame header carries the layout (DVB MP2/AAC), and the swresample line names
-    // it then.
+    // The codec's name, not the decoder's ("mp3float"), as in every other line. Channels only when known: 0 until a
+    // frame header carries the layout (DVB MP2/AAC); the "decoded audio" line has them then.
     const bool passthroughOpen = alsaPassthroughActive.load(std::memory_order_relaxed);
     const int openChannels = ctx->ch_layout.nb_channels;
     const std::string channelLabel = openChannels > 0 ? std::format(" {}ch", openChannels) : std::string{};
-    isyslog("vaapivideo/audio: opened %s @ %dHz%s (%s)", avcodec_get_name(ctx->codec_id), ctx->sample_rate,
-            channelLabel.c_str(), passthroughOpen ? "passthrough" : "PCM");
+    isyslog("vaapivideo/audio: opened %s decoder -- %s %dHz%s", avcodec_get_name(ctx->codec_id),
+            passthroughOpen ? "passthrough" : "PCM", ctx->sample_rate, channelLabel.c_str());
 }
 
 auto cAudioProcessor::RecreateParser() -> void {
@@ -2384,8 +2392,6 @@ auto cAudioProcessor::OpenSpdifMuxer(AVCodecID codecId, int sampleRate, int dtsh
         return false;
     }
 
-    const std::string hd = dtshdRate > 0 ? std::format(", DTS-HD at {}Hz", dtshdRate) : std::string{};
-    dsyslog("vaapivideo/audio: spdif muxer opened for %s @ %dHz%s", avcodec_get_name(codecId), sampleRate, hd.c_str());
     return true;
 }
 
@@ -2506,7 +2512,7 @@ auto cAudioProcessor::ResetPlaybackClock() -> void {
         // Upward clamp: a stale delay would pin playbackPts in the past and freeze video startup.
         const snd_pcm_sframes_t maxSaneDelay = MaxSaneDelayFrames(rate);
         if (delayFrames > maxSaneDelay) [[unlikely]] {
-            dsyslog("vaapivideo/audio: snd_pcm_delay implausible (%ld frames @ %uHz, cap=%ld) -- clamping",
+            dsyslog("vaapivideo/audio: implausible snd_pcm_delay -- frames=%ld rate=%uHz cap=%ld, clamping",
                     static_cast<long>(delayFrames), rate, static_cast<long>(maxSaneDelay));
             delayFrames = maxSaneDelay;
         }
@@ -2536,16 +2542,15 @@ auto cAudioProcessor::ResetPlaybackClock() -> void {
     // nothing is audible and no clock exists before). IsPending() keeps this off the steady state.
     if (startTrace.IsPending(TRACE_FIRST_WRITE | TRACE_DAC_RUNNING)) [[unlikely]] {
         if (const int64_t traceMs = startTrace.Fire(TRACE_FIRST_WRITE); traceMs >= 0) {
-            tsyslog("vaapivideo/audio: trace +%lldms first ALSA write -- queued from pts=%lld (%u frames, delay=%ld)",
+            tsyslog("vaapivideo/audio: trace +%lldms first ALSA write -- pts=%lld frames=%u delay=%ld",
                     static_cast<long long>(traceMs), static_cast<long long>(startPts90k), frames,
                     static_cast<long>(delayFrames));
         }
         if (dacRunning) {
             if (const int64_t traceMs = startTrace.Fire(TRACE_DAC_RUNNING); traceMs >= 0) {
-                tsyslog(
-                    "vaapivideo/audio: trace +%lldms DAC running -- clock anchored, audible from pts=%lld (ring=%ldms)",
-                    static_cast<long long>(traceMs), static_cast<long long>(currentPlaybackPts),
-                    static_cast<long>(rate > 0 ? static_cast<uint64_t>(delayFrames) * 1000 / rate : 0));
+                tsyslog("vaapivideo/audio: trace +%lldms DAC running -- pts=%lld ring=%ldms, clock anchored",
+                        static_cast<long long>(traceMs), static_cast<long long>(currentPlaybackPts),
+                        static_cast<long>(rate > 0 ? static_cast<uint64_t>(delayFrames) * 1000 / rate : 0));
             }
         }
     }
@@ -2657,8 +2662,7 @@ auto cAudioProcessor::ResetPlaybackClock() -> void {
             if (err == -EPIPE) {
                 ++alsaXrunsSinceLog;
                 if (lastXrunLog.Elapsed() > 5000) {
-                    dsyslog("vaapivideo/audio: ALSA underrun recovered -- %u xrun(s) since last report (ring ran "
-                            "dry; cushion=%dms)",
+                    dsyslog("vaapivideo/audio: ALSA underrun recovered -- xruns=%u cushion=%dms, the ring ran dry",
                             alsaXrunsSinceLog, AUDIO_ALSA_START_MS);
                     alsaXrunsSinceLog = 0;
                     lastXrunLog.Set();
@@ -2672,7 +2676,7 @@ auto cAudioProcessor::ResetPlaybackClock() -> void {
             // A reopen ends this write: it empties ring and muxer and may change carrier and frame size, so the rest of
             // this buffer no longer fits.
             if (lastReopenAttempt.Elapsed() > 1000) {
-                isyslog("vaapivideo/audio: %s -- reopening the device", snd_strerror(err));
+                isyslog("vaapivideo/audio: ALSA write failed: %s -- reopening the device", snd_strerror(err));
                 lastReopenAttempt.Set();
                 alsaErrorCount.store(0, std::memory_order_relaxed);
                 const cMutexLock lock(mutex.get());
@@ -2857,7 +2861,7 @@ auto cAudioProcessor::PerformDrain(uint32_t generation, bool passthrough) -> voi
     const std::string name{alsaDevice};
     snd_pcm_t *pcmRaw = nullptr;
     if (const int err = snd_pcm_open(&pcmRaw, name.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK); err < 0) {
-        dsyslog("vaapivideo/audio: cannot open '%s' to resolve its card: %s", name.c_str(), snd_strerror(err));
+        dsyslog("vaapivideo/audio: failed to open '%s' for its card number: %s", name.c_str(), snd_strerror(err));
         return -1;
     }
     const std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm{pcmRaw, snd_pcm_close};

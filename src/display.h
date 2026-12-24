@@ -185,7 +185,7 @@ class cVaapiDisplay : public cThread {
     // === UNDERRUN HINTS ===
     // ========================================================================
     /// Device paused (cVaapiDevice::Freeze()/Play()): the drain holds on purpose, so the underrun detector
-    /// ignores re-presents rather than logging "queue empty" until its idle catch-all.
+    /// ignores re-presents rather than logging "no new frame for" until its idle catch-all.
     auto SetDevicePaused(bool enable) noexcept -> void { devicePaused.store(enable, std::memory_order_relaxed); }
     /// Decoder is inside a sync-correction sleep (set and cleared around each SleepMs): the underrun
     /// detector ignores the re-presents it causes.

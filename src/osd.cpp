@@ -51,16 +51,14 @@ cVaapiOsdProvider::cVaapiOsdProvider(cVaapiDisplay *const display) : display_(di
     // display_ is null under --detached: skins probe ProvidesTrueColor() during VDR Start(), before
     // the hardware is up, and AttachDisplay() wires the display later. Every pixel path checks it.
     if (const auto *currentDisplay = GetDisplay()) {
-        dsyslog("vaapivideo/osd: provider created %ux%u (TrueColor only)", currentDisplay->GetOutputWidth(),
+        dsyslog("vaapivideo/osd: created OSD provider -- display %ux%u", currentDisplay->GetOutputWidth(),
                 currentDisplay->GetOutputHeight());
     } else {
-        dsyslog("vaapivideo/osd: provider created detached (no display yet, TrueColor only)");
+        dsyslog("vaapivideo/osd: created OSD provider -- no display yet");
     }
 }
 
 cVaapiOsdProvider::~cVaapiOsdProvider() noexcept {
-    dsyslog("vaapivideo/osd: destroying provider (display=%p)", static_cast<void *>(GetDisplay()));
-
     // Only if it still names this provider: never clear a registered replacement.
     if (instance_ == this) {
         instance_ = nullptr;
@@ -82,13 +80,8 @@ cVaapiOsdProvider::~cVaapiOsdProvider() noexcept {
             osd->DestroyDumbBuffer();
             osd->provider_.store(nullptr, std::memory_order_release);
         }
-        if (!state_->activeOsds.empty()) {
-            dsyslog("vaapivideo/osd: provider destroyed with %zu OSDs still alive -- orphaned",
-                    state_->activeOsds.size());
-        }
+        dsyslog("vaapivideo/osd: destroyed OSD provider -- open_osds=%zu", state_->activeOsds.size());
     }
-
-    dsyslog("vaapivideo/osd: provider destroyed");
 }
 
 // ============================================================================
@@ -106,9 +99,9 @@ auto cVaapiOsdProvider::Register(cVaapiDisplay *display) -> void {
 
 auto cVaapiOsdProvider::AttachDisplay(cVaapiDisplay *display) noexcept -> void {
     const cMutexLock lock(&state_->mutex); // same lock as DetachDisplay: a Flush must not straddle the swap
-    auto *oldDisplay = display_.exchange(display, std::memory_order_acq_rel);
-    dsyslog("vaapivideo/osd: attaching display %p (was %p)", static_cast<void *>(display),
-            static_cast<void *>(oldDisplay));
+    if (display_.exchange(display, std::memory_order_acq_rel) != display) {
+        dsyslog("vaapivideo/osd: attached display");
+    }
 }
 
 auto cVaapiOsdProvider::DetachDisplay() noexcept -> void {
@@ -116,8 +109,9 @@ auto cVaapiOsdProvider::DetachDisplay() noexcept -> void {
     // in-flight flush that DetachHardware() would otherwise free the display under. Bounded: nothing
     // held under that mutex waits on this thread.
     const cMutexLock lock(&state_->mutex);
-    auto *oldDisplay = display_.exchange(nullptr, std::memory_order_acq_rel);
-    dsyslog("vaapivideo/osd: detaching display (was %p)", static_cast<void *>(oldDisplay));
+    if (display_.exchange(nullptr, std::memory_order_acq_rel) != nullptr) {
+        dsyslog("vaapivideo/osd: detached display");
+    }
 }
 
 auto cVaapiOsdProvider::ReleaseAllOsdResources() -> void {
@@ -251,9 +245,7 @@ class cVaapiDummyOsd : public cOsd {
         return new cVaapiDummyOsd(left, top, level);
     }
 
-    // Size and position follow in display's "OSD show" line, once the skin has drawn.
-    dsyslog("vaapivideo/osd: created fbId=%u level=%u", osd->GetFramebufferId(), level);
-    return osd;
+    return osd; // logged once visible: display's "showing OSD" line
 }
 
 // ============================================================================
@@ -300,27 +292,22 @@ cVaapiOsd::cVaapiOsd(const int posX, const int posY, const uint lvl, const int f
 }
 
 cVaapiOsd::~cVaapiOsd() noexcept {
-    uint32_t logFbId = 0;
-    {
-        // The whole teardown under the state mutex: no window where this OSD is untracked yet still
-        // touches a provider that ~cVaapiOsdProvider may be freeing.
-        const cMutexLock lock(&providerState_->mutex);
+    // The whole teardown under the state mutex: no window where this OSD is untracked yet still
+    // touches a provider that ~cVaapiOsdProvider may be freeing.
+    const cMutexLock lock(&providerState_->mutex);
 
-        if (auto *provider = provider_.load(std::memory_order_acquire); provider && framebufferId_ != 0) [[likely]] {
-            provider->HideOsd(framebufferId_);
+    if (auto *provider = provider_.load(std::memory_order_acquire); provider && framebufferId_ != 0) [[likely]] {
+        provider->HideOsd(framebufferId_);
 
-            // Strictly hide -> await -> destroy: KMS scans the buffer until the next commit lands,
-            // so freeing it before WaitForOsdHidden() returns lets the kernel read freed memory.
-            if (cVaapiDisplay *display = provider->GetDisplay(); display && display->IsInitialized()) {
-                display->WaitForOsdHidden(framebufferId_);
-            }
+        // Strictly hide -> await -> destroy: KMS scans the buffer until the next commit lands,
+        // so freeing it before WaitForOsdHidden() returns lets the kernel read freed memory.
+        if (cVaapiDisplay *display = provider->GetDisplay(); display && display->IsInitialized()) {
+            display->WaitForOsdHidden(framebufferId_);
         }
-
-        std::erase(providerState_->activeOsds, this);
-        logFbId = framebufferId_; // capture before DestroyDumbBuffer() zeroes it
-        DestroyDumbBuffer();
     }
-    dsyslog("vaapivideo/osd: destroyed fbId=%u", logFbId);
+
+    std::erase(providerState_->activeOsds, this);
+    DestroyDumbBuffer();
 }
 
 // ============================================================================
@@ -482,8 +469,8 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
     // the kernel guarantees both, but check once rather than trust a buggy driver.
     if (stride_ < static_cast<size_t>(fbWidth) * 4U || mappedSize_ < static_cast<size_t>(stride_) * fbHeight)
         [[unlikely]] {
-        esyslog("vaapivideo/osd: implausible dumb-buffer geometry stride=%u size=%zu for %ux%u", stride_, mappedSize_,
-                fbWidth, fbHeight);
+        esyslog("vaapivideo/osd: implausible dumb-buffer geometry -- stride=%u size=%zu for %ux%u", stride_,
+                mappedSize_, fbWidth, fbHeight);
         DestroyDumbBuffer();
         return false;
     }

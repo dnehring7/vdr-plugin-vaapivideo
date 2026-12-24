@@ -193,7 +193,7 @@ auto cHyperionClient::Shutdown() -> void {
     bool slowLogged = false;
     while (!hasExited.load(std::memory_order_acquire)) {
         if (!slowLogged && slowStop.TimedOut()) {
-            isyslog("vaapivideo/hyperion: waiting for the sender thread (a DNS lookup, a VA call or an effect stop)");
+            isyslog("vaapivideo/hyperion: waiting for the sender thread -- a DNS lookup, a VA call or an effect stop");
             slowLogged = true;
         }
         cCondWait::SleepMs(10);
@@ -203,20 +203,20 @@ auto cHyperionClient::Shutdown() -> void {
         cCondWait::SleepMs(1);
     }
 
-    Disconnect();
+    Disconnect("stopping");
     // An effect we started would outlive VDR. Bounded, but not watching `stopping`, which is set by now.
     if (!appliedEffect.empty()) {
         const std::atomic<bool> noAbort{false};
         if (std::string failure; !StopEffect(noAbort, failure)) {
-            esyslog("vaapivideo/hyperion: cannot stop effect '%s': %s", appliedEffect.c_str(), failure.c_str());
+            esyslog("vaapivideo/hyperion: failed to stop effect '%s': %s", appliedEffect.c_str(), failure.c_str());
         }
     }
     JsonDisconnect();
     ReleaseScaler();
     vaapiConfig.SetHyperionStatus({});
     if (imagesSent != 0 || repeatsSent != 0) {
-        isyslog("vaapivideo/hyperion: stopped -- %llu pictures sent, %llu repeated",
-                static_cast<unsigned long long>(imagesSent), static_cast<unsigned long long>(repeatsSent));
+        isyslog("vaapivideo/hyperion: stopped -- sent=%llu repeated=%llu", static_cast<unsigned long long>(imagesSent),
+                static_cast<unsigned long long>(repeatsSent));
     }
 }
 
@@ -239,7 +239,7 @@ auto cHyperionClient::Action() -> void {
             if (std::string failure; !StopEffect(stopping, failure)) {
                 appliedEffect.clear(); // the old server is out of reach: forget it
             }
-            Disconnect();
+            Disconnect("server changed");
             JsonDisconnect();
             server = vaapiConfig.GetHyperionServer();
             retryDueMs = 0;
@@ -270,7 +270,7 @@ auto cHyperionClient::Action() -> void {
             }
         }
         if (!enabled) {
-            Disconnect();
+            Disconnect("switched off");
             if (appliedEffect.empty()) {
                 JsonDisconnect();
             }
@@ -292,7 +292,7 @@ auto cHyperionClient::Action() -> void {
         if (testShown != 0) {
             // Test over: disconnecting takes its picture out of Hyperion, and the pick starts afresh.
             testShown = 0;
-            Disconnect();
+            Disconnect("test pattern ended");
             effectStartDueMs = now + HYPERION_EFFECT_SETTLE_MS;
             imageSerial = 0;
             imageUnsent = false;
@@ -306,7 +306,7 @@ auto cHyperionClient::Action() -> void {
         if (ambient.mode != AmbientMode::Video) {
             // Closing the FlatBuffers connection hands the video priority back; an effect then takes it.
             if (sock >= 0) {
-                Disconnect();
+                Disconnect("ambient light set to an effect or off");
                 effectStartDueMs = now + HYPERION_EFFECT_SETTLE_MS;
             }
             imageSerial = 0;
@@ -345,7 +345,7 @@ auto cHyperionClient::Action() -> void {
             }
 
             if (!current && (sock < 0 || now - lastPictureMs >= HYPERION_RELEASE_MS)) {
-                Disconnect();
+                Disconnect("no picture to send");
                 imageSerial = 0;
                 videoProblem.clear(); // nothing to send, so nothing fails
             } else if (sock < 0 && !Connect()) {
@@ -676,7 +676,7 @@ struct HyperionReply {
     if (sock < 0) {
         videoProblem = std::format("cannot connect to {}: {}", server, failure);
         if (failure != connectFailure && !stopping.load(std::memory_order_acquire)) {
-            esyslog("vaapivideo/hyperion: cannot connect to '%s': %s -- retrying every %llus", server.c_str(),
+            esyslog("vaapivideo/hyperion: failed to connect to '%s': %s -- retrying every %llus", server.c_str(),
                     failure.c_str(), static_cast<unsigned long long>(HYPERION_RECONNECT_MS / 1000));
             connectFailure = failure;
         }
@@ -690,15 +690,21 @@ struct HyperionReply {
     return true;
 }
 
-auto cHyperionClient::Disconnect(std::string_view failure) -> void {
+auto cHyperionClient::Disconnect(std::string_view reason, bool failed) -> void {
     if (sock < 0) {
         return;
     }
-    if (failure.empty() || stopping.load(std::memory_order_acquire)) {
-        isyslog("vaapivideo/hyperion: disconnected from '%s'", server.c_str());
+    if (stopping.load(std::memory_order_acquire)) { // it also interrupts a transfer, which is no failure
+        reason = "stopping";
+        failed = false;
+    }
+    if (!failed) {
+        isyslog("vaapivideo/hyperion: disconnected from '%s' -- %.*s", server.c_str(), static_cast<int>(reason.size()),
+                reason.data());
     } else {
-        esyslog("vaapivideo/hyperion: %.*s -- disconnected", static_cast<int>(failure.size()), failure.data());
-        videoProblem = std::format("{}: {}", server, failure);
+        esyslog("vaapivideo/hyperion: disconnected from '%s' -- %.*s", server.c_str(), static_cast<int>(reason.size()),
+                reason.data());
+        videoProblem = std::format("{}: {}", server, reason);
         retryDueMs = cTimeMs::Now() + HYPERION_RECONNECT_MS;
     }
     close(sock);
@@ -793,18 +799,18 @@ auto cHyperionClient::PreparePackets() -> void {
     std::string failure;
     // Take in an unasked request to register again first, so the Register goes out ahead of this image.
     if (!ReadReplies(false, cTimeMs::Now() + HYPERION_IO_TIMEOUT_MS, failure)) {
-        Disconnect(failure);
+        Disconnect(failure, /*failed=*/true);
         return false;
     }
     if (needRegister) {
         needRegister = false;
         if (!Exchange(registerPacket, failure)) {
-            Disconnect(failure);
+            Disconnect(failure, /*failed=*/true);
             return false;
         }
     }
     if (!Exchange(imagePacket, failure)) {
-        Disconnect(failure);
+        Disconnect(failure, /*failed=*/true);
         return false;
     }
     lastSendMs = cTimeMs::Now();
@@ -1391,8 +1397,10 @@ auto cHyperionClient::ListEffects() -> void {
         return;
     }
     jsonFailure.clear();
-    dsyslog("vaapivideo/hyperion: server offers %zu effects", names->size());
-    vaapiConfig.SetHyperionEffects(std::move(*names));
+    const size_t count = names->size();
+    if (vaapiConfig.SetHyperionEffects(std::move(*names))) { // asked again every time the menu opens
+        dsyslog("vaapivideo/hyperion: server offers %zu effects", count);
+    }
 }
 
 auto cHyperionClient::ReportJsonFailure(std::string_view failure) -> void {
@@ -1463,7 +1471,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
     effectProblem.clear();
     effectLost = false;
     effectVerifyDueMs = cTimeMs::Now() + HYPERION_EFFECT_VERIFY_MS;
-    isyslog("vaapivideo/hyperion: effect '%s' started", name.c_str());
+    isyslog("vaapivideo/hyperion: started effect '%s'", name.c_str());
 }
 
 [[nodiscard]] auto cHyperionClient::StopEffect(const std::atomic<bool> &abort, std::string &failure) -> bool {
@@ -1494,7 +1502,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
         if (!JsonRequest(clear, response, failure, abort)) {
             return false;
         }
-        isyslog("vaapivideo/hyperion: effect '%s' stopped", appliedEffect.c_str());
+        isyslog("vaapivideo/hyperion: stopped effect '%s'", appliedEffect.c_str());
     }
     appliedEffect.clear();
     effectLost = false;
@@ -1807,7 +1815,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
         return false;
     }
     scaledFrame = std::move(surface);
-    dsyslog("vaapivideo/hyperion: VPP scaler ready (%dx%d NV12, averaged to %dx%d)", HYPERION_VPP_WIDTH,
+    dsyslog("vaapivideo/hyperion: VPP scaler ready -- nv12 %dx%d averaged to %dx%d", HYPERION_VPP_WIDTH,
             HYPERION_VPP_HEIGHT, HYPERION_IMAGE_WIDTH, HYPERION_IMAGE_HEIGHT);
     return true;
 }

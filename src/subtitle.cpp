@@ -149,7 +149,7 @@ auto cSubtitleConverter::Close() -> void {
         return false;
     }
     codecCtx = std::move(ctx);
-    dsyslog("vaapivideo/subtitle: decoder opened for %s", avcodec_get_name(codecpar->codec_id));
+    dsyslog("vaapivideo/subtitle: opened %s decoder", avcodec_get_name(codecpar->codec_id));
     return true;
 }
 

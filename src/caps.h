@@ -206,7 +206,7 @@ struct AudioSinkCaps {
 };
 
 /// Render a CEA-861 speaker-allocation mask (AudioSinkCaps::speakerAlloc) as the speaker groups it
-/// advertises, such as "FL/FR LFE FC RL/RR RC RLC/RRC"; "none" for zero. For the sink-capabilities log.
+/// advertises, such as "FL/FR,LFE,FC,RL/RR,RC,RLC/RRC"; "unspecified" for zero. For the sink-capabilities log.
 [[nodiscard]] auto FormatSpeakerAlloc(uint8_t alloc) noexcept -> std::string;
 
 /// Parse a raw HDMI ELD (the byte blob from the ALSA "ELD" control) into AudioSinkCaps. Pure (no

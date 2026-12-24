@@ -372,6 +372,7 @@ class cAudioProcessor : public cThread {
     snd_pcm_t *alsaHandle{nullptr};                 ///< Open PCM device handle; nullptr when closed
     std::atomic<bool> alsaPassthroughActive{false}; ///< True in IEC61937 passthrough mode
     std::atomic<unsigned> alsaSampleRate{0};        ///< Negotiated sample rate (Hz)
+    std::string lastBufferReport;                   ///< Last logged buffer geometry: an unchanged one is not repeated
     std::atomic<int> volume{255}; ///< Volume applied in WriteToAlsa(); 255 = unity, 0 = mute (zero-filled output on
                                   ///< both PCM and passthrough), intermediate values scale PCM samples only
 
@@ -481,6 +482,7 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === SINK CAPABILITIES ===
     // ========================================================================
+    std::string lastSinkReport; ///< Last logged probe verdict: an unchanged one is not repeated
     AudioSinkCaps sinkCaps;     ///< Compressed-audio formats + PCM caps the HDMI sink advertises (from ELD)
     bool sinkCapsCached{false}; ///< True when sinkCaps holds the ELD of sinkCapsDevice (a miss is re-probed)
     std::string sinkCapsDevice; ///< Device name for which sinkCaps was last probed; invalidated on device change

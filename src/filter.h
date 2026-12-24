@@ -241,10 +241,9 @@ class cVideoFilterChain {
     std::shared_ptr<AVFilterGraph> graph;
     bool hasFpsFilter{false}; ///< The active chain ends with `fps=N` (see HasFpsFilter())
     bool holdsFrames{false};  ///< See HoldsFrames()
-    /// Source args, chain and output size of the previous build. A compact rebuild matching it
-    /// byte for byte skips the chain line (reverse trick rebuilds an identical graph every keyframe
-    /// step). Survives Reset() on purpose: it tracks the log, not the graph.
-    std::string lastChainLogKey;
+    /// Source args, chain and output size of the last build: an unchanged compact rebuild is not logged again.
+    /// Survives Reset() on purpose: it tracks the log, not the graph.
+    std::string lastGraphKey;
     /// Pre-fps-filter output rate (see GetNaturalOutputRateMilliHz()); the decode thread publishes it
     /// with the stream format for display-mode matching.
     std::atomic<uint32_t> naturalOutputRateMilliHz{0};

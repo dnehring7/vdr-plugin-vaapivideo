@@ -436,9 +436,9 @@ no EMA churn, no cooldown arm — until `rawDelta` rises above `−CORRIDOR`. Tw
 lines bracket the pass:
 
 ```
-vaapivideo/decoder: catch-up entered (spike) raw=-2738ms
-vaapivideo/decoder: catch-up entered (sustained) avg=-118ms raw=-2738ms
-vaapivideo/decoder: catch-up complete dropped=143 wall=314ms exit-raw=-38ms follow-up=4 (target=+10ms)
+vaapivideo/decoder: catch-up entered (spike) -- raw=-2738ms
+vaapivideo/decoder: catch-up entered (sustained) -- avg=-118ms raw=-2738ms
+vaapivideo/decoder: catch-up complete -- dropped=143 wall=314ms exit_raw=-38ms follow_up=4 target=+10ms hint=no
 ```
 
 The `sustained` entry additionally carries the `avg=` (EMA) that triggered it;
@@ -698,14 +698,14 @@ pause / warmup grace):
 2. `currentGapMs = nowMs − gapStartMs`.
 3. If `currentGapMs` < `DISPLAY_UNDERRUN_IDLE_MAX_MS` (10 s): update `peakGapMs`, and if
    `currentGapMs ≥ thresholdMs` and the log cooldown elapsed, emit
-   `queue empty Nms; total=M`.
+   `no new frame for Nms -- empty_vsyncs=M`.
 4. Else (gap ≥ 10 s): treat as paused / stopped, clear `peakGapMs`, leave
    `gapStartMs` so a long pause doesn't re-anchor every iteration.
 
 `thresholdMs = DISPLAY_UNDERRUN_THRESHOLD_VSYNCS × vsyncMs`
 (`DISPLAY_PRERENDER_CAPACITY + 2` VSyncs) — at 50 Hz that's `10 × 20 ms = 200 ms`. The `+2` gives one VSync of natural prerender absorption
 plus one so a single hiccup doesn't trip. On the next fresh commit, if
-`peakGapMs ≥ thresholdMs` the recovery line `queue refilled after Nms; total=M`
+`peakGapMs ≥ thresholdMs` the recovery line `new frames again after Nms -- empty_vsyncs=M`
 reports the peak; then `gapStartMs`/`peakGapMs` reset.
 
 Onset is rate-limited to once per `DISPLAY_UNDERRUN_LOG_INTERVAL_MS` (2 s). `isClearing`, `inTrick`, `inSyncSleep`,
@@ -836,7 +836,7 @@ share is kept to a few tens of milliseconds by the rules below in
   `SetPlayMode()`) nothing stale can precede the first PES, so a `chained`
   detection — two frame headers linked by an exact frame-length step inside one
   payload, i.e. two real audio frames — confirms immediately and the codec opens
-  on the first PES (~25–100 ms sooner; the log says `chained 1-PES`). Weaker
+  on the first PES (~25–100 ms sooner; the trace says `detection=chained`). Weaker
   evidence (exact fill, Dolby head-span, DTS/TrueHD lone sync) keeps 2-of-2, and
   its 1-of-2 candidate PES is then held, not dropped, and fed once confirmed, so
   the wait costs no audio and the ALSA start threshold
@@ -946,9 +946,11 @@ through `tsyslog()` (`src/common.h`), one gate on top of VDR's `dsyslog`, so
 - VDR's `-l 3` log level.
 
 Gated: every per-event correction line named below, the whole
-[stream-start trace](#stream-start-trace), and the
-[end-of-stream](#end-of-stream) narration. Not gated: the periodic
-[`sync d=…`](#diagnostic-log) line (rate-limited; its `miss` / `drop` /
+[stream-start trace](#stream-start-trace), the
+[end-of-stream](#end-of-stream) narration, and the commands another plugin sends
+through the MediaPlayer-Control service (a refused one logs without tracing).
+Not gated: the periodic
+[sync line](#diagnostic-log) `sync -- d=…` (rate-limited; its `miss` / `drop` /
 `skip` counters sum up the gated lines), `catch-up cycling
 sustained` / `settled`, the `jitterBuf` / handoff overflow lines, the EOS
 outcome (`EOS drained` / `EOS tail …`), and every warning and error — a real
@@ -962,14 +964,14 @@ that has to hit VSync. With tracing off the arguments are never evaluated.
 ## Diagnostic log
 
 ```
-sync d=+4.8ms avg=+4.9ms av=+812ms lat=27ms buf=40 aq=0 miss=0 drop=0 skip=0
+sync -- d=+4.8ms avg=+4.9ms av=+812ms lat=27ms buf=40 aq=0 miss=0 drop=0 skip=0
 ```
 
 | Field  | Meaning |
 | ------ | ------- |
 | `d`    | Interval mean of `rawDelta` since the last log; comparable to `avg` |
 | `avg`  | EMA-smoothed delta; drives every soft-correction decision |
-| `av`   | The multiplex's A/V interleave, sampled at audio ingress — see [Stream-start trace](#stream-start-trace). A feed property, so it holds still while the other fields move; it changes only when the stream does |
+| `av`   | The multiplex's A/V interleave, sampled at audio ingress — see [Stream-start trace](#stream-start-trace). A feed property the plugin never changes, **not** the lip-sync error (that is `avg`): on live TV it wanders by several hundred ms with the encoder's buffer, and `buf` follows it |
 | `lat`  | Active `GetSyncLatency90k` (time to scanout + active operator knob); follows the vblank phase |
 | `buf`  | `jitterBuf` depth in frames at log emission |
 | `aq`   | Audio packet queue depth |
@@ -983,13 +985,11 @@ post-warmup frame.
 Emission is event-driven: a 2 s timer only *evaluates*; a line is emitted when
 a counter ticked (`miss`/`drop`/`skip`), when `avg` drifted ≥ 1 ms from the last
 emitted line, on a forced request (`Clear()`, trick transitions, audio change,
-a catch-up wait), or on the 30 s heartbeat (matching the systemd watchdog
-cadence) — a stable
-stream logs two lines a minute instead of thirty. Skipped evaluations keep
-accumulating, so `d` still means "mean since
-the last *emitted* line". The `sync freerun (no clock)` line follows the same
-heartbeat (freerun is a state, not an event — a video-only source would
-otherwise repeat it every 2 s).
+a catch-up wait), or on the heartbeat: 1 min, as a stable stream only needs a
+sign of life, or 30 s with [tracing](#tracing) on. Skipped evaluations keep
+accumulating, so `d` still means "mean since the last *emitted* line". The
+`sync freerun (no clock)` line follows the same heartbeat (freerun is a state,
+not an event — a video-only source would otherwise repeat it every 2 s).
 
 **Healthy steady state:** `avg` inside `±CORRIDOR`, `d ≈ avg`,
 `miss = drop = skip = 0`. `buf` depth varies by mode (live: ALSA-cushion-driven;
@@ -1003,7 +1003,7 @@ This line needs no [tracing](#tracing); the per-event lines below do.
 Each soft / hard event also emits a per-event `tsyslog` line naming the cause
 (`soft-ahead`, `soft-behind`, `hard-ahead live`, `hard-ahead replay`,
 `hard-behind`, `stale-jitter bulk`, `catch-up entered (spike|warmup|sustained)`,
-`catch-up complete`, `head too far in future … dropping`) for "why did this fire?"
+`catch-up complete`, `head too far in the future`) for "why did this fire?"
 without waiting for the next periodic line.
 
 ### Steady-state offset
@@ -1044,29 +1044,29 @@ first milestones once, as `+N ms` after the common switch epoch, so one journal
 excerpt shows where the latency went:
 
 ```
-device:  trace +1682ms first video PES (pts=…, 1746 bytes)
-device:  trace +1868ms first audio PES (pts=…, 3840 bytes)
-device:  trace +2012ms audio codec mp2 opened (PCM, chained 1-PES), first decodable pts=…
-audio:   trace +2012ms first ALSA write -- queued from pts=… (1152 frames, delay=1193)
-audio:   trace +2190ms DAC running -- clock anchored, audible from pts=… (ring=302ms)
-device:  trace +2352ms first keyframe PES (h264, pts=…, video PES #40)
-device:  trace +2353ms video codec h264 opened (profile=High, 8-bit), first fed pts=…
-decoder: trace +2357ms first decoded frame pts=… (1280x720 type=I key, after 1 packet(s), filter to build)
-decoder: trace +2399ms first frame presented (freerun) pts=… clock=… -- video +748ms vs audio: still-frame hold …
-display: trace +2411ms first frame committed to CRTC (1920x1080)
-decoder: trace +3170ms A/V locked pts=… av=+812ms lat=20ms raw=+17ms buf=31 vbuf=620ms abuf=302ms
+device:  trace +1682ms first video PES -- pts=… bytes=1746
+device:  trace +1868ms first audio PES -- pts=… bytes=3840
+device:  trace +2012ms opened audio codec mp2 -- output=PCM detection=chained pts=…
+audio:   trace +2012ms first ALSA write -- pts=… frames=1152 delay=1193
+audio:   trace +2190ms DAC running -- pts=… ring=302ms, clock anchored
+device:  trace +2352ms first keyframe PES -- codec=h264 pts=… video_pes=40
+device:  trace +2353ms opened video codec h264 -- profile='High' bits=8 pts=…
+decoder: trace +2357ms first decoded frame -- pts=… size=1280x720 type=I key=yes packets=1 filter=pending
+decoder: trace +2399ms first frame presented (freerun) -- pts=… clock=… video_ahead=+748ms buf=0, still-frame hold …
+display: trace +2411ms first frame committed to CRTC -- size=1920x1080
+decoder: trace +3170ms A/V locked -- pts=… av=+812ms lat=20ms raw=+17ms buf=31 vbuf=620ms abuf=302ms
 ```
 
 Reading it: `first video PES` is when the tuner / stream delivers; the gap to
-`first keyframe PES` is the GOP position (`video PES #N` = how many pictures
+`first keyframe PES` is the GOP position (`video_pes=N` = how many pictures
 were skipped); keyframe → `committed to CRTC` is the plugin's own startup cost;
 `DAC running` is when sound becomes audible and the audio clock anchors (the
 ALSA start threshold — nothing is paced before it); the
-`video +Nms vs audio` figure on the first presented frame predicts the
-still-frame hold, and `A/V locked` is when motion starts in sync (see
-[Stream start](#stream-start)). `after N packet(s)` on the first decoded frame
-exposes the decoder's reorder delay; `filter to build` means the VPP graph was
-built for this frame (the `filter: graph built` line follows).
+`video_ahead` figure on the first presented frame predicts the still-frame
+hold, and `A/V locked` is when motion starts in sync (see
+[Stream start](#stream-start)). `packets=N` on the first decoded frame
+exposes the decoder's reorder delay; `filter=pending` means the VPP graph was
+built for this frame (the `filter: built graph` line follows).
 
 `A/V locked` marks the first frame the audio-clock gate released — everything
 before it was freerun:

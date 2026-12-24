@@ -404,6 +404,8 @@ class cVaapiDecoder : public cThread {
     /// User latency knob (PCM or passthrough) + the display's time-to-scanout estimate (one frame without a recent
     /// flip). nullptr selects the PCM knob (safe before an audio processor is attached).
     [[nodiscard]] auto GetSyncLatency90k(const cAudioProcessor *ap) const noexcept -> int64_t;
+    /// True once no sync line went out for the heartbeat interval, so a quiet log still proves the loop is alive.
+    [[nodiscard]] auto IsSyncLogHeartbeatDue() const -> bool;
     /// Periodic sync-stats log; suppressed during EMA warmup.
     auto LogSyncStats(int64_t rawDelta90k, int64_t latency90k, const cAudioProcessor *ap) -> void;
     auto ResetSmoothedDelta() noexcept -> void; ///< Invalidate the EMA; reset warmup, debounce and catch-up state.
@@ -645,14 +647,12 @@ class cVaapiDecoder : public cThread {
     cTimeMs nextSyncLog;              ///< Presentation thread only. Deadline for the periodic sync-stats evaluation.
     int rawDeltaCountSinceLog{};      ///< Sample count for rawDeltaSumSinceLog90k.
     int64_t rawDeltaSumSinceLog90k{}; ///< Accumulator for interval-mean rawDelta in the sync log.
+    cTimeMs sinceSyncLog;             ///< Presentation thread only. Set at each sync line: IsSyncLogHeartbeatDue().
     int staleJitterDropsSinceLog{};   ///< Stale-jitter frames dropped while the gate suppressed the log.
     /// Rate-limits the "stale-jitter bulk" drop log (present thread); a rapid-seek burst fires it per seek
     /// and would otherwise flood/block the drain on syslog.
     cTimeMs staleJitterLogGate;
     int syncDropSinceLog{}; ///< Frames dropped (video behind) since last sync log. Presentation thread only.
-    /// Presentation thread only. Max-silence deadline: forces a sync line even when nothing changed, so a quiet log
-    /// still proves the loop is alive.
-    cTimeMs syncLogHeartbeat;
     std::atomic<bool> syncLogPending{false}; ///< Force sync log on next frame regardless of timer.
     int syncSkipSinceLog{}; ///< Frames delayed (video ahead) since last sync log. Presentation thread only.
 

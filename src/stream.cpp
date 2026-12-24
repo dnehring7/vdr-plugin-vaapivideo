@@ -30,12 +30,6 @@ extern "C" {
 }
 #pragma GCC diagnostic pop
 
-// VDR
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wvariadic-macros"
-#include <vdr/tools.h>
-#pragma GCC diagnostic pop
-
 // ============================================================================
 // === BACKEND SELECTION TABLES ===
 // ============================================================================
@@ -459,18 +453,6 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
     consider(AV_CODEC_ID_HEVC, hevcFinal, hevc);
     consider(AV_CODEC_ID_H264, avcFinal, avc);
     consider(AV_CODEC_ID_MPEG2VIDEO, mpegOk, mpeg2);
-
-    // avcodec_get_name(): the same lowercase names device.cpp and decoder.cpp log for this switch.
-    if (best == AV_CODEC_ID_HEVC) {
-        dsyslog("vaapivideo/stream: detected %s -- mask=0x%02X hits=%d pos=%zu", avcodec_get_name(best), hevc.seenMask,
-                bestHits, hevc.lastPos);
-    } else if (best == AV_CODEC_ID_H264) {
-        dsyslog("vaapivideo/stream: detected %s -- mask=0x%02X hits=%d pos=%zu", avcodec_get_name(best), avc.seenMask,
-                bestHits, avc.lastPos);
-    } else if (best == AV_CODEC_ID_MPEG2VIDEO) {
-        dsyslog("vaapivideo/stream: detected %s -- mask=0x%02X hits=%d pos=%zu", avcodec_get_name(best), mpeg2.seenMask,
-                bestHits, mpeg2.lastPos);
-    }
 
     return best;
 }

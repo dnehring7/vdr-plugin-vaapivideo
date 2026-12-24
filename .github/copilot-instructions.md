@@ -19,7 +19,9 @@ Build `make DEV_WARNINGS=1` (strict `-Werror`; plain `make` is the lenient packa
   Order inside a block: constants, types, state, then functions by name; a helper another one needs sits right before its first user.
 - Logging `"vaapivideo/<basename>: <msg>"`, never hot paths. Errors: FFmpeg `AvErr(ret).data()`, DRM/VAAPI `%m`/`strerror(errno)`.
   Levels: `esyslog` something failed or is misconfigured; `isyslog` once-per-event operator facts (attach, display/mode, codec opened, user action, a fallback that changes behaviour); `dsyslog` developer detail, expected or self-healing conditions, duplicates of an `isyslog` line; `tsyslog` per-frame A/V narration (AVSYNC.md "Tracing").
-  Wording: `api(arg) failed: cause`, `failed to <step>: cause`, `cannot <x> -- reason`; consequence after ` -- `; units glued (`500ms`, `48000Hz`); user-supplied names/paths in `'...'`; lowercase start, no trailing `.`/`...`.
+  Shape: `<event> -- <details>`. Event: verb first (`opened`, `switching`), a state names its subject (`VPP`), a VDR call stays `Name(args)`; a variant goes in parentheses (`sync drop (soft-behind)`). Details: `key=value` pairs, then `, ` and cause or consequence in words; `; ` between groups.
+  Failures: `api(arg) failed: cause`, `failed to <step>: cause`, `cannot <x> -- reason`; consequence after ` -- `.
+  Values: units glued (`500ms`, `48000Hz`), modes `1920x1080@50.000Hz`, audio `48000Hz 2ch S16_LE`, flags `yes`/`no` (`YesNo()`), lists `a,b,c`, lowercase keys; user-supplied names/paths and values with spaces in `'...'`; lowercase start, no trailing `.`/`...`.
 - Members: trailing `///<`, brace-init; alphabetical within groups, but lifetime/lock order wins where it matters (e.g. a thread member declared last). Section rulers `// === LABEL ===`; a `.cpp` uses its header's labels in the header's order, functions by name within each (ctor, dtor first).
 - `[[likely]]`/`[[unlikely]]` on hot/error paths; prefer early returns.
 - Lambdas for tiny local glue; a named fn (anon-ns free or member) when reused, mutating, locking, calling a C API, or >~15 lines. Snapshot an atomic into a `const` before a lambda (avoid re-reads).

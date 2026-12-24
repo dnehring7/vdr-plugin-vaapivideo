@@ -357,19 +357,20 @@ the sink a bitstream, not PCM, is coming, and clears it again on every close
 output at startup — HDA cards expose one `IEC958 Playback Default` per digital
 converter on `iface=MIXER`, indexed in PCM-device order, so `hw:0,3` (the first
 HDMI pin) uses index 0. The log names the element it picked:
-`IEC958 Playback Default on hw:0 -- iface=MIXER device=0 index=0`, and every
-*change* as `IEC958 AES0 0x04 -> 0x06 (non-audio)`. The bit is re-asserted on
-every device open (the kernel's cached value can drift from the link across an
-AVR power-cycle or a hotplug); only a write that changes it is logged. If the
-log instead reports `not resolved`, the card exposes no such control (an ALSA
-`default`/dmix device does not) and the bit is left alone — passthrough still
-works on sinks that key off the IEC61937 preamble alone. TrueHD and DTS-HD Master Audio are the
-exception: the kernel enables their 8-channel high-bitrate carrier (192 kHz,
-176.4 kHz for the 44.1 kHz family) only for a non-audio stream, else it plays
-as full-scale noise. Without a control resolved for this very output, on a
-device that rewrites the bit (the `hdmi:` alias does) or on one that cannot
-take the carrier unconverted, TrueHD is decoded to PCM and DTS-HD sends its
-core.
+`found the IEC958 control on 'hw:0' -- iface=MIXER device=0 index=0`, and every
+*change* as
+`switched the IEC958 status of 'hw:0' to non-audio -- aes0=0x06 previous=0x04`.
+The bit is re-asserted on every device open (the kernel's cached value can drift
+from the link across an AVR power-cycle or a hotplug); only a write that changes
+it is logged. If the log instead reports `no IEC958 control for …`, the card
+exposes no such control (an ALSA `default`/dmix device does not) and the bit is
+left alone — passthrough still works on sinks that key off the IEC61937 preamble
+alone. TrueHD and DTS-HD Master Audio are the exception: the kernel enables
+their 8-channel high-bitrate carrier (192 kHz, 176.4 kHz for the 44.1 kHz
+family) only for a non-audio stream, else it plays as full-scale noise. Without
+a control resolved for this very output, on a device that rewrites the bit (the
+`hdmi:` alias does) or on one that cannot take the carrier unconverted, TrueHD
+is decoded to PCM and DTS-HD sends its core.
 
 DTS-HD from a media file goes out whole only to a sink whose ELD lists
 DTS-HD, in `on` mode too: Master Audio on the same 8-channel carrier as
@@ -400,7 +401,7 @@ WAV then reach the sink unrounded, and float decoders (AAC, AC-3) and the
 volume control keep their precision. Other sinks get 16-bit, as does an HDMI
 sink until its ELD is readable; an ELD read later applies at the next stream
 change. Passthrough is unaffected. The log names the format:
-`opened PCM @ 44100Hz 2ch S32_LE on 'hw:0,3'`.
+`opened 'hw:0,3' -- PCM 44100Hz 2ch S32_LE`.
 
 **Latency** — the two knobs are split because a receiver doing its own
 bitstream decode adds a different delay than the PCM path. Adjust them only if
@@ -457,8 +458,10 @@ a rebuild would lose the pictures the deinterlacer still holds.
   AMD GPUs dither down to an 8-bit link, so there 10-bit output pays off on
   any display. Intel GPUs do not, so there SDR output stays at 8 bits on such
   a link, and HDR can show steps in smooth gradients. HDR passthrough picks
-  its link the same way, independent of this setting; the log names the choice
-  (`10-bit link at …`).
+  its link the same way, independent of this setting. For each display mode,
+  the log says whether 10 bits are possible or what prevents them, and how many
+  bits SDR asks for (`10-bit link at …`); `vaapivideo-probe` run as root shows
+  the depth the link really runs at.
 - **Sharpening** — `auto` and `off` leave the picture alone: a sharpener puts
   dark rims around text and edges and lifts compression noise, and at native
   resolution it only loses detail. For those who prefer a crisper look,
@@ -509,7 +512,7 @@ the HDMI 3D variant for a declared-3D file; see [3D](#3d)).
   are filtered out. Anamorphic SD modes (720×576 flagged 16:9) are fully
   compensated: the picture is fitted for the non-square pixels, the OSD stays
   aligned, and `GRAB` screenshots are widened back to square pixels. The mode
-  inventory tags such modes `[anamorphic 64:45]`.
+  inventory tags such modes `(anamorphic 64:45)`.
 
 Switches happen **proactively** when the mediaplayer opens a file (music and
 pictures go back to the default mode), and
@@ -984,9 +987,9 @@ compositor uses — `tty8` here, since `tty7` is the customary display-server VT
 `CAP_SYS_TTY_CONFIG` before the plugin can use it.
 
 Verify with `journalctl -u vdr -b | grep -E 'kbd|console VT'` — expect
-`KBD remote control thread started` and `console VT8 activated`. Switch to VDR
+`KBD remote control thread started` and `activated console VT8`. Switch to VDR
 with `Ctrl+Alt+F8`, back to a login shell with `Ctrl+Alt+F1`. The plugin logs
-`stdin is not a VT` (drop-in missing, KBD disabled) or `VT_ACTIVATE(8) denied`
+`stdin is not a VT` (drop-in missing, KBD disabled) or `VT_ACTIVATE(8) failed`
 (capability missing, VT switches manual) when the configuration is incomplete.
 
 ### IR receivers and doubled keys
@@ -1181,18 +1184,19 @@ if (cPluginManager::CallFirstService("MediaPlayer-Control-v1.0", &req) && req.re
 | Startup | `ATTA` / start fails: `another DRM client holds the display` | An X server or compositor owns the active VT — `sudo fuser -v /dev/dri/card*`; stop it, or `ATTA` from VDR's own VT (see [Sharing the seat](#sharing-the-seat-with-an-x-server-or-compositor)) |
 | Remote  | Arrow keys act twice                 | The IR receiver's keys also reach VDR's VT and the KBD remote — grab its input device (see [IR receivers](#ir-receivers-and-doubled-keys)) |
 | Picture | Combing on interlaced (AMD/Mesa)     | Weak HW deinterlacer — `Deinterlacing = software: bwdif` (or `w3fdif`) |
+| Picture | Freezes for about 10 s, sound goes on | The log says `picture frozen for …`: the GPU hung, mostly while decoding a damaged stream (weak signal, failing decryption), and the kernel reset it. If it returns on good streams, update kernel and VA-API driver |
 | Audio   | No audio                             | `speaker-test -D hw:0,3 -c 2 -r 48000 -t sine -l 1`        |
 | Audio   | Passthrough not working              | Use `hw:CARD,DEV`; `/proc/asound/card0/eld#0.N` must be non-empty |
 | Audio   | TrueHD plays as PCM, DTS-HD MA as plain DTS | The log names the cause (`… passthrough on 8ch needs the IEC958 …`, `DTS-HD carrier … refused`); use `hw:`/`plughw:CARD,DEV`, not `hdmi:` or `default` |
 | Audio   | Multichannel plays as stereo / wrong speakers | Use a direct `hw:`/`plughw:CARD,DEV`, not `default` |
 | Audio   | Persistent A/V drift                 | Tune `PCM` / `Passthrough audio latency` (see [AVSYNC.md](AVSYNC.md)) |
-| Audio   | Short dropout shortly after a channel switch | ALSA ring ran dry — the log reports `ALSA … recovered -- N xrun(s)`; check `state:`/`avail_max` in `/proc/asound/card0/pcm3p/sub0/status` and see [AVSYNC.md](AVSYNC.md#ring-cushion) |
+| Audio   | Short dropout shortly after a channel switch | ALSA ring ran dry — the log reports `ALSA underrun recovered -- xruns=N`; check `state:`/`avail_max` in `/proc/asound/card0/pcm3p/sub0/status` and see [AVSYNC.md](AVSYNC.md#ring-cushion) |
 | Perf    | AMD iGPU stutters / drops            | GPU pinned `low` DPM — `power_dpm_force_performance_level=auto` |
 | Perf    | Drops only with `software:` filters  | CPU can't sustain field-rate SW — use `w3fdif`, or set every post-processing option back to `auto` |
 | Perf    | High CPU on encrypted HD             | Software CSA descrambling (CAM/softcam), not the plugin — a CI+ CAM offloads it |
 
 Increase the VDR log verbosity with `-l 3` to capture decoder, display, and
-audio diagnostics, including the periodic A/V-sync line `sync d=… avg=…` — see
+audio diagnostics, including the periodic A/V-sync line `sync -- d=… avg=…` — see
 [AVSYNC.md](AVSYNC.md#diagnostic-log).
 
 The detailed A/V-sync and channel-switch diagnostics need one switch more,
@@ -1348,5 +1352,5 @@ full rules are in `.github/copilot-instructions.md`.
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE) — Copyright © 2026 Dirk Nehring.
+[AGPL-3.0-or-later](https://github.com/dnehring7/vdr-plugin-vaapivideo/blob/main/LICENSE) — Copyright © 2026 Dirk Nehring.
 Modified distributions must publish their source under the same terms.

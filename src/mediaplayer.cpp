@@ -398,7 +398,7 @@ auto ParseM3u(std::string_view playlistPath) -> std::vector<PlaylistEntry> {
     std::error_code ec;
     const auto canonical = std::filesystem::canonical(std::string{playlistPath}, ec);
     if (ec) {
-        esyslog("vaapivideo/mediaplayer: cannot resolve playlist '%.*s': %s", static_cast<int>(playlistPath.size()),
+        esyslog("vaapivideo/mediaplayer: failed to resolve playlist '%.*s': %s", static_cast<int>(playlistPath.size()),
                 playlistPath.data(), ec.message().c_str());
         return result;
     }
@@ -497,7 +497,7 @@ auto ParseM3u(std::string_view playlistPath) -> std::vector<PlaylistEntry> {
         result.push_back(std::move(entry));
     }
 
-    isyslog("vaapivideo/mediaplayer: playlist '%s' -- %zu entries", canonical.c_str(), result.size());
+    isyslog("vaapivideo/mediaplayer: loaded playlist '%s' -- entries=%zu", canonical.c_str(), result.size());
     return result;
 }
 
@@ -664,7 +664,7 @@ auto FlushPendingBookmarkSave() -> void {
         }
     }
     const MediaBookmark &latest = slots.front();
-    dsyslog("vaapivideo/mediaplayer: bookmarks saved -- latest '%s' at %dms",
+    dsyslog("vaapivideo/mediaplayer: saved bookmarks -- latest='%s' position=%dms",
             latest.uri.empty() ? "(none)" : latest.uri.c_str(), latest.positionMs);
 }
 
@@ -954,12 +954,47 @@ auto MediaPlayerMainThreadHook() -> void {
     (void)cPluginManager::CallAllServices("MediaPlayer-Event-v1.0", &event);
 }
 
+namespace {
+
+/// Log name of a MediaPlayer-Control-v1.0 @p command, which the caller may have set to anything.
+[[nodiscard]] auto ServiceCommandName(uint32_t command) noexcept -> const char * {
+    static constexpr std::array<const char *, static_cast<size_t>(MediaPlayerCommand::SelectSubtitle) + 1> kNames{
+        "Status", "Play",     "Stop",        "Pause",      "Resume",      "SeekAbsolute",  "SeekRelative",
+        "Next",   "Previous", "FastForward", "FastRewind", "SelectAudio", "SelectSubtitle"};
+    return command < kNames.size() ? kNames.at(command) : "unknown";
+}
+
+/// Log text for why a service command was refused.
+[[nodiscard]] auto ServiceRefusalName(MediaPlayerResult result) noexcept -> const char * {
+    switch (result) {
+        case MediaPlayerResult::Ok:
+            break;
+        case MediaPlayerResult::Inactive:
+            return "no playback, or its entry still opens";
+        case MediaPlayerResult::Invalid:
+            return "unknown command, bad value, or not possible with this medium";
+        case MediaPlayerResult::WrongThread:
+            return "not called on the VDR main thread";
+        case MediaPlayerResult::Failed:
+            return "cannot start playback";
+    }
+    return "unknown";
+}
+
+} // namespace
+
 auto ServeMediaPlayerRequest(MediaPlayerServiceV1 &request) -> void {
     MediaPlayerResult result = MediaPlayerResult::Ok;
     if (request.command != static_cast<uint32_t>(MediaPlayerCommand::Status)) {
         result = RunServiceCommand(request);
-        dsyslog("vaapivideo/mediaplayer: service command %u -- result %u", request.command,
-                static_cast<unsigned>(result));
+        if (result == MediaPlayerResult::Ok) {
+            tsyslog("vaapivideo/mediaplayer: service command %s(%lld) accepted", ServiceCommandName(request.command),
+                    static_cast<long long>(request.value));
+        } else {
+            dsyslog("vaapivideo/mediaplayer: service command %s(%lld) refused -- command=%u, %s",
+                    ServiceCommandName(request.command), static_cast<long long>(request.value), request.command,
+                    ServiceRefusalName(result));
+        }
     }
     if (cThread::IsMainThread() != 0) {
         FillServiceState(request);
@@ -1243,10 +1278,10 @@ auto cVaapiMediaSource::Close() noexcept -> void {
         Close();
         return false;
     }
-    isyslog("vaapivideo/mediaplayer: opened '%s' -- video=%s audio=%s%s duration=%dms", uriStr.c_str(),
-            videoStreamIndex >= 0 ? avcodec_get_name(videoInfo.codecId) : "none",
-            audioStreamIndex >= 0 ? avcodec_get_name(audioInfo.codecId) : "none",
-            coverStreamIndex >= 0 ? " +cover" : "", GetDurationMs());
+    isyslog("vaapivideo/mediaplayer: opened '%s' -- video=%s%s audio=%s cover=%s duration=%dms", uriStr.c_str(),
+            videoStreamIndex >= 0 ? avcodec_get_name(videoInfo.codecId) : "none", Stereo3dLabel(videoInfo.stereo3d),
+            audioStreamIndex >= 0 ? avcodec_get_name(audioInfo.codecId) : "none", YesNo(coverStreamIndex >= 0),
+            GetDurationMs());
     return true;
 }
 
@@ -2609,7 +2644,8 @@ auto cVaapiPlayer::ApplyStartPosition() -> void {
     // A bare container seek: nothing submitted yet, so no FlushForSeek. Seek() arms the audio discard, so
     // the clock anchors at the target, not the earlier keyframe.
     if (!source->Seek(static_cast<int64_t>(targetMs) * PTS_TICKS_PER_MS)) {
-        isyslog("vaapivideo/mediaplayer: bookmark seek to %dms failed -- starting from the beginning", targetMs);
+        isyslog("vaapivideo/mediaplayer: failed to seek to the bookmark at %dms -- starting from the beginning",
+                targetMs);
         return;
     }
     pendingSeekTargetMs.store(targetMs, std::memory_order_release); // read until GetSTC() anchors
@@ -2684,7 +2720,7 @@ auto cVaapiPlayer::DrainTailAtEof() -> void {
     // Flush the reorder tail into the reserve (the decode thread defers that until its queue is empty),
     // then drain everything to the screen at real-time pace.
     const cTimeMs start;
-    tsyslog("vaapivideo/mediaplayer: EOS tail drain requested -- depth %zu", vaapiDev->GetPendingPlayoutDepth());
+    tsyslog("vaapivideo/mediaplayer: EOS tail drain requested -- depth=%zu", vaapiDev->GetPendingPlayoutDepth());
     vaapiDev->RequestEosDrain();
     drainUntilEmpty([vaapiDev]() noexcept -> size_t { return vaapiDev->GetPendingPlayoutDepth(); });
     const size_t left = vaapiDev->GetPendingPlayoutDepth();
@@ -3096,7 +3132,7 @@ auto cVaapiPlayer::RefreshInfoText() -> void {
     // Source FIRST: on failure the device stays untouched and the old position plays on, instead of a
     // blanked frame after a wiped pipeline.
     if (!source->Seek(targetPts90k)) {
-        esyslog("vaapivideo/mediaplayer: seek to %lldms failed", static_cast<long long>(targetMs));
+        esyslog("vaapivideo/mediaplayer: failed to seek to %lldms", static_cast<long long>(targetMs));
         return false;
     }
     // The preroll up to the target is never shown; undiscarded it burns a GOP of VPP work only to be
@@ -3112,7 +3148,7 @@ auto cVaapiPlayer::RefreshInfoText() -> void {
     // A post-seek PTS below the old high-water mark would stall the demuxer until audio caught up to it.
     latestAudioPts90k.store(AV_NOPTS_VALUE, std::memory_order_release);
     pendingSeekTargetMs.store(static_cast<int>(targetMs), std::memory_order_release);
-    dsyslog("vaapivideo/mediaplayer: seek -> %lldms (total=%dms)", static_cast<long long>(targetMs), totalMs);
+    dsyslog("vaapivideo/mediaplayer: seeking to %lldms -- duration=%dms", static_cast<long long>(targetMs), totalMs);
     return true;
 }
 
@@ -3225,7 +3261,7 @@ auto cVaapiPlayer::ExitTrick(bool toPause) -> void {
     ArmDemuxInterrupt(); // before the command, never after (see ArmDemuxInterrupt())
     trickCommand.store(TrickCommand::Exit, std::memory_order_release);
     WakeDemux();
-    dsyslog("vaapivideo/mediaplayer: trick exit -> %s", toPause ? "pause" : "play");
+    dsyslog("vaapivideo/mediaplayer: leaving trick mode -- %s", toPause ? "pause" : "play");
 }
 
 [[nodiscard]] auto cVaapiPlayer::PerformReverseStep(cVaapiDevice *vaapiDev, AVPacket *packet) -> bool {
@@ -3358,7 +3394,7 @@ auto cVaapiPlayer::StepTrickSpeed(int increment) -> void {
     // the stepping modes scale the table entry by SPEED_MULT.
     const int mult = (slow && forward) ? 1 : VDR_SPEED_MULT;
     const int speed = std::min(entry > 0 ? mult / entry : -entry * mult, VDR_MAX_VIDEO_SLOWMOTION);
-    dsyslog("vaapivideo/mediaplayer: trick %s %s notch %d (device speed %d)", slow ? "slow" : "fast",
+    dsyslog("vaapivideo/mediaplayer: trick %s %s -- notch=%d device_speed=%d", slow ? "slow" : "fast",
             forward ? "forward" : "backward", std::abs(idx - VDR_NORMAL_SPEED), speed);
     DeviceTrickSpeed(speed, forward);
 }
@@ -3404,7 +3440,7 @@ auto cVaapiPlayer::StepTrickSpeed(int increment) -> void {
     }
     // Re-anchor at the captured position so the new stream flows from here and A/V resyncs.
     (void)SeekToMs(currentMs);
-    isyslog("vaapivideo/mediaplayer: audio track %d selected", trackIdx);
+    isyslog("vaapivideo/mediaplayer: selected audio track %d", trackIdx);
     return true;
 }
 
@@ -3439,10 +3475,10 @@ auto cVaapiPlayer::PerformSubtitleSwitch(int trackIdx) -> void {
             (void)DeviceSetCurrentSubtitleTrack(ttNone);                   // push VDR's UI state back to off
             return;
         }
-        isyslog("vaapivideo/mediaplayer: subtitle track %d selected", trackIdx);
+        isyslog("vaapivideo/mediaplayer: selected subtitle track %d", trackIdx);
     } else {
         subtitles->Close();
-        isyslog("vaapivideo/mediaplayer: subtitles off");
+        isyslog("vaapivideo/mediaplayer: switched subtitles off");
     }
 }
 
@@ -3547,7 +3583,7 @@ cVaapiControl::cVaapiControl(cVaapiPlayer *typedPlayer, const char *returnTo)
             cStatus::MsgReplaying(this, announcedTitle.c_str(), announcedTitle.c_str(), true);
         }
     }
-    dsyslog("vaapivideo/mediaplayer: control launched");
+    dsyslog("vaapivideo/mediaplayer: launched control");
 }
 
 cVaapiControl::~cVaapiControl() noexcept {
@@ -3563,7 +3599,7 @@ cVaapiControl::~cVaapiControl() noexcept {
     // Null the base alias BEFORE deleting the player (cf. cDvbPlayerControl::Stop in vdr/dvbplayer.c).
     cControl::player = nullptr;
     player.reset();
-    dsyslog("vaapivideo/mediaplayer: control destroyed");
+    dsyslog("vaapivideo/mediaplayer: destroyed control");
 }
 
 // ============================================================================
@@ -3673,7 +3709,7 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
 
         case kPause:
         case kDown:
-            dsyslog("vaapivideo/mediaplayer: key Pause/Down -- toggle (was %s)",
+            dsyslog("vaapivideo/mediaplayer: key Pause/Down -- toggle, was %s",
                     player->IsPaused() ? "paused" : "playing");
             player->Pause();
             ShowReplayBar();
@@ -4272,12 +4308,12 @@ class cTreeRemover final : public cThread {
             ec = std::make_error_code(std::errc::no_such_file_or_directory);
         }
         if (!ec) {
-            isyslog("vaapivideo/mediaplayer: deleted '%s' (%ju entries)", fullPath.c_str(), removed);
+            isyslog("vaapivideo/mediaplayer: deleted '%s' -- entries=%ju", fullPath.c_str(), removed);
         } else if (ec == std::errc::operation_canceled) {
-            isyslog("vaapivideo/mediaplayer: delete of '%s' stopped by shutdown after %ju entries", fullPath.c_str(),
+            isyslog("vaapivideo/mediaplayer: stopped deleting '%s' -- shutdown, entries=%ju", fullPath.c_str(),
                     removed);
         } else {
-            esyslog("vaapivideo/mediaplayer: failed to delete '%s': %s (%ju entries removed)", fullPath.c_str(),
+            esyslog("vaapivideo/mediaplayer: failed to delete '%s': %s -- %ju entries removed", fullPath.c_str(),
                     ec.message().c_str(), removed);
             // QueueMessage: off the main thread, and the browser may be closed by now.
             Skins.QueueMessage(mtError, cString::sprintf(tr("Delete failed: %s"), ec.message().c_str()));

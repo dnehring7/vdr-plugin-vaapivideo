@@ -693,8 +693,8 @@ struct VaapiConfig {
     /// Pick what the ambient light shows; @p effect names the effect of AmbientMode::Effect and is ignored otherwise.
     /// A change bumps ambientGeneration.
     auto SetAmbient(AmbientMode mode, std::string_view effect = {}) -> void;
-    /// Store the effect names the client read; bumps hyperionEffectsGeneration.
-    auto SetHyperionEffects(std::vector<std::string> effects) -> void;
+    /// Store the effect names the client read. True, and hyperionEffectsGeneration bumped, when they changed.
+    [[nodiscard]] auto SetHyperionEffects(std::vector<std::string> effects) -> bool;
     /// Store @p server under the lock, empty for the default; a change bumps hyperionServerGeneration. False, and the
     /// setting kept, when ParseHyperionServer() refuses it.
     [[nodiscard]] auto SetHyperionServer(std::string_view server) -> bool;

@@ -42,9 +42,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -101,6 +103,9 @@ constexpr int DISPLAY_DRAIN_ITERATION_LIMIT = 10;            ///< Bound on the r
 constexpr uint32_t DISPLAY_PAGE_FLIP_COMMIT_FLAGS = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
 /// Stuck-flip watchdog: force-clear isFlipPending if the kernel swallows the page-flip event.
 constexpr uint64_t DISPLAY_PAGE_FLIP_STUCK_MS = 200;
+/// Display-loop round that counts as a freeze: a GPU hang blocks a VA call until the kernel's reset (about 10 s on
+/// i915), well above the longest modeset.
+constexpr uint64_t DISPLAY_FREEZE_LOG_THRESHOLD_MS = 3000;
 /// BeginStreamSwitch()'s flip wait: tolerates one missed flip. In VSyncs, as one flip takes 41.7 ms at 23.976 Hz.
 constexpr uint32_t DISPLAY_PAGE_FLIP_TIMEOUT_VSYNCS = 2;
 
@@ -114,7 +119,7 @@ constexpr uint64_t DISPLAY_MODE_RESIZE_WAIT_MS = 2000;
 // --- Underrun / warmup-grace tracking (display consumer thread) ---
 /// Gap beyond which a re-present streak counts as paused or stopped, not an underrun. A paused, radio or
 /// suspended stream can leave lastFrameCommitMs hours old, and the recovery log would report a multi-hour
-/// "queue refilled"; the trick, sync-sleep and pause hints cover the explicit holds, this is the catch-all.
+/// gap; the trick, sync-sleep and pause hints cover the explicit holds, this is the catch-all.
 constexpr uint64_t DISPLAY_UNDERRUN_IDLE_MAX_MS = 10000;
 constexpr int DISPLAY_UNDERRUN_LOG_INTERVAL_MS = 2000; ///< Min interval between underrun-onset dsyslog lines.
 /// Empty-VSync streak that trips an underrun log (thresholdMs = this * vsyncMs): the CAPACITY term matches
@@ -216,14 +221,9 @@ cVaapiDisplay::cVaapiDisplay()
                    .vblank_handler = nullptr,
                    .page_flip_handler = HandlePageFlipEvent,
                    .page_flip_handler2 = nullptr,
-                   .sequence_handler = nullptr} {
-    dsyslog("vaapivideo/display: created");
-}
+                   .sequence_handler = nullptr} {}
 
-cVaapiDisplay::~cVaapiDisplay() noexcept {
-    dsyslog("vaapivideo/display: destroying (ready=%d)", initialized.load(std::memory_order_relaxed));
-    Shutdown();
-}
+cVaapiDisplay::~cVaapiDisplay() noexcept { Shutdown(); }
 
 // ============================================================================
 // === LIFECYCLE ===
@@ -231,10 +231,6 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
 
 [[nodiscard]] auto cVaapiDisplay::Initialize(int fileDescriptor, AVBufferRef *hwDevice, uint32_t crtcIdentifier,
                                              uint32_t connectorIdentifier, const drmModeModeInfo &displayMode) -> bool {
-    // Rate from the timings, not the whole-Hz drmModeModeInfo::vrefresh, to match every other mode log line.
-    dsyslog("vaapivideo/display: initializing %ux%u@%.3fHz", displayMode.hdisplay, displayMode.vdisplay,
-            static_cast<double>(ModeRefreshMilliHz(displayMode)) / 1000.0);
-
     if (fileDescriptor < 0 || !hwDevice) [[unlikely]] {
         esyslog("vaapivideo/display: invalid parameters");
         return false;
@@ -316,7 +312,6 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     }
 
     if (!BindDrmPlane(0, DRM_FORMAT_NV12)) {
-        esyslog("vaapivideo/display: no video plane found");
         return false;
     }
 
@@ -334,9 +329,6 @@ cVaapiDisplay::~cVaapiDisplay() noexcept {
     hwDeviceRef = hwDeviceGuard.release();
     initialized.store(true, std::memory_order_release);
     Start();
-
-    dsyslog("vaapivideo/display: initialized %ux%u@%.3fHz", GetOutputWidth(), GetOutputHeight(),
-            static_cast<double>(GetOutputRefreshMilliHz()) / 1000.0);
     return true;
 }
 
@@ -817,7 +809,7 @@ auto cVaapiDisplay::ClearOsdIfActive(uint32_t fbId) -> void {
 
     const cMutexLock lock(&osdMutex);
     if (currentOsd.fbId == fbId) {
-        dsyslog("vaapivideo/display: OSD hide (conditional) -- fbId=%u", fbId);
+        dsyslog("vaapivideo/display: hiding OSD -- fb=%u", fbId);
         currentOsd = {};
         osdDirty = true;
         ++osdGeneration;
@@ -839,10 +831,10 @@ auto cVaapiDisplay::SetOsd(const OsdOverlay &osd) -> void {
     const bool hiding = !wasHidden && nowHidden;
 
     if (showing) {
-        dsyslog("vaapivideo/display: OSD show -- fbId=%u pos=(%d,%d) size=%ux%u", osd.fbId, osd.x, osd.y, osd.width,
+        dsyslog("vaapivideo/display: showing OSD -- fb=%u pos=%d,%d size=%ux%u", osd.fbId, osd.x, osd.y, osd.width,
                 osd.height);
     } else if (hiding) {
-        dsyslog("vaapivideo/display: OSD hide -- fbId=%u", currentOsd.fbId);
+        dsyslog("vaapivideo/display: hiding OSD -- fb=%u", currentOsd.fbId);
     }
 
     // Dirty even for an unchanged (fbId, geometry): VDR may repaint the same dumb buffer in place, and the
@@ -869,7 +861,7 @@ auto cVaapiDisplay::WaitForOsdHidden(uint32_t fbId) -> void {
         }
         cCondWait::SleepMs(5);
     }
-    esyslog("vaapivideo/display: OSD fbId=%u still shown after %dms -- timed out", fbId, kTimeoutMs);
+    esyslog("vaapivideo/display: OSD fb=%u still shown after %dms -- timed out", fbId, kTimeoutMs);
 }
 
 // ============================================================================
@@ -926,8 +918,18 @@ auto cVaapiDisplay::Action() -> void {
     // until the first fresh commit arms it (lastFrameCommitMs == 0 keeps the counter off until then).
     cTimeMs underrunLogCooldown(0);
     cTimeMs warmupGraceUntil(0);
+    cTimeMs sinceRoundStart;
 
     while (!stopping.load(std::memory_order_relaxed) && initialized.load(std::memory_order_relaxed)) {
+        // The gap tracker below misses a freeze: it counts the rounds that re-present, and here none ran.
+        if (const uint64_t roundMs = sinceRoundStart.Elapsed(); roundMs >= DISPLAY_FREEZE_LOG_THRESHOLD_MS)
+            [[unlikely]] {
+            esyslog("vaapivideo/display: picture frozen for %llums -- GPU driver blocked or VDR stopped, see the "
+                    "kernel log for a hang",
+                    static_cast<unsigned long long>(roundMs));
+        }
+        sinceRoundStart.Set();
+
         // Re-derived every iteration: a runtime mode change moves the refresh rate under this thread.
         const auto refreshHz = GetOutputRefreshHz();
         const auto vsyncMs = refreshHz > 0 ? 1000U / refreshHz : 20U;
@@ -1062,13 +1064,14 @@ auto cVaapiDisplay::Action() -> void {
                                 }
                                 if (const int64_t traceMs = startTrace.Fire(TRACE_FIRST_COMMIT); traceMs >= 0)
                                     [[unlikely]] {
-                                    tsyslog("vaapivideo/display: trace +%lldms first frame committed to CRTC (%ux%u)",
-                                            static_cast<long long>(traceMs), pendingBuffer.width, pendingBuffer.height);
+                                    tsyslog(
+                                        "vaapivideo/display: trace +%lldms first frame committed to CRTC -- size=%ux%u",
+                                        static_cast<long long>(traceMs), pendingBuffer.width, pendingBuffer.height);
                                 }
                             }
                             // Recovery log: the onset fires at the threshold; the peak is the gap's real length.
                             if (peakGapMs >= thresholdMs) {
-                                dsyslog("vaapivideo/display: queue refilled after %llums; total=%u",
+                                dsyslog("vaapivideo/display: new frames again after %llums -- empty_vsyncs=%u",
                                         static_cast<unsigned long long>(peakGapMs), emptyVSyncTotal);
                             }
                             gapStartMs = 0;
@@ -1120,7 +1123,7 @@ auto cVaapiDisplay::Action() -> void {
                         ++emptyVSyncTotal;
                         peakGapMs = std::max(peakGapMs, currentGapMs);
                         if (currentGapMs >= thresholdMs && underrunLogCooldown.TimedOut()) {
-                            dsyslog("vaapivideo/display: queue empty %llums; total=%u",
+                            dsyslog("vaapivideo/display: no new frame for %llums -- empty_vsyncs=%u",
                                     static_cast<unsigned long long>(currentGapMs), emptyVSyncTotal);
                             underrunLogCooldown.Set(DISPLAY_UNDERRUN_LOG_INTERVAL_MS);
                         }
@@ -1218,12 +1221,6 @@ auto cVaapiDisplay::DrmFramebuffer::operator=(DrmFramebuffer &&other) noexcept -
 
 namespace {
 
-/// Read a DRM device cap, 0 if unsupported (for the one-time init diagnostic).
-[[nodiscard]] auto GetDrmCap(int drmFd, uint64_t cap) noexcept -> uint64_t {
-    uint64_t value = 0;
-    return drmGetCap(drmFd, cap, &value) == 0 ? value : uint64_t{0};
-}
-
 /// Log label for a DRM plane type.
 [[nodiscard]] auto PlaneTypeName(uint32_t type) -> const char * {
     switch (type) {
@@ -1246,10 +1243,14 @@ namespace {
     // are always tiled.
     auto planeRes = std::unique_ptr<drmModePlaneRes, decltype(&drmModeFreePlaneResources)>(
         drmModeGetPlaneResources(drmFd), drmModeFreePlaneResources);
+    if (!planeRes) [[unlikely]] {
+        esyslog("vaapivideo/display: drmModeGetPlaneResources failed: %s", std::strerror(errno));
+        return false;
+    }
     auto res =
         std::unique_ptr<drmModeRes, decltype(&drmModeFreeResources)>(drmModeGetResources(drmFd), drmModeFreeResources);
-
-    if (!planeRes || !res) {
+    if (!res) [[unlikely]] {
+        esyslog("vaapivideo/display: drmModeGetResources failed: %s", std::strerror(errno));
         return false;
     }
 
@@ -1261,14 +1262,10 @@ namespace {
             break;
         }
     }
-    if (crtcIndex < 0) {
+    if (crtcIndex < 0) [[unlikely]] {
+        esyslog("vaapivideo/display: CRTC %u is not among the device's CRTCs", crtcId);
         return false;
     }
-
-    // A fourcc is four little-endian ASCII bytes: print "NV12", not 0x3231564e.
-    dsyslog("vaapivideo/display: searching for plane index %d (format %c%c%c%c)", planeIndex,
-            static_cast<char>(format & 0xFFU), static_cast<char>((format >> 8U) & 0xFFU),
-            static_cast<char>((format >> 16U) & 0xFFU), static_cast<char>((format >> 24U) & 0xFFU));
 
     // For the NV12 video plane prefer an HDR-capable plane (P010 + both COLOR_ENCODING enums): some GPUs
     // list an SDR-only plane first, and taking it would silently disable HDR. The first SDR-only plane
@@ -1386,10 +1383,6 @@ namespace {
                         tempProps.colorEncodingBt2020Valid = true;
                     }
                 }
-                dsyslog("vaapivideo/display: plane %u COLOR_ENCODING prop=%u bt709=%lu(%s) bt2020=%lu(%s)",
-                        plane->plane_id, tempProps.colorEncoding, (unsigned long)tempProps.colorEncodingBt709,
-                        tempProps.colorEncodingBt709Valid ? "yes" : "no", (unsigned long)tempProps.colorEncodingBt2020,
-                        tempProps.colorEncodingBt2020Valid ? "yes" : "no");
             } else if (std::strcmp(name, "COLOR_RANGE") == 0) {
                 tempProps.colorRange = prop->prop_id;
                 for (int e = 0; e < prop->count_enums; ++e) {
@@ -1399,8 +1392,6 @@ namespace {
                         break;
                     }
                 }
-                dsyslog("vaapivideo/display: plane %u COLOR_RANGE prop=%u limited_value=%lu found=%d", plane->plane_id,
-                        tempProps.colorRange, (unsigned long)tempProps.colorRangeLimited, tempProps.colorRangeValid);
             }
         }
 
@@ -1409,7 +1400,6 @@ namespace {
         }
 
         if (planeType == DRM_PLANE_TYPE_CURSOR) {
-            dsyslog("vaapivideo/display: skipping cursor plane %u", plane->plane_id);
             continue;
         }
 
@@ -1425,9 +1415,6 @@ namespace {
             dsyslog("vaapivideo/display: plane %u lacks required atomic properties -- skipped", plane->plane_id);
             continue;
         }
-
-        dsyslog("vaapivideo/display: candidate plane %u type=%s (match #%d, want #%d)", plane->plane_id,
-                PlaneTypeName(planeType), found, planeIndex);
 
         if (preferHdrCapable) {
             const bool hdrCapable =
@@ -1445,39 +1432,32 @@ namespace {
             continue;
         }
 
-        const uint32_t planeId = plane->plane_id;
-        const bool isVideo = (videoPlaneId == 0);
-        DrmPlaneProps &props = isVideo ? videoProps : osdProps;
-        props = tempProps;
-
-        if (isVideo) {
-            videoPlaneId = planeId;
-            dsyslog("vaapivideo/display: video plane %u type=%s", videoPlaneId, PlaneTypeName(props.type));
+        if (videoPlaneId == 0) {
+            videoPlaneId = plane->plane_id;
+            videoProps = tempProps;
+            dsyslog("vaapivideo/display: selected video plane %u -- type=%s p010=%s bt709=%s bt2020=%s "
+                    "limited_range=%s",
+                    videoPlaneId, PlaneTypeName(planeType), YesNo(videoProps.supportsP010),
+                    YesNo(videoProps.colorEncodingBt709Valid), YesNo(videoProps.colorEncodingBt2020Valid),
+                    YesNo(videoProps.colorRangeValid));
         } else {
-            osdPlaneId = planeId;
-            dsyslog("vaapivideo/display: OSD plane %u type=%s zpos=%s", osdPlaneId, PlaneTypeName(props.type),
-                    props.zpos ? "yes" : "no");
+            osdPlaneId = plane->plane_id;
+            osdProps = tempProps;
+            dsyslog("vaapivideo/display: selected OSD plane %u -- type=%s zpos=%s blend_mode=%s", osdPlaneId,
+                    PlaneTypeName(planeType), YesNo(osdProps.zpos != 0), YesNo(osdProps.pixelBlendMode != 0));
         }
-        // *Found: the enum value was located (the probe lines above print the values).
-        dsyslog("vaapivideo/display: plane %u props: fbId=%u crtcId=%u srcX/Y/W/H=%u/%u/%u/%u "
-                "crtcX/Y/W/H=%u/%u/%u/%u zpos=%u blend=%u colorEncoding=%u(bt709Found=%d,bt2020Found=%d) "
-                "colorRange=%u(limitedFound=%d) supportsP010=%d",
-                planeId, props.fbId, props.crtcId, props.srcX, props.srcY, props.srcW, props.srcH, props.crtcX,
-                props.crtcY, props.crtcW, props.crtcH, props.zpos, props.pixelBlendMode, props.colorEncoding,
-                props.colorEncodingBt709Valid ? 1 : 0, props.colorEncodingBt2020Valid ? 1 : 0, props.colorRange,
-                props.colorRangeValid ? 1 : 0, props.supportsP010 ? 1 : 0);
         return true;
     }
 
     if (fallbackPlaneId != 0) {
         videoPlaneId = fallbackPlaneId;
         videoProps = fallbackProps;
-        isyslog("vaapivideo/display: video plane %u type=%s -- no HDR-capable plane, HDR unavailable", videoPlaneId,
-                PlaneTypeName(fallbackPlaneType));
+        isyslog("vaapivideo/display: selected video plane %u -- type=%s, no plane takes 10-bit BT.2020 frames: no HDR",
+                videoPlaneId, PlaneTypeName(fallbackPlaneType));
         return true;
     }
 
-    esyslog("vaapivideo/display: no suitable plane for index %d format 0x%08x", planeIndex, format);
+    esyslog("vaapivideo/display: no plane for the %s on CRTC %u", videoPlaneId == 0 ? "video" : "OSD", crtcId);
     return false;
 }
 
@@ -1487,17 +1467,10 @@ namespace {
     (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
     (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1);
 
-    // Log the driver and the caps that shape atomic-commit behavior, so every field syslog carries them.
     if (drmVersionPtr v = drmGetVersion(drmFd); v != nullptr) {
         isAmdgpu = v->name != nullptr && std::strcmp(v->name, "amdgpu") == 0;
-        dsyslog("vaapivideo/display: DRM driver=%.*s %d.%d.%d caps: addfb2_modifiers=%lu async_flip=%lu "
-                "vblank_event=%lu prime=%lu dumb=%lu",
-                v->name_len, v->name ? v->name : "?", v->version_major, v->version_minor, v->version_patchlevel,
-                static_cast<unsigned long>(GetDrmCap(drmFd, DRM_CAP_ADDFB2_MODIFIERS)),
-                static_cast<unsigned long>(GetDrmCap(drmFd, DRM_CAP_ASYNC_PAGE_FLIP)),
-                static_cast<unsigned long>(GetDrmCap(drmFd, DRM_CAP_CRTC_IN_VBLANK_EVENT)),
-                static_cast<unsigned long>(GetDrmCap(drmFd, DRM_CAP_PRIME)),
-                static_cast<unsigned long>(GetDrmCap(drmFd, DRM_CAP_DUMB_BUFFER)));
+        dsyslog("vaapivideo/display: DRM driver %.*s %d.%d.%d", v->name_len, v->name ? v->name : "?", v->version_major,
+                v->version_minor, v->version_patchlevel);
         drmFreeVersion(v);
     }
 
@@ -1634,17 +1607,17 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     // No property tells: amdgpu's output stage dithers to the link depth, i915 does so only at 6 bpc.
     displayCaps.linkDithers = isAmdgpu;
 
-    const auto yesNo = [](bool value) -> const char * { return value ? "yes" : "no"; };
-    isyslog("vaapivideo/display: HDR caps -- connector: metadata=%s colorspace=%s max_bpc=%s[%lu..%lu] yuv420=%s "
+    const std::string maxBpc =
+        displayCaps.hasMaxBpc ? std::format("{}..{}", hdrProps.maxBpcMin, hdrProps.maxBpcMax) : std::string{"no"};
+    isyslog("vaapivideo/display: HDR caps -- connector: metadata=%s colorspace=%s max_bpc=%s yuv420=%s "
             "dither=%s; sink: pq=%s hlg=%s bt2020rgb=%s bt2020ycc=%s deepcolor30=%s deepcolor30_420=%s tmds=%uMHz; "
             "plane: p010=%s bt2020enc=%s",
-            yesNo(displayCaps.hasHdrOutputMetadata), yesNo(displayCaps.hasColorspaceEnum), yesNo(displayCaps.hasMaxBpc),
-            static_cast<unsigned long>(hdrProps.maxBpcMin), static_cast<unsigned long>(hdrProps.maxBpcMax),
-            yesNo(displayCaps.hasYuv420Format), yesNo(displayCaps.linkDithers), yesNo(displayCaps.sinkHdr10Pq),
-            yesNo(displayCaps.sinkHlg), yesNo(displayCaps.sinkBt2020Rgb), yesNo(displayCaps.sinkBt2020Ycc),
-            yesNo(displayCaps.sinkDeepColor30), yesNo(displayCaps.sinkDeepColor30Yuv420),
-            displayCaps.sinkMaxTmdsKhz / 1000U, yesNo(displayCaps.planeSupportsP010),
-            yesNo(displayCaps.planeColorEncodingBt2020));
+            YesNo(displayCaps.hasHdrOutputMetadata), YesNo(displayCaps.hasColorspaceEnum), maxBpc.c_str(),
+            YesNo(displayCaps.hasYuv420Format), YesNo(displayCaps.linkDithers), YesNo(displayCaps.sinkHdr10Pq),
+            YesNo(displayCaps.sinkHlg), YesNo(displayCaps.sinkBt2020Rgb), YesNo(displayCaps.sinkBt2020Ycc),
+            YesNo(displayCaps.sinkDeepColor30), YesNo(displayCaps.sinkDeepColor30Yuv420),
+            displayCaps.sinkMaxTmdsKhz / 1000U, YesNo(displayCaps.planeSupportsP010),
+            YesNo(displayCaps.planeColorEncodingBt2020));
 }
 
 // ============================================================================
@@ -1702,17 +1675,37 @@ auto cVaapiDisplay::AppendVideoBlank(AtomicRequest &req) const -> void {
 
 namespace {
 
-/// Log text for how a mode carries 10 bpc; @p dithered when a 10-bit plane still helps an 8 bpc link.
-[[nodiscard]] auto DeepLinkLabel(DeepLink link, bool dithered) noexcept -> const char * {
+/// Log text for how a mode of @p modeClockKhz can carry 10 bpc, or everything that prevents it. @p refused420: the
+/// kernel test ruled 4:2:0 out.
+[[nodiscard]] auto DeepLinkLabel(DeepLink link, const DisplayCaps &caps, uint32_t modeClockKhz, bool refused420)
+    -> std::string {
     switch (link) {
         case DeepLink::Rgb:
-            return "RGB";
+            return "possible as RGB";
         case DeepLink::Yuv420:
-            return "YCbCr 4:2:0";
+            return "possible as YCbCr 4:2:0";
         case DeepLink::None:
             break;
     }
-    return dithered ? "none, dithered to 8 bits" : "none, 8 bits";
+    if (!caps.CanDriveDeepPlane()) {
+        return std::format("none: the video plane has no {}", caps.planeSupportsP010 ? "BT.709 encoding" : "P010");
+    }
+    const char *const none = caps.linkDithers ? "none, the GPU dithers 10-bit frames" : "none";
+    if (!caps.hasMaxBpc || caps.maxBpcSupported < 10) {
+        return std::format("{}: the driver offers no 10 bits on this connector", none);
+    }
+    const std::string rgb = caps.sinkDeepColor30 ? std::format("10-bit RGB needs {:.1f}MHz, the display takes {}MHz",
+                                                               modeClockKhz / 800.0, caps.sinkMaxTmdsKhz / 1000U)
+                                                 : "the display takes no 10-bit RGB";
+    const char *yuv420 = "4:2:0 does not fit either";
+    if (refused420) {
+        yuv420 = "the driver refused 4:2:0";
+    } else if (!caps.hasYuv420Format) {
+        yuv420 = "the driver offers no 4:2:0";
+    } else if (!caps.sinkDeepColor30Yuv420) {
+        yuv420 = "the display takes no 10-bit 4:2:0";
+    }
+    return std::format("{}: {}, {}", none, rgb, yuv420);
 }
 
 } // namespace
@@ -1741,6 +1734,7 @@ namespace {
 
     // The EDID allows 4:2:0 in some modes only: ask the kernel, with the request the modeset below makes.
     DeepLink deepLink = displayCaps.SelectDeepLink(mode.clock);
+    bool refused420 = false;
     if (deepLink == DeepLink::Yuv420) {
         AtomicRequest test;
         AppendModeset(test, newBlobId, blankPlanes);
@@ -1748,9 +1742,10 @@ namespace {
         if (test.HasFailed() ||
             drmModeAtomicCommit(drmFd, test.GetHandle(), DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET,
                                 nullptr) != 0) {
-            dsyslog("vaapivideo/display: 4:2:0 link rejected at %ux%u@%.3fHz: %s", mode.hdisplay, mode.vdisplay, rateHz,
-                    std::strerror(errno));
+            dsyslog("vaapivideo/display: 4:2:0 test commit failed at %ux%u@%.3fHz: %s", mode.hdisplay, mode.vdisplay,
+                    rateHz, test.HasFailed() ? "incomplete atomic request" : std::strerror(errno));
             deepLink = DeepLink::None;
+            refused420 = true;
         }
     }
 
@@ -1799,8 +1794,10 @@ namespace {
         appliedLink = sdrLink;
         activeDeepLink = deepLink;
     }
-    isyslog("vaapivideo/display: 10-bit link at %ux%u@%.3fHz -- %s", mode.hdisplay, mode.vdisplay, rateHz,
-            DeepLinkLabel(deepLink, displayCaps.linkDithers));
+    // What the mode allows and what SDR asks for: "max bpc" is a ceiling, the driver may still run fewer.
+    const std::string sdrLabel = sdrLink.bpc != 0 ? std::format("; SDR asks for {} bits", sdrLink.bpc) : std::string{};
+    isyslog("vaapivideo/display: 10-bit link at %ux%u@%.3fHz -- %s%s", mode.hdisplay, mode.vdisplay, rateHz,
+            DeepLinkLabel(deepLink, displayCaps, mode.clock, refused420).c_str(), sdrLabel.c_str());
     // The commit wrote HDR_OUTPUT_METADATA=0, so the kernel dropped its infoframe blob reference: destroy
     // the blobs, as merely zeroing the ids would leak one per mode change during HDR playback.
     for (uint32_t *blobId : {&appliedHdrBlobId, &pendingDestroyHdrBlobId}) {
@@ -1905,7 +1902,7 @@ auto cVaapiDisplay::PerformDisplayModeChange() -> void {
         // Last: the decoder rebuilds off this edge and must see the new geometry when it does.
         geometryChanged.store(true, std::memory_order_release);
         modeGeneration.fetch_add(1, std::memory_order_acq_rel);
-        isyslog("vaapivideo/display: mode changed to %ux%u@%.3fHz%s", GetOutputWidth(), GetOutputHeight(),
+        isyslog("vaapivideo/display: switched display mode to %ux%u@%.3fHz%s", GetOutputWidth(), GetOutputHeight(),
                 static_cast<double>(GetOutputRefreshMilliHz()) / 1000.0, Stereo3dLabel(wanted.flags));
     } else {
         // An atomic commit is all-or-nothing: the old mode and the old OSD fb are still in place, so
@@ -2163,6 +2160,7 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
     HdrStreamInfo applied;
     bool wantActive = false;
     LinkFormat link;
+    bool shallowHdrLink = false; // max_bpc is only a limit: the driver falls back to what the link carries
     bool sameLink = false;
     {
         const cMutexLock lock(&hdrStateMutex);
@@ -2170,6 +2168,7 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
         applied = appliedHdrState;
         wantActive = staged.kind != StreamHdrKind::Sdr;
         link = SelectLinkFormat(activeDeepLink, wantActive, deepColorLinkRequested);
+        shallowHdrLink = wantActive && activeDeepLink == DeepLink::None;
         sameLink = link == appliedLink;
     }
     // A changed 10-bit setting moves the link format alone. Unchanged also covers an SDR first frame, whose
@@ -2216,9 +2215,9 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
         appliedLink = link;
     }
     if (appended) {
-        dsyslog("vaapivideo/display: HDR state -- committing kind=%s blob=%u max_bpc=%llu format=%s",
+        dsyslog("vaapivideo/display: committing HDR state -- kind=%s blob=%u max_bpc=%llu format=%s%s",
                 StreamHdrKindName(staged.kind), newBlobId, static_cast<unsigned long long>(link.bpc),
-                link.yuv420 ? "4:2:0" : "auto");
+                link.yuv420 ? "4:2:0" : "auto", shallowHdrLink ? ", the link carries 8 bits in this mode" : "");
     }
     return appended;
 }

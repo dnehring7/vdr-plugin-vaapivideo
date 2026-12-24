@@ -337,15 +337,16 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     filterWidth = evenAtLeastTwo(filterWidth);
     filterHeight = evenAtLeastTwo(filterHeight);
 
-    // Snap to the exact rect when the fit lands within ~1%: crop-offset and aspect rounding otherwise
-    // leave a 2-6 px black sliver on a picture that should fill the screen (a zoomed 16:9 source gives
-    // 1920x1076). A <=1% stretch is invisible; real letterbox/pillarbox (4:3, scope) is far larger.
+    // Snap to the exact rect within 2.5%, an invisible stretch. H.264 SD signals 16:9 as SAR 16:11, meant for the 704
+    // active columns: all 720 give 1.818:1 and thin black bars (1920x1056). Rounding leaves slivers too (1920x1076 for
+    // a zoomed 16:9 source). Real letterbox/pillarbox (4:3, 1.85:1, scope) is larger.
     // The <= dst guard prevents unsigned underflow (the min-2 clamp can exceed a degenerate 1-px rect);
     // the snap keeps the even/minimum-2 invariant.
-    if (filterWidth <= dstWidth && dstWidth - filterWidth <= dstWidth / 100) {
+    constexpr uint32_t kSnapDivisor = 40; // 1/40 = 2.5%
+    if (filterWidth <= dstWidth && dstWidth - filterWidth <= dstWidth / kSnapDivisor) {
         filterWidth = evenAtLeastTwo(dstWidth);
     }
-    if (filterHeight <= dstHeight && dstHeight - filterHeight <= dstHeight / 100) {
+    if (filterHeight <= dstHeight && dstHeight - filterHeight <= dstHeight / kSnapDivisor) {
         filterHeight = evenAtLeastTwo(dstHeight);
     }
 
@@ -791,6 +792,16 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // survives Reset() while any of them is in flight.
     graph = std::shared_ptr<AVFilterGraph>(newGraph.release(), FreeFilterGraphLocked{params.vaDriverMutex});
 
+    // A compact rebuild identical to the previous build logs nothing: reverse trick rebuilds the same graph every
+    // keyframe step. The key carries the output size because a no-resize, no-crop chain has a scale_vaapi without
+    // w=/h=.
+    std::string graphKey = std::format("{}|{}|{}x{}", bufferSrcArgs, filterChain, filterWidth, filterHeight);
+    const bool unchanged = graphKey == lastGraphKey;
+    lastGraphKey = std::move(graphKey);
+    if (compactLog && unchanged) {
+        return true;
+    }
+
     // One summary for both log forms: the full diagnostic (Clear / channel switch, even for a byte-identical
     // chain) and the compact rebuild line.
     const char *cadenceTag = "";
@@ -816,22 +827,21 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // HW-decode GPU path without an advertised VPP mode.
     const bool chainDeinterlaces =
         isInterlaced && !params.stillPicture && (useSwPost || isSoftwareDecode || hasHwDeinterlace);
-    const std::string summary = std::format("{}x{} -> {}x{}{}{}, out={} {}", srcWidth, srcHeight, filterWidth,
-                                            filterHeight, chainDeinterlaces ? ", deinterlaced" : "", cadenceTag, pixFmt,
-                                            params.hdrPassthrough ? StreamHdrKindName(params.hdrInfo.kind) : "SDR");
-    // A compact rebuild logs one line, and none when byte-identical to the previous build (reverse trick
-    // rebuilds the same graph every keyframe step). The key carries the output size because a no-resize,
-    // no-crop chain has a scale_vaapi without w=/h=.
-    std::string chainLogKey = std::format("{}|{}|{}x{}", bufferSrcArgs, filterChain, filterWidth, filterHeight);
+    const std::string fpsLabel =
+        fpsDeclared ? std::format("@{:.3f}Hz", static_cast<double>(fpsNum) / fpsDen) : std::string{};
+    const std::string sarLabel = sarNum != sarDen ? std::format(" SAR {}:{}", sarNum, sarDen) : std::string{};
+    const std::string summary =
+        std::format("{}x{}{}{} -> {}x{} {}, format={}{}{}", srcWidth, srcHeight, fpsLabel, sarLabel, filterWidth,
+                    filterHeight, params.hdrPassthrough ? StreamHdrKindName(params.hdrInfo.kind) : "SDR", pixFmt,
+                    chainDeinterlaces ? ", deinterlaced" : "", cadenceTag);
+    // The source args carry what the summary leaves out: pixel format, time base, color matrix and range.
     if (!compactLog) {
-        isyslog("vaapivideo/filter: graph built (%s)", summary.c_str());
-        dsyslog("vaapivideo/filter: graph source '%s'", bufferSrcArgs.c_str());
-        dsyslog("vaapivideo/filter: graph chain '%s'", filterChain.c_str());
-    } else if (chainLogKey != lastChainLogKey) {
-        dsyslog("vaapivideo/filter: graph rebuilt (%s), chain '%s'", summary.c_str(), filterChain.c_str());
+        isyslog("vaapivideo/filter: built graph -- %s", summary.c_str());
+        dsyslog("vaapivideo/filter: graph chain -- 'buffer=%s,%s'", bufferSrcArgs.c_str(), filterChain.c_str());
+    } else {
+        dsyslog("vaapivideo/filter: rebuilt graph -- %s, chain='buffer=%s,%s'", summary.c_str(), bufferSrcArgs.c_str(),
+                filterChain.c_str());
     }
-    lastChainLogKey = std::move(chainLogKey);
-
     return true;
 }
 
