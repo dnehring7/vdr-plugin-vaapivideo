@@ -88,6 +88,13 @@ struct GpuCaps {
 // === DISPLAY CAPABILITIES ===
 // ============================================================================
 
+/// How 10 bpc reach the sink in one display mode.
+enum class DeepLink : uint8_t {
+    None,   ///< Not at all: the link carries 8 bpc
+    Rgb,    ///< As RGB, the drivers' default
+    Yuv420, ///< Only as YCbCr 4:2:0, which halves the clock (4K at 50/60 Hz over HDMI 2.0)
+};
+
 /// DRM/KMS output + HDMI sink capability bits, from the video plane's IN_FORMATS blob, the
 /// connector properties and the CTA-861 EDID data blocks. No DRM property IDs: those live in
 /// cVaapiDisplay.
@@ -105,6 +112,8 @@ struct DisplayCaps {
     bool hasColorspaceEnum{};    ///< Colorspace enum property exists on connector
     bool hasHdrOutputMetadata{}; ///< HDR_OUTPUT_METADATA blob property exists on connector
     bool hasMaxBpc{};            ///< "max bpc" range property exists and has >= 2 values
+    bool hasYuv420Format{};      ///< "color format" property offers YCbCr 4:2:0 (AUTO never picks it to gain depth)
+    bool linkDithers{};          ///< Driver dithers a deeper plane down to the link depth (amdgpu); others cut the bits
     uint8_t maxBpcSupported{8};  ///< Max value accepted by "max bpc"; clamped to [8, 16] at probe time
 
     // ========================================================================
@@ -115,33 +124,37 @@ struct DisplayCaps {
     // ========================================================================
     // === EDID CTA-861 SINK FLAGS ===
     // ========================================================================
-    bool sinkBt2020Ycc{};   ///< Colorimetry Data Block advertises BT.2020 Y'CbCr
-    bool sinkDeepColor30{}; ///< Takes 10 bpc RGB: HDMI VSDB DC_30bit, or EDID 1.4 depth >= 10 without one
-    bool sinkHdmi{};        ///< HDMI VSDB present: its deep-color flags apply, not the EDID 1.4 depth
-    bool sinkHdr10Pq{};     ///< HDR Static Metadata block advertises EOTF SMPTE ST 2084 (HDR10)
-    bool sinkHlg{};         ///< HDR Static Metadata block advertises EOTF ARIB STD-B67 (HLG)
+    bool sinkBt2020Rgb{};         ///< Colorimetry Data Block advertises BT.2020 RGB; laptop panels list it alone
+    bool sinkBt2020Ycc{};         ///< Colorimetry Data Block advertises BT.2020 Y'CbCr
+    bool sinkDeepColor30{};       ///< Takes 10 bpc RGB: HDMI VSDB DC_30bit, or EDID 1.4 depth >= 10 without one
+    bool sinkDeepColor30Yuv420{}; ///< Takes 10 bpc YCbCr 4:2:0: HF-VSDB or HF-SCDB DC_30bit_420
+    bool sinkHdmi{};              ///< HDMI VSDB present: its deep-color flags apply, not the EDID 1.4 depth
+    bool sinkHdr10Pq{};           ///< HDR Static Metadata block advertises EOTF SMPTE ST 2084 (HDR10)
+    bool sinkHlg{};               ///< HDR Static Metadata block advertises EOTF ARIB STD-B67 (HLG)
     /// Highest TMDS clock the HDMI VSDB, HF-VSDB or HF-SCDB declares, in kHz; 0 = none declared (no limit known)
     uint32_t sinkMaxTmdsKhz{};
 
     // ========================================================================
     // === QUERIES ===
     // ========================================================================
+    /// True iff the video plane scans out 10-bit SDR: P010 with the BT.709 COLOR_ENCODING.
+    [[nodiscard]] auto CanDriveDeepPlane() const noexcept -> bool;
+
     /// True iff every KMS prerequisite for an HDR atomic commit is present. Ignores the sink EDID
     /// flags on purpose: HdrMode::On bypasses the sink check.
     [[nodiscard]] auto CanDriveHdrPlane() const noexcept -> bool;
 
-    /// True iff 10-bit SDR reaches the sink in a mode of @p modeClockKhz: a P010 video plane with the BT.709
-    /// COLOR_ENCODING, a "max bpc" that reaches 10, a sink that declares 30-bit deep color, and a 10 bpc TMDS
-    /// clock (1.25x the pixel clock) within its declared limit. Beyond that limit the kernel falls back to
-    /// 8 bpc on its own, and a P010 plane would only cost bandwidth.
-    [[nodiscard]] auto SupportsDeepColor(uint32_t modeClockKhz) const noexcept -> bool;
+    /// The format that carries 10 bpc in a mode of @p modeClockKhz within the sink's TMDS limit, beyond which the
+    /// kernel falls back to 8 bpc. 4:2:0 still needs an atomic check, as the EDID allows it in some modes only.
+    [[nodiscard]] auto SelectDeepLink(uint32_t modeClockKhz) const noexcept -> DeepLink;
 
-    /// True iff both the display hardware and the sink declare support for @p kind.
+    /// True iff both the display hardware and the sink declare support for @p kind. BT.2020 as Y'CbCr or RGB will do,
+    /// as cVaapiDisplay::SelectLinkFormat() picks a matching link.
     /// Used by HdrMode::Auto; HdrMode::On skips this and relies on CanDriveHdrPlane().
     [[nodiscard]] auto SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool;
 };
 
-/// OR the sink bits (HDR EOTFs, BT.2020 YCC, deep color, TMDS limit) from a raw EDID blob into @p caps.
+/// OR the sink bits (HDR EOTFs, BT.2020, deep color, TMDS limit) from a raw EDID blob into @p caps.
 /// Pure (no DRM dependency, unit-testable): reads the EDID 1.4 color depth of the base block and walks
 /// every CTA-861 extension block for the HDR Static Metadata, Colorimetry, HDMI and HDMI Forum blocks.
 /// Every other field of @p caps is left alone; the live DRM walk in cVaapiDisplay fills those.

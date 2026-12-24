@@ -4,10 +4,10 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: vdr-vaapivideo 1.9.0\n"
+"Project-Id-Version: vdr-vaapivideo 1.12.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-13 19:29+0100\n"
-"PO-Revision-Date: 2026-10-04 09:40+0200\n"
+"POT-Creation-Date: 2026-12-21 23:12+0100\n"
+"PO-Revision-Date: 2026-12-24 15:12+0100\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Italian <vdr@linuxtv.org>\n"
 "Language: it\n"
@@ -83,13 +83,13 @@ msgid "Maximum refresh rate"
 msgstr "Frequenza di aggiornamento massima"
 
 msgid "Switch for live TV"
-msgstr "Cambio modalità in TV in diretta"
+msgstr "Cambio modalità per TV in diretta"
 
 msgid "Switch for recordings"
-msgstr "Cambio modalità nelle registrazioni"
+msgstr "Cambio modalità per registrazioni"
 
 msgid "Switch for mediaplayer"
-msgstr "Cambio modalità nel lettore multimediale"
+msgstr "Cambio modalità per lettore multimediale"
 
 msgid "Zoom (in 0.1% steps)"
 msgstr "Zoom (passi da 0,1%)"
@@ -119,11 +119,11 @@ msgstr "Azione rapida"
 msgid "Invalid Hyperion server"
 msgstr "Server Hyperion non valido"
 
-msgid "VAAPI device not ready"
-msgstr "Dispositivo VAAPI non pronto"
-
 msgid "Off"
 msgstr "Disattivo"
+
+msgid "VAAPI device not ready"
+msgstr "Dispositivo VAAPI non pronto"
 
 msgid "Colors: red, green, blue, white"
 msgstr "Colori: rosso, verde, blu, bianco"
@@ -144,7 +144,7 @@ msgid "LEDs ahead of the screen: raise Hyperion's smoothing delay"
 msgstr "LED in anticipo sullo schermo: aumentare il ritardo dello smoothing di Hyperion"
 
 msgid "Up/Down: pattern, Left/Right: step, OK/Back: end"
-msgstr "Su/Giù: schema, Sinistra/Destra: passo, OK/Indietro: fine"
+msgstr "Su/Giù: immagine, Sinistra/Destra: passo, OK/Indietro: fine"
 
 msgid "Test pattern"
 msgstr "Immagine di prova"
@@ -187,7 +187,7 @@ msgid "none"
 msgstr "nessuno"
 
 msgid "Subtitle"
-msgstr "Sottotitolo"
+msgstr "Sottotitoli"
 
 msgid "File info"
 msgstr "Info file"

@@ -410,19 +410,27 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
 // === DISPLAY CAPABILITIES ===
 // ============================================================================
 
+auto DisplayCaps::CanDriveDeepPlane() const noexcept -> bool { return planeSupportsP010 && planeColorEncodingBt709; }
+
 auto DisplayCaps::CanDriveHdrPlane() const noexcept -> bool {
     // Missing any one of these makes an HDR commit silently fall back or fail with EINVAL.
     return hasHdrOutputMetadata && hasColorspaceEnum && colorspaceBt2020Ycc && hasMaxBpc && maxBpcSupported >= 10 &&
-           planeSupportsP010 && planeColorEncodingBt709 && planeColorEncodingBt2020;
+           CanDriveDeepPlane() && planeColorEncodingBt2020;
 }
 
-auto DisplayCaps::SupportsDeepColor(uint32_t modeClockKhz) const noexcept -> bool {
-    if (!planeSupportsP010 || !planeColorEncodingBt709 || !hasMaxBpc || maxBpcSupported < 10 || !sinkDeepColor30) {
-        return false;
+auto DisplayCaps::SelectDeepLink(uint32_t modeClockKhz) const noexcept -> DeepLink {
+    if (!CanDriveDeepPlane() || !hasMaxBpc || maxBpcSupported < 10) {
+        return DeepLink::None;
     }
-    // 10 bpc RGB raises the TMDS clock by 10/8. 64-bit: a 4K mode's 594000 kHz times 10 still fits 32 bits, but
-    // the product of a bogus EDID clock may not.
-    return sinkMaxTmdsKhz == 0 || (static_cast<uint64_t>(modeClockKhz) * 10U) / 8U <= sinkMaxTmdsKhz;
+    // 10 bpc raise the TMDS clock by 10/8; 64-bit, as a bogus EDID clock times 10 may overflow.
+    const uint64_t deepClockKhz = (static_cast<uint64_t>(modeClockKhz) * 10U) / 8U;
+    if (sinkDeepColor30 && (sinkMaxTmdsKhz == 0 || deepClockKhz <= sinkMaxTmdsKhz)) {
+        return DeepLink::Rgb;
+    }
+    if (hasYuv420Format && sinkDeepColor30Yuv420 && deepClockKhz / 2U <= sinkMaxTmdsKhz) {
+        return DeepLink::Yuv420;
+    }
+    return DeepLink::None;
 }
 
 auto DisplayCaps::SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool {
@@ -433,9 +441,9 @@ auto DisplayCaps::SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool {
         case StreamHdrKind::Sdr:
             return true;
         case StreamHdrKind::Hdr10:
-            return sinkHdr10Pq && sinkBt2020Ycc;
+            return sinkHdr10Pq && (sinkBt2020Rgb || sinkBt2020Ycc);
         case StreamHdrKind::Hlg:
-            return sinkHlg && sinkBt2020Ycc;
+            return sinkHlg && (sinkBt2020Rgb || sinkBt2020Ycc);
     }
     return false;
 }
@@ -445,9 +453,10 @@ namespace {
 // CTA-861-G sec.7.5.13 HDR Static Metadata Data Block (extended tag 0x06):
 //   byte 1 = supported EOTFs bitmap: bit 0=SDR, bit 1=HDR gamma, bit 2=PQ, bit 3=HLG.
 // CTA-861-G sec.7.5.6 Colorimetry Data Block (extended tag 0x05):
-//   byte 1 = colorimetry flags: bit 6=BT.2020 YCC.
+//   byte 1 = colorimetry flags: bit 6=BT.2020 YCC, bit 7=BT.2020 RGB.
 constexpr uint8_t EDID_EOTF_PQ = 1U << 2;                ///< EOTF bitmap: SMPTE ST 2084 (PQ)
 constexpr uint8_t EDID_EOTF_HLG = 1U << 3;               ///< EOTF bitmap: HLG
+constexpr uint8_t EDID_COLORIMETRY_BT2020_RGB = 1U << 7; ///< Colorimetry flags: BT.2020 RGB
 constexpr uint8_t EDID_COLORIMETRY_BT2020_YCC = 1U << 6; ///< Colorimetry flags: BT.2020 YCC
 constexpr size_t EDID_BLOCK_BYTES = 128;                 ///< Every EDID block is exactly 128 bytes
 constexpr size_t EDID_CHECKSUM_OFFSET = 127;             ///< Byte 127 is the block checksum (not a data block)
@@ -464,19 +473,30 @@ constexpr uint8_t EDID_DEPTH_16_BPC = 6;     ///< Highest defined color bit dept
 // HDMI 1.4b sec.8.3.2 HDMI Vendor-Specific Data Block (tag 3, OUI 00-0C-03, little-endian in the block); payload
 // offsets count from the byte after the block header: [5] bit 4 = DC_30bit, [6] = Max_TMDS_Clock / 5 MHz.
 // HDMI 2.1 sec.10.3.2 HF-VSDB (tag 3, OUI C4-5D-D8) and HF-SCDB (extended tag 0x79, two bytes after the tag
-// where the HF-VSDB has its OUI): [4] = Max_TMDS_Character_Rate / 5 MHz, 0 = no rate above 340 MHz.
+// where the HF-VSDB has its OUI): [4] = Max_TMDS_Character_Rate / 5 MHz, 0 = no rate above 340 MHz; [6] bit 0 =
+// DC_30bit_420.
 constexpr std::array<uint8_t, 3> CEA_OUI_HDMI{0x03, 0x0C, 0x00};       ///< HDMI Licensing OUI, block byte order
 constexpr std::array<uint8_t, 3> CEA_OUI_HDMI_FORUM{0xD8, 0x5D, 0xC4}; ///< HDMI Forum OUI, block byte order
 constexpr uint8_t CEA_EXT_TAG_HF_SCDB = 0x79;                          ///< HDMI Forum Sink Capability Data Block
 constexpr uint8_t CEA_HDMI_DC_30BIT = 1U << 4;                         ///< HDMI VSDB byte 6: 10 bpc deep color
+constexpr uint8_t CEA_HF_DC_30BIT_420 = 1U << 0;                       ///< HF-VSDB byte 7: 10 bpc in YCbCr 4:2:0
 constexpr uint32_t CEA_TMDS_STEP_KHZ = 5000;                           ///< Unit of every Max_TMDS field
 
-/// Parse one 128-byte CTA-861 extension block (tag 0x02) for HDR EOTF, BT.2020 YCC, deep color and the TMDS
+/// Parse one 128-byte CTA-861 extension block (tag 0x02) for HDR EOTF, BT.2020, deep color and the TMDS
 /// limit. Per CTA-861-G sec.7.3 a DTD offset of 0 means "no DTDs"; data blocks then span [4, checksum).
 /// Malformed blocks are ignored. Results are OR'd into @p caps, so several extension blocks accumulate.
 auto ParseCtaExtension(std::span<const uint8_t> ext, DisplayCaps &caps) noexcept -> void {
     const auto raiseTmds = [&caps](uint8_t field) noexcept -> void {
         caps.sinkMaxTmdsKhz = std::max(caps.sinkMaxTmdsKhz, field * CEA_TMDS_STEP_KHZ);
+    };
+    // HF-VSDB and HF-SCDB share their fields.
+    const auto addForum = [&caps, &raiseTmds](std::span<const uint8_t> payload) noexcept -> void {
+        if (payload.size() >= 5) {
+            raiseTmds(payload[4]);
+        }
+        if (payload.size() >= 7) {
+            caps.sinkDeepColor30Yuv420 = caps.sinkDeepColor30Yuv420 || (payload[6] & CEA_HF_DC_30BIT_420) != 0;
+        }
     };
     if (ext.size() < 4 || ext[0] != 0x02) {
         return;
@@ -504,9 +524,10 @@ auto ParseCtaExtension(std::span<const uint8_t> ext, DisplayCaps &caps) noexcept
                 caps.sinkHlg = caps.sinkHlg || (payload[1] & EDID_EOTF_HLG) != 0;
             } else if (extTag == 0x05 && payload.size() >= 2) {
                 // Colorimetry Data Block (sec.7.5.6): payload[1] = colorimetry bitmap.
+                caps.sinkBt2020Rgb = caps.sinkBt2020Rgb || (payload[1] & EDID_COLORIMETRY_BT2020_RGB) != 0;
                 caps.sinkBt2020Ycc = caps.sinkBt2020Ycc || (payload[1] & EDID_COLORIMETRY_BT2020_YCC) != 0;
-            } else if (extTag == CEA_EXT_TAG_HF_SCDB && payload.size() >= 5) {
-                raiseTmds(payload[4]);
+            } else if (extTag == CEA_EXT_TAG_HF_SCDB) {
+                addForum(payload);
             }
         } else if (blockTag == 3 && payload.size() >= 3) {
             const auto oui = payload.first<3>();
@@ -518,8 +539,8 @@ auto ParseCtaExtension(std::span<const uint8_t> ext, DisplayCaps &caps) noexcept
                 if (payload.size() >= 7) {
                     raiseTmds(payload[6]);
                 }
-            } else if (std::ranges::equal(oui, CEA_OUI_HDMI_FORUM) && payload.size() >= 5) {
-                raiseTmds(payload[4]);
+            } else if (std::ranges::equal(oui, CEA_OUI_HDMI_FORUM)) {
+                addForum(payload);
             }
         }
         offset += 1 + payloadLen;

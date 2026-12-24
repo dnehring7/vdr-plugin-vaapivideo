@@ -3382,12 +3382,36 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
     }
 
     if (!connectorName.empty()) {
-        esyslog("vaapivideo/device: connector '%s' not found or not connected", connectorName.c_str());
+        esyslog("vaapivideo/device: connector '%s' not found, not connected, or no idle CRTC left for it",
+                connectorName.c_str());
     } else {
-        esyslog("vaapivideo/device: no connected display");
+        esyslog("vaapivideo/device: no connected display, or no idle CRTC left for it");
     }
     return false;
 }
+
+namespace {
+
+/// An idle CRTC for the unlit @p connector, 0 if none is left: taking one in use would turn another display off.
+[[nodiscard]] auto SelectIdleCrtc(int fd, const drmModeRes &resources, const drmModeConnector &connector) -> uint32_t {
+    uint32_t possibleCrtcs = 0;
+    for (const uint32_t encoderId : std::span{connector.encoders, static_cast<size_t>(connector.count_encoders)}) {
+        const std::unique_ptr<drmModeEncoder, FreeDrmEncoder> encoder{drmModeGetEncoder(fd, encoderId)};
+        possibleCrtcs |= encoder ? encoder->possible_crtcs : 0U;
+    }
+    for (int i = 0; i < resources.count_crtcs; ++i) {
+        if ((possibleCrtcs & (1U << i)) == 0) {
+            continue;
+        }
+        const std::unique_ptr<drmModeCrtc, FreeDrmCrtc> crtc{drmModeGetCrtc(fd, resources.crtcs[i])};
+        if (crtc && crtc->mode_valid == 0) {
+            return resources.crtcs[i];
+        }
+    }
+    return 0;
+}
+
+} // namespace
 
 // The cached pass (allowModeFallback=false) accepts only an exact --resolution match, so a partial cached
 // mode list cannot lock in PREFERRED/first before the full EDID probe finds the operator's mode.
@@ -3466,8 +3490,8 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
             }
         }
     }
-    if (localCrtc == 0 && resources->count_crtcs > 0) {
-        localCrtc = resources->crtcs[0];
+    if (localCrtc == 0) {
+        localCrtc = SelectIdleCrtc(drmFd, *resources, *connector);
     }
     if (localCrtc == 0) {
         return false;

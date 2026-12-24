@@ -302,13 +302,13 @@ class cVaapiDisplay : public cThread {
     /// HDR classification of the stream currently programmed for scanout. GrabImage tonemaps by it:
     /// the AVFrame's color_trc is unreliable, as av_hwframe_transfer_data strips it on download.
     [[nodiscard]] auto GetActiveHdrKind() const noexcept -> StreamHdrKind;
-    /// Request a 10 bpc link for SDR (DeepColorMode::Auto); it takes effect only where the plane, connector and
-    /// sink can carry it. A change rides the next video commit with one link retrain. Thread-safe
-    /// (hdrStateMutex); callable before Initialize(), whose first modeset then programs it.
+    /// Request a 10 bpc link for SDR (DeepColorMode::Auto) where the active mode can carry it. A change rides the next
+    /// video commit with one link retrain. Thread-safe (hdrStateMutex); callable before Initialize(), whose first
+    /// modeset then programs it.
     auto SetDeepColorLink(bool enable) -> void;
     /// Stage HDR signaling for the next atomic commit. Thread-safe (hdrStateMutex).
     auto SetHdrOutputState(const HdrStreamInfo &info) -> void;
-    /// True iff a P010 SDR picture reaches the sink at 10 bpc in the active mode (DisplayCaps::SupportsDeepColor()).
+    /// True iff P010 improves SDR in the active mode: the link carries 10 bpc, or the driver dithers down to 8.
     [[nodiscard]] auto SupportsDeepColorOutput() const -> bool;
     /// True iff the KMS stack and the sink EDID both support @p kind (HdrMode::Auto). False for Sdr,
     /// which needs no passthrough.
@@ -388,6 +388,9 @@ class cVaapiDisplay : public cThread {
     /// Connector property IDs and enum values for HDR output signaling, from ProbeHdrCapabilities().
     /// A zero ID means the driver lacks that property, and commits skip it (SDR still works).
     struct HdrConnectorProps {
+        uint32_t colorFormat{};         ///< "color format" enum prop ID; 0 unless both values below exist
+        uint64_t colorFormatAuto{};     ///< "AUTO" enum value
+        uint64_t colorFormatYuv420{};   ///< "YUV 4:2:0" enum value
         uint32_t colorspace{};          ///< "Colorspace" enum prop ID
         uint64_t colorspaceBt2020Ycc{}; ///< "BT2020_YCC" enum value
         uint64_t colorspaceDefault{};   ///< "Default" enum value
@@ -398,20 +401,32 @@ class cVaapiDisplay : public cThread {
         uint64_t maxBpcMin{}; ///< Minimum bpc from the range property
     };
 
+    /// What the connector is asked to put on the wire.
+    struct LinkFormat {
+        uint64_t bpc{}; ///< "max bpc"; 0 = the property is absent or not written yet
+        bool yuv420{};  ///< YCbCr 4:2:0 instead of the driver's choice
+
+        [[nodiscard]] auto operator==(const LinkFormat &) const -> bool = default; ///< Same request: no retrain
+    };
+
     /// Cached CRTC and connector property IDs needed for ALLOW_MODESET commits.
     /// Populated once by LoadDrmProperties().
     struct ModesetProps {
         uint32_t connectorCrtcId{}; ///< Connector CRTC_ID prop ID
         uint32_t crtcActive{};      ///< CRTC ACTIVE prop ID
+        uint32_t crtcCtm{};         ///< CRTC CTM blob prop ID; 0 = absent
+        uint32_t crtcDegammaLut{};  ///< CRTC DEGAMMA_LUT blob prop ID; 0 = absent
+        uint32_t crtcGammaLut{};    ///< CRTC GAMMA_LUT blob prop ID; 0 = absent
         uint32_t crtcModeId{};      ///< CRTC MODE_ID blob prop ID
-        bool isValid{};             ///< True once all three IDs are resolved
+        bool isValid{};             ///< True once CRTC_ID, ACTIVE and MODE_ID are resolved
     };
 
     // ========================================================================
     // === DRM SETUP ===
     // ========================================================================
     /// Find the planeIndex-th plane supporting @p format on the active CRTC; cache its property IDs.
-    /// Prefers HDR-capable planes (P010 + both BT.709 and BT.2020 COLOR_ENCODING) for the NV12 video slot.
+    /// Prefers HDR-capable planes (P010 + both BT.709 and BT.2020 COLOR_ENCODING) for the NV12 video slot, which on
+    /// amdgpu is always the primary plane.
     [[nodiscard]] auto BindDrmPlane(int planeIndex, uint32_t format) -> bool;
     /// Opt in to UNIVERSAL_PLANES + ATOMIC client caps, then cache CRTC and connector prop IDs.
     [[nodiscard]] auto LoadDrmProperties() -> bool;
@@ -422,6 +437,15 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === MODE SETTING ===
     // ========================================================================
+    /// Add @p link to @p req.
+    auto AppendLinkFormat(AtomicRequest &req, const LinkFormat &link) const -> void;
+    /// Add the CRTC enable with mode blob @p blobId and no color tables to @p req; @p blankPlanes also clears
+    /// both planes.
+    auto AppendModeset(AtomicRequest &req, uint32_t blobId, bool blankPlanes) const -> void;
+    /// Add @p link and SDR signaling to @p req.
+    auto AppendSdrOutput(AtomicRequest &req, const LinkFormat &link) const -> void;
+    /// Take the video off the screen: detach its plane, or show blankFb on it where there is one.
+    auto AppendVideoBlank(AtomicRequest &req) const -> void;
     /// Program a new display mode via an ALLOW_MODESET commit; resets HDR state to SDR.
     /// @p blankPlanes also detaches both planes in the SAME commit, mandatory for a runtime change:
     /// a framebuffer larger than the incoming mode makes the kernel reject the whole request (EINVAL).
@@ -430,19 +454,21 @@ class cVaapiDisplay : public cThread {
     /// queue, run the ALLOW_MODESET commit and invalidate the cached plane properties; on success, also
     /// drop both framebuffers and republish the output geometry.
     auto PerformDisplayModeChange() -> void;
+    /// A black framebuffer of @p width x @p height; invalid (and logged) when the driver refuses one.
+    [[nodiscard]] auto CreateBlankFb(uint32_t width, uint32_t height) const -> DrmFramebuffer;
     /// Publish @p mode's geometry to the lock-free getters and remap the scanout rects into the
     /// new mode. Shared by Initialize() and PerformDisplayModeChange().
     auto PublishOutputGeometry(const drmModeModeInfo &mode) -> void;
     /// Display thread only: re-commit our mode blob after another client replaced it. True after a restore.
     [[nodiscard]] auto RestoreDisplayMode() -> bool;
-    /// "max bpc" for SDR: 10 when @p deepRequested and a mode of @p clockKhz carries 10-bit SDR
-    /// (DisplayCaps::SupportsDeepColor()), else 8; clamped to the property's range.
-    [[nodiscard]] auto SelectSdrLinkBpc(bool deepRequested, uint32_t clockKhz) const noexcept -> uint64_t;
+    /// The link request for a mode that carries 10 bpc as @p deepLink. SDR (not @p hdr) gets 10 bpc only when
+    /// @p deepRequested.
+    [[nodiscard]] auto SelectLinkFormat(DeepLink deepLink, bool hdr, bool deepRequested) const noexcept -> LinkFormat;
 
     // ========================================================================
     // === PRESENTATION ===
     // ========================================================================
-    /// If staged HDR state differs from applied, append HDR_OUTPUT_METADATA + Colorspace + max bpc
+    /// If staged HDR state differs from applied, append HDR_OUTPUT_METADATA + Colorspace + link format
     /// to @p req. Returns true when properties were appended. Sets @p failed on blob-alloc error
     /// (caller must abort the commit -- partial HDR metadata produces a green-cast image).
     [[nodiscard]] auto AppendHdrOutputState(AtomicRequest &req, bool &failed) -> bool;
@@ -494,7 +520,8 @@ class cVaapiDisplay : public cThread {
     /// FreeFilterGraphLocked on any thread): one VADisplay may not be driven from two threads at once.
     /// Precedes only the leaf mutexes (see the class lock order); the token deleter takes it alone.
     mutable cMutex vaDriverMutex;
-    mutable cMutex hdrStateMutex; ///< Guards stagedHdrState, appliedHdrState, appliedLinkBpc, deepColorLinkRequested
+    /// Guards stagedHdrState, appliedHdrState, appliedLink, activeDeepLink and deepColorLinkRequested.
+    mutable cMutex hdrStateMutex;
     /// Guards modeRequest, modeRequestRejected, modeRequestPending and activeMode (written by the display
     /// thread).
     mutable cMutex modeRequestMutex;
@@ -510,6 +537,7 @@ class cVaapiDisplay : public cThread {
     int drmFd{-1};                  ///< Borrowed DRM fd; lifetime owned by cVaapiDevice
     drmEventContext eventContext{}; ///< libdrm event dispatch table; only page_flip_handler is wired
     AVBufferRef *hwDeviceRef{};     ///< Owned VAAPI hw-device context ref (av_buffer_ref of hwDevice)
+    bool isAmdgpu{};                ///< The driver is amdgpu, which differs where no property tells
     uint32_t modeBlobId{};          ///< KMS MODE_ID blob; must outlive CRTC enable, freed in Shutdown()
     ModesetProps modesetProps{};    ///< Cached CRTC + connector prop IDs for modeset commits
     uint32_t osdPlaneId{};          ///< DRM plane object ID for OSD (0 = no overlay plane on this hardware)
@@ -576,7 +604,9 @@ class cVaapiDisplay : public cThread {
     // === FRAMES AND PAGE FLIPS ===
     // ========================================================================
     cTimeMs atomicFailureLogCooldown{0}; ///< Rate-limits commit-failure logs; display-thread-only like CommitRequest
-    uint64_t commitSerial{};        ///< Bumped per frame made pendingBuffer (bufferMutex); RefShownSurface() reports it
+    uint64_t commitSerial{}; ///< Bumped per frame made pendingBuffer (bufferMutex); RefShownSurface() reports it
+    /// Black, sized for the active mode; amdgpu only, which refuses a CRTC without its primary plane.
+    DrmFramebuffer blankFb;
     DrmFramebuffer displayedBuffer; ///< Previous fb: still scanned out until pendingBuffer's flip lands
     /// GetFirstPicture()'s value; written under importMutex. Static, so a display rebuilt by ATTA counts on and
     /// a consumer's snapshot from before cannot match a later stream.
@@ -651,14 +681,15 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === HDR STATE ===
     // ========================================================================
+    DeepLink activeDeepLink{};   ///< How the active mode carries 10 bpc, kernel-checked at its modeset (hdrStateMutex)
     uint32_t appliedHdrBlobId{}; ///< HDR_OUTPUT_METADATA blob ID currently held by the kernel (0 = none)
     /// HDR state of the latest commit: promoted when staged, rolled back if the commit fails (guarded by
     /// hdrStateMutex). AppendHdrOutputState() compares it with stagedHdrState.
     HdrStreamInfo appliedHdrState{};
-    uint64_t appliedLinkBpc{};          ///< "max bpc" of the latest commit (hdrStateMutex); 0 = not written yet
+    LinkFormat appliedLink{};           ///< Link request of the latest commit (hdrStateMutex)
     bool deepColorLinkRequested{};      ///< SetDeepColorLink() request (hdrStateMutex)
     DisplayCaps displayCaps{};          ///< KMS + EDID capability snapshot; set by ProbeHdrCapabilities()
-    HdrConnectorProps hdrProps{};       ///< Connector HDR prop IDs (HDR_OUTPUT_METADATA, Colorspace, max bpc)
+    HdrConnectorProps hdrProps{};       ///< Connector HDR and link-format prop IDs
     uint32_t pendingDestroyHdrBlobId{}; ///< Previous blob ID to destroy on the next successful flip
     HdrStreamInfo stagedHdrState{};     ///< HDR state staged by SetHdrOutputState(); consumed by AppendHdrOutputState
 

@@ -395,19 +395,10 @@ auto cVaapiDisplay::Shutdown() -> void {
     }
 
     // Blank planes, reset HDR state and deactivate the CRTC in one commit, so fbcon or the next DRM
-    // client takes over a cleanly disabled CRTC without BT.2020/10 bpc still set.
+    // client takes over a cleanly disabled CRTC without BT.2020, 10 bpc or 4:2:0 still set.
     if (drmFd >= 0) {
         AtomicRequest req;
-        if (hdrProps.hdrOutputMetadata != 0) {
-            req.AddProperty(connectorId, hdrProps.hdrOutputMetadata, 0);
-        }
-        if (hdrProps.colorspaceValid) {
-            req.AddProperty(connectorId, hdrProps.colorspace, hdrProps.colorspaceDefault);
-        }
-        if (hdrProps.maxBpc != 0) {
-            const uint64_t sdrBpc = std::clamp<uint64_t>(8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax);
-            req.AddProperty(connectorId, hdrProps.maxBpc, sdrBpc);
-        }
+        AppendSdrOutput(req, SelectLinkFormat(DeepLink::None, /*hdr=*/false, /*deepRequested=*/false));
         if (videoPlaneId != 0) {
             req.AddProperty(videoPlaneId, videoProps.fbId, 0);
             req.AddProperty(videoPlaneId, videoProps.crtcId, 0);
@@ -431,6 +422,7 @@ auto cVaapiDisplay::Shutdown() -> void {
         displayedBuffer = DrmFramebuffer{};
         pendingBuffer = DrmFramebuffer{};
     }
+    blankFb = DrmFramebuffer{};
 
     // Blobs only now that the CRTC is disabled: the kernel references the mode blob while ACTIVE=1.
     if (hwDeviceRef) {
@@ -903,7 +895,8 @@ auto cVaapiDisplay::SetHdrOutputState(const HdrStreamInfo &info) -> void {
 }
 
 [[nodiscard]] auto cVaapiDisplay::SupportsDeepColorOutput() const -> bool {
-    return displayCaps.SupportsDeepColor(GetActiveMode().clock);
+    const cMutexLock lock(&hdrStateMutex);
+    return displayCaps.CanDriveDeepPlane() && (activeDeepLink != DeepLink::None || displayCaps.linkDithers);
 }
 
 [[nodiscard]] auto cVaapiDisplay::SupportsHdrPassthrough(StreamHdrKind kind) const noexcept -> bool {
@@ -1420,6 +1413,12 @@ namespace {
             continue;
         }
 
+        // amdgpu keeps no CRTC on without its primary plane, so P010 on an overlay must not lure the video away
+        // (Raven Ridge, whose overlays claim it wrongly on kernels 6.3 to 6.5).
+        if (isAmdgpu && preferHdrCapable && planeType != DRM_PLANE_TYPE_PRIMARY) {
+            continue;
+        }
+
         if (tempProps.fbId == 0 || tempProps.crtcId == 0 || tempProps.srcX == 0 || tempProps.srcY == 0 ||
             tempProps.srcW == 0 || tempProps.srcH == 0 || tempProps.crtcX == 0 || tempProps.crtcY == 0 ||
             tempProps.crtcW == 0 || tempProps.crtcH == 0) {
@@ -1490,6 +1489,7 @@ namespace {
 
     // Log the driver and the caps that shape atomic-commit behavior, so every field syslog carries them.
     if (drmVersionPtr v = drmGetVersion(drmFd); v != nullptr) {
+        isAmdgpu = v->name != nullptr && std::strcmp(v->name, "amdgpu") == 0;
         dsyslog("vaapivideo/display: DRM driver=%.*s %d.%d.%d caps: addfb2_modifiers=%lu async_flip=%lu "
                 "vblank_event=%lu prime=%lu dumb=%lu",
                 v->name_len, v->name ? v->name : "?", v->version_major, v->version_minor, v->version_patchlevel,
@@ -1501,7 +1501,7 @@ namespace {
         drmFreeVersion(v);
     }
 
-    // CRTC ACTIVE / MODE_ID: every modeset commit needs them.
+    // CRTC ACTIVE / MODE_ID and the color tables: every modeset commit needs them.
     auto crtcProps = std::unique_ptr<drmModeObjectProperties, decltype(&drmModeFreeObjectProperties)>(
         drmModeObjectGetProperties(drmFd, crtcId, DRM_MODE_OBJECT_CRTC), drmModeFreeObjectProperties);
 
@@ -1514,6 +1514,12 @@ namespace {
             }
             if (std::strcmp(prop->name, "ACTIVE") == 0) {
                 modesetProps.crtcActive = prop->prop_id;
+            } else if (std::strcmp(prop->name, "CTM") == 0) {
+                modesetProps.crtcCtm = prop->prop_id;
+            } else if (std::strcmp(prop->name, "DEGAMMA_LUT") == 0) {
+                modesetProps.crtcDegammaLut = prop->prop_id;
+            } else if (std::strcmp(prop->name, "GAMMA_LUT") == 0) {
+                modesetProps.crtcGammaLut = prop->prop_id;
             } else if (std::strcmp(prop->name, "MODE_ID") == 0) {
                 modesetProps.crtcModeId = prop->prop_id;
             }
@@ -1578,6 +1584,21 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
                 // BT2020_YCC equal to Default would make SDR and HDR commits indistinguishable.
                 hdrProps.colorspaceValid =
                     haveBt2020Ycc && haveDefault && hdrProps.colorspaceBt2020Ycc != hdrProps.colorspaceDefault;
+            } else if (std::strcmp(name, "color format") == 0) {
+                std::optional<uint64_t> automatic;
+                std::optional<uint64_t> yuv420;
+                for (const auto &e : std::span{prop->enums, static_cast<size_t>(std::max(prop->count_enums, 0))}) {
+                    if (std::strcmp(e.name, "AUTO") == 0) {
+                        automatic = e.value;
+                    } else if (std::strcmp(e.name, "YUV 4:2:0") == 0) {
+                        yuv420 = e.value;
+                    }
+                }
+                if (automatic && yuv420) {
+                    hdrProps.colorFormat = prop->prop_id;
+                    hdrProps.colorFormatAuto = *automatic;
+                    hdrProps.colorFormatYuv420 = *yuv420;
+                }
             } else if (std::strcmp(name, "max bpc") == 0 && prop->count_values >= 2) {
                 // Range [min, max]: both bounds are required, or clamp(10, 0, 0) would yield a rejected 0 bpc.
                 hdrProps.maxBpc = prop->prop_id;
@@ -1608,24 +1629,95 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     displayCaps.hasColorspaceEnum = hdrProps.colorspaceValid;
     displayCaps.colorspaceBt2020Ycc = hdrProps.colorspaceValid; // distinct from Default (validated above)
     displayCaps.hasMaxBpc = (hdrProps.maxBpc != 0);
+    displayCaps.hasYuv420Format = (hdrProps.colorFormat != 0);
     displayCaps.maxBpcSupported = static_cast<uint8_t>(std::clamp<uint64_t>(hdrProps.maxBpcMax, 8U, 16U));
+    // No property tells: amdgpu's output stage dithers to the link depth, i915 does so only at 6 bpc.
+    displayCaps.linkDithers = isAmdgpu;
 
-    isyslog("vaapivideo/display: HDR caps -- connector: metadata=%s colorspace=%s max_bpc=%s[%lu..%lu]; "
-            "sink: pq=%s hlg=%s bt2020ycc=%s deepcolor30=%s tmds=%uMHz; plane: p010=%s bt2020enc=%s",
-            hdrProps.hdrOutputMetadata ? "yes" : "no", hdrProps.colorspaceValid ? "yes" : "no",
-            hdrProps.maxBpc ? "yes" : "no", static_cast<unsigned long>(hdrProps.maxBpcMin),
-            static_cast<unsigned long>(hdrProps.maxBpcMax), displayCaps.sinkHdr10Pq ? "yes" : "no",
-            displayCaps.sinkHlg ? "yes" : "no", displayCaps.sinkBt2020Ycc ? "yes" : "no",
-            displayCaps.sinkDeepColor30 ? "yes" : "no", displayCaps.sinkMaxTmdsKhz / 1000U,
-            displayCaps.planeSupportsP010 ? "yes" : "no", displayCaps.planeColorEncodingBt2020 ? "yes" : "no");
+    const auto yesNo = [](bool value) -> const char * { return value ? "yes" : "no"; };
+    isyslog("vaapivideo/display: HDR caps -- connector: metadata=%s colorspace=%s max_bpc=%s[%lu..%lu] yuv420=%s "
+            "dither=%s; sink: pq=%s hlg=%s bt2020rgb=%s bt2020ycc=%s deepcolor30=%s deepcolor30_420=%s tmds=%uMHz; "
+            "plane: p010=%s bt2020enc=%s",
+            yesNo(displayCaps.hasHdrOutputMetadata), yesNo(displayCaps.hasColorspaceEnum), yesNo(displayCaps.hasMaxBpc),
+            static_cast<unsigned long>(hdrProps.maxBpcMin), static_cast<unsigned long>(hdrProps.maxBpcMax),
+            yesNo(displayCaps.hasYuv420Format), yesNo(displayCaps.linkDithers), yesNo(displayCaps.sinkHdr10Pq),
+            yesNo(displayCaps.sinkHlg), yesNo(displayCaps.sinkBt2020Rgb), yesNo(displayCaps.sinkBt2020Ycc),
+            yesNo(displayCaps.sinkDeepColor30), yesNo(displayCaps.sinkDeepColor30Yuv420),
+            displayCaps.sinkMaxTmdsKhz / 1000U, yesNo(displayCaps.planeSupportsP010),
+            yesNo(displayCaps.planeColorEncodingBt2020));
 }
 
 // ============================================================================
 // === MODE SETTING ===
 // ============================================================================
 
+auto cVaapiDisplay::AppendLinkFormat(AtomicRequest &req, const LinkFormat &link) const -> void {
+    // AUTO is written too: it clears a format the previous client left.
+    req.AddProperty(connectorId, hdrProps.colorFormat,
+                    link.yuv420 ? hdrProps.colorFormatYuv420 : hdrProps.colorFormatAuto);
+    req.AddProperty(connectorId, hdrProps.maxBpc, link.bpc);
+}
+
+auto cVaapiDisplay::AppendModeset(AtomicRequest &req, uint32_t blobId, bool blankPlanes) const -> void {
+    if (videoPlaneId != 0 && (blankPlanes || blankFb.IsValid())) {
+        AppendVideoBlank(req);
+    }
+    if (osdPlaneId != 0 && blankPlanes) {
+        req.AddProperty(osdPlaneId, osdProps.fbId, 0);
+        req.AddProperty(osdPlaneId, osdProps.crtcId, 0);
+    }
+    req.AddProperty(crtcId, modesetProps.crtcActive, 1);
+    req.AddProperty(crtcId, modesetProps.crtcModeId, blobId);
+    req.AddProperty(connectorId, modesetProps.connectorCrtcId, crtcId);
+    // The console or boot splash leaves its 256-entry gamma table on the CRTC. Even a linear one ruins video:
+    // amdgpu then decodes sRGB ahead of the YUV matrix (green picture), i915 cuts 10 bits to its 8-bit palette.
+    req.AddProperty(crtcId, modesetProps.crtcCtm, 0);
+    req.AddProperty(crtcId, modesetProps.crtcDegammaLut, 0);
+    req.AddProperty(crtcId, modesetProps.crtcGammaLut, 0);
+}
+
+auto cVaapiDisplay::AppendSdrOutput(AtomicRequest &req, const LinkFormat &link) const -> void {
+    req.AddProperty(connectorId, hdrProps.hdrOutputMetadata, 0);
+    if (hdrProps.colorspaceValid) {
+        req.AddProperty(connectorId, hdrProps.colorspace, hdrProps.colorspaceDefault);
+    }
+    AppendLinkFormat(req, link);
+}
+
+auto cVaapiDisplay::AppendVideoBlank(AtomicRequest &req) const -> void {
+    req.AddProperty(videoPlaneId, videoProps.fbId, blankFb.fbId);
+    req.AddProperty(videoPlaneId, videoProps.crtcId, blankFb.IsValid() ? crtcId : 0);
+    if (!blankFb.IsValid()) {
+        return;
+    }
+    req.AddProperty(videoPlaneId, videoProps.srcX, 0);
+    req.AddProperty(videoPlaneId, videoProps.srcY, 0);
+    req.AddProperty(videoPlaneId, videoProps.srcW, static_cast<uint64_t>(blankFb.width) << 16);
+    req.AddProperty(videoPlaneId, videoProps.srcH, static_cast<uint64_t>(blankFb.height) << 16);
+    req.AddProperty(videoPlaneId, videoProps.crtcX, 0);
+    req.AddProperty(videoPlaneId, videoProps.crtcY, 0);
+    req.AddProperty(videoPlaneId, videoProps.crtcW, blankFb.width);
+    req.AddProperty(videoPlaneId, videoProps.crtcH, blankFb.height);
+}
+
+namespace {
+
+/// Log text for how a mode carries 10 bpc; @p dithered when a 10-bit plane still helps an 8 bpc link.
+[[nodiscard]] auto DeepLinkLabel(DeepLink link, bool dithered) noexcept -> const char * {
+    switch (link) {
+        case DeepLink::Rgb:
+            return "RGB";
+        case DeepLink::Yuv420:
+            return "YCbCr 4:2:0";
+        case DeepLink::None:
+            break;
+    }
+    return dithered ? "none, dithered to 8 bits" : "none, 8 bits";
+}
+
+} // namespace
+
 [[nodiscard]] auto cVaapiDisplay::ApplyDisplayMode(const drmModeModeInfo &mode, bool blankPlanes) -> bool {
-    // Silent on success, as both callers log the resulting mode; the failure paths carry the geometry.
     const double rateHz = static_cast<double>(ModeRefreshMilliHz(mode)) / 1000.0;
 
     // The mode is a property blob, freed by hand. The old one stays alive across the commit: the kernel
@@ -1639,47 +1731,52 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
         return false;
     }
 
+    // The old fb must outlive the commit: RmFB switches off a plane that still shows it.
+    DrmFramebuffer previousBlankFb;
+    const bool resizeBlankFb =
+        isAmdgpu && (!blankFb.IsValid() || blankFb.width != mode.hdisplay || blankFb.height != mode.vdisplay);
+    if (resizeBlankFb) {
+        previousBlankFb = std::exchange(blankFb, CreateBlankFb(mode.hdisplay, mode.vdisplay));
+    }
+
+    // The EDID allows 4:2:0 in some modes only: ask the kernel, with the request the modeset below makes.
+    DeepLink deepLink = displayCaps.SelectDeepLink(mode.clock);
+    if (deepLink == DeepLink::Yuv420) {
+        AtomicRequest test;
+        AppendModeset(test, newBlobId, blankPlanes);
+        AppendSdrOutput(test, SelectLinkFormat(deepLink, /*hdr=*/false, /*deepRequested=*/true));
+        if (test.HasFailed() ||
+            drmModeAtomicCommit(drmFd, test.GetHandle(), DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET,
+                                nullptr) != 0) {
+            dsyslog("vaapivideo/display: 4:2:0 link rejected at %ux%u@%.3fHz: %s", mode.hdisplay, mode.vdisplay, rateHz,
+                    std::strerror(errno));
+            deepLink = DeepLink::None;
+        }
+    }
+
     AtomicRequest req;
     // On a runtime switch the attached fbs are sized for the outgoing mode, and a plane larger than the
     // incoming CRTC makes the kernel reject the whole request (EINVAL).
-    if (blankPlanes) {
-        if (videoPlaneId != 0) {
-            req.AddProperty(videoPlaneId, videoProps.fbId, 0);
-            req.AddProperty(videoPlaneId, videoProps.crtcId, 0);
-        }
-        if (osdPlaneId != 0) {
-            req.AddProperty(osdPlaneId, osdProps.fbId, 0);
-            req.AddProperty(osdPlaneId, osdProps.crtcId, 0);
-        }
-    }
-    req.AddProperty(crtcId, modesetProps.crtcActive, 1);
-    req.AddProperty(crtcId, modesetProps.crtcModeId, newBlobId);
-    req.AddProperty(connectorId, modesetProps.connectorCrtcId, crtcId);
-    // SDR baseline for the HDR connector properties in this same commit, clearing what a previous client
-    // left (BT.2020 / 10 bpc). A separate ALLOW_MODESET would retrain the HDMI link again, and an AVR locked
-    // onto an IEC61937 bitstream then drops out of passthrough and plays the payload as PCM noise. The SDR
-    // depth is the 10-bit setting's, so its first frame needs no second retrain either.
-    if (hdrProps.hdrOutputMetadata != 0) {
-        req.AddProperty(connectorId, hdrProps.hdrOutputMetadata, 0);
-    }
-    if (hdrProps.colorspaceValid) {
-        req.AddProperty(connectorId, hdrProps.colorspace, hdrProps.colorspaceDefault);
-    }
+    AppendModeset(req, newBlobId, blankPlanes);
+    // SDR baseline in this same commit, clearing what a previous client left. A second ALLOW_MODESET would retrain the
+    // HDMI link again, and an AVR locked onto an IEC61937 bitstream then plays it as PCM noise; hence also the 10-bit
+    // setting's depth right away.
     bool deepRequested = false;
     {
         const cMutexLock lock(&hdrStateMutex);
         deepRequested = deepColorLinkRequested;
     }
-    const uint64_t sdrBpc = hdrProps.maxBpc != 0 ? SelectSdrLinkBpc(deepRequested, mode.clock) : 0;
-    if (hdrProps.maxBpc != 0) {
-        req.AddProperty(connectorId, hdrProps.maxBpc, sdrBpc);
-    }
+    const LinkFormat sdrLink = SelectLinkFormat(deepLink, /*hdr=*/false, deepRequested);
+    AppendSdrOutput(req, sdrLink);
 
     if (!CommitRequest(req, DRM_MODE_ATOMIC_ALLOW_MODESET)) {
         esyslog("vaapivideo/display: driver rejected mode %ux%u@%.3fHz", mode.hdisplay, mode.vdisplay, rateHz);
         // Drop only the rejected blob; the previous one is still referenced by the live CRTC.
         if (drmModeDestroyPropertyBlob(drmFd, newBlobId) != 0) [[unlikely]] {
             esyslog("vaapivideo/display: failed to destroy rejected mode blob: %s", std::strerror(errno));
+        }
+        if (resizeBlankFb) {
+            blankFb = std::move(previousBlankFb);
         }
         return false;
     }
@@ -1699,8 +1796,11 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
     {
         const cMutexLock lock(&hdrStateMutex);
         appliedHdrState = HdrStreamInfo{};
-        appliedLinkBpc = sdrBpc;
+        appliedLink = sdrLink;
+        activeDeepLink = deepLink;
     }
+    isyslog("vaapivideo/display: 10-bit link at %ux%u@%.3fHz -- %s", mode.hdisplay, mode.vdisplay, rateHz,
+            DeepLinkLabel(deepLink, displayCaps.linkDithers));
     // The commit wrote HDR_OUTPUT_METADATA=0, so the kernel dropped its infoframe blob reference: destroy
     // the blobs, as merely zeroing the ids would leak one per mode change during HDR playback.
     for (uint32_t *blobId : {&appliedHdrBlobId, &pendingDestroyHdrBlobId}) {
@@ -1718,6 +1818,31 @@ auto cVaapiDisplay::ProbeHdrCapabilities() -> void {
         videoPlaneDeep = false;
     }
     return true;
+}
+
+[[nodiscard]] auto cVaapiDisplay::CreateBlankFb(uint32_t width, uint32_t height) const -> DrmFramebuffer {
+    drm_mode_create_dumb request{};
+    request.width = width;
+    request.height = height;
+    request.bpp = 32;
+    if (drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &request) != 0) [[unlikely]] {
+        esyslog("vaapivideo/display: DRM_IOCTL_MODE_CREATE_DUMB failed: %s", std::strerror(errno));
+        return {};
+    }
+    // Black already: the kernel hands out dumb buffers zeroed.
+    DrmFramebuffer fb;
+    fb.drmFd = drmFd;
+    fb.gemHandle = request.handle;
+    fb.height = height;
+    fb.width = width;
+    const std::array<uint32_t, 4> handles{request.handle, 0, 0, 0};
+    const std::array<uint32_t, 4> pitches{request.pitch, 0, 0, 0};
+    const std::array<uint32_t, 4> offsets{};
+    if (drmModeAddFB2(drmFd, width, height, DRM_FORMAT_XRGB8888, handles.data(), pitches.data(), offsets.data(),
+                      &fb.fbId, 0) != 0) [[unlikely]] {
+        esyslog("vaapivideo/display: drmModeAddFB2 failed for the blank picture: %s", std::strerror(errno));
+    }
+    return fb;
 }
 
 auto cVaapiDisplay::PerformDisplayModeChange() -> void {
@@ -1869,17 +1994,7 @@ auto cVaapiDisplay::PublishOutputGeometry(const drmModeModeInfo &mode) -> void {
     // Our own blob, still held by this fd. fbcon leaves the connector alone, so HDR and link depth stay out of
     // the commit (no second retrain). Planes blanked: the console's fb may not fit our mode.
     AtomicRequest req;
-    if (videoPlaneId != 0) {
-        req.AddProperty(videoPlaneId, videoProps.fbId, 0);
-        req.AddProperty(videoPlaneId, videoProps.crtcId, 0);
-    }
-    if (osdPlaneId != 0) {
-        req.AddProperty(osdPlaneId, osdProps.fbId, 0);
-        req.AddProperty(osdPlaneId, osdProps.crtcId, 0);
-    }
-    req.AddProperty(crtcId, modesetProps.crtcActive, 1);
-    req.AddProperty(crtcId, modesetProps.crtcModeId, modeBlobId);
-    req.AddProperty(connectorId, modesetProps.connectorCrtcId, crtcId);
+    AppendModeset(req, modeBlobId, /*blankPlanes=*/true);
     atomicFailureLogCooldown.Set(0); // one try per foreign mode: always log its cause
     const bool restored = CommitRequest(req, DRM_MODE_ATOMIC_ALLOW_MODESET);
     // Either way fbcon took every plane: the next commit rewrites them all.
@@ -1910,10 +2025,16 @@ auto cVaapiDisplay::PublishOutputGeometry(const drmModeModeInfo &mode) -> void {
     return true;
 }
 
-[[nodiscard]] auto cVaapiDisplay::SelectSdrLinkBpc(bool deepRequested, uint32_t clockKhz) const noexcept -> uint64_t {
-    // The decoder's P010 check: where it keeps NV12, a deeper link would carry nothing and cost a retrain.
-    const bool deep = deepRequested && displayCaps.SupportsDeepColor(clockKhz);
-    return std::clamp<uint64_t>(deep ? 10U : 8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax);
+[[nodiscard]] auto cVaapiDisplay::SelectLinkFormat(DeepLink deepLink, bool hdr, bool deepRequested) const noexcept
+    -> LinkFormat {
+    // HDR always asks for 10, as the driver lowers it where needed; SDR only where it fits, to save a retrain. The
+    // clamp serves HDR-only displays with a minimum above 8.
+    const bool deep = hdr || (deepRequested && deepLink != DeepLink::None);
+    // The driver signals BT.2020 in the link's format, so over 4:2:0 this sink would get one it does not list.
+    const bool rgbOnly = hdr && displayCaps.sinkBt2020Rgb && !displayCaps.sinkBt2020Ycc;
+    return {.bpc = hdrProps.maxBpc != 0 ? std::clamp<uint64_t>(deep ? 10U : 8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax)
+                                        : 0,
+            .yuv420 = deep && !rgbOnly && deepLink == DeepLink::Yuv420};
 }
 
 // ============================================================================
@@ -2040,27 +2161,20 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
     // decoder's SetHdrOutputState().
     HdrStreamInfo staged;
     HdrStreamInfo applied;
-    bool deepRequested = false;
-    uint64_t appliedBpc = 0;
-    const uint32_t clockKhz = GetActiveMode().clock;
+    bool wantActive = false;
+    LinkFormat link;
+    bool sameLink = false;
     {
         const cMutexLock lock(&hdrStateMutex);
         staged = stagedHdrState;
         applied = appliedHdrState;
-        deepRequested = deepColorLinkRequested;
-        appliedBpc = appliedLinkBpc;
+        wantActive = staged.kind != StreamHdrKind::Sdr;
+        link = SelectLinkFormat(activeDeepLink, wantActive, deepColorLinkRequested);
+        sameLink = link == appliedLink;
     }
-    const bool wantActive = (staged.kind != StreamHdrKind::Sdr);
-    // 10 bpc for HDR, the 10-bit setting's depth for SDR, clamped to the advertised range: some HDR-only
-    // displays expose a minimum above 8 bpc and would reject an unconditional 8.
-    uint64_t linkBpc = 0;
-    if (hdrProps.maxBpc != 0) {
-        linkBpc = wantActive ? std::clamp<uint64_t>(10U, hdrProps.maxBpcMin, hdrProps.maxBpcMax)
-                             : SelectSdrLinkBpc(deepRequested, clockKhz);
-    }
-    // A changed 10-bit setting moves the link depth alone. Unchanged also covers an SDR first frame, whose
+    // A changed 10-bit setting moves the link format alone. Unchanged also covers an SDR first frame, whose
     // baseline ApplyDisplayMode() pre-programmed.
-    if (IsSameHdrOutputState(staged, applied) && linkBpc == appliedBpc) {
+    if (sameLink && IsSameHdrOutputState(staged, applied)) {
         return false;
     }
     uint32_t newBlobId = 0;
@@ -2088,7 +2202,7 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
         appended = true;
     }
     if (hdrProps.maxBpc != 0) {
-        req.AddProperty(connectorId, hdrProps.maxBpc, linkBpc);
+        AppendLinkFormat(req, link);
         appended = true;
     }
 
@@ -2099,11 +2213,12 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
     {
         const cMutexLock lock(&hdrStateMutex);
         appliedHdrState = staged;
-        appliedLinkBpc = linkBpc;
+        appliedLink = link;
     }
     if (appended) {
-        dsyslog("vaapivideo/display: HDR state -- committing kind=%s blob=%u bpc=%llu", StreamHdrKindName(staged.kind),
-                newBlobId, static_cast<unsigned long long>(linkBpc));
+        dsyslog("vaapivideo/display: HDR state -- committing kind=%s blob=%u max_bpc=%llu format=%s",
+                StreamHdrKindName(staged.kind), newBlobId, static_cast<unsigned long long>(link.bpc),
+                link.yuv420 ? "4:2:0" : "auto");
     }
     return appended;
 }
@@ -2485,11 +2600,10 @@ namespace {
     AtomicRequest req;
     if (hidden) [[unlikely]] {
         // Off-screen window: the commit still runs every frame (its flip event paces this loop; OSD and HDR
-        // state ride along), with the video plane detached. A detached plane names no CRTC, so ACTIVE=1 pulls
+        // state ride along), with the video plane blank. A detached plane names no CRTC, so ACTIVE=1 pulls
         // it in for the event (see CommitOsdOnly()).
         if (!videoPlaneDetached.load(std::memory_order_relaxed)) {
-            req.AddProperty(videoPlaneId, videoProps.fbId, 0);
-            req.AddProperty(videoPlaneId, videoProps.crtcId, 0);
+            AppendVideoBlank(req);
         }
         req.AddProperty(crtcId, modesetProps.crtcActive, 1);
     } else {
@@ -2500,11 +2614,11 @@ namespace {
     // HDR connector state before the plane color-space write, so each commit is one coherent HDR picture.
     // Snapshot for rollback on commit failure.
     HdrStreamInfo previousHdrState;
-    uint64_t previousLinkBpc = 0;
+    LinkFormat previousLink;
     {
         const cMutexLock lock(&hdrStateMutex);
         previousHdrState = appliedHdrState;
-        previousLinkBpc = appliedLinkBpc;
+        previousLink = appliedLink;
     }
     const uint32_t previousHdrBlobId = appliedHdrBlobId;
     bool hdrStateFailed = false;
@@ -2647,7 +2761,7 @@ namespace {
             {
                 const cMutexLock lock(&hdrStateMutex);
                 appliedHdrState = previousHdrState;
-                appliedLinkBpc = previousLinkBpc;
+                appliedLink = previousLink;
             }
         }
     }

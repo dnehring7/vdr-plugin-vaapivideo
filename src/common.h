@@ -82,7 +82,7 @@ extern "C" {
 /// Shown by "vdr -h" and in VDR's plugin list.
 inline constexpr const char *PLUGIN_DESCRIPTION = trNOOP("Hardware-accelerated video playback with VAAPI");
 inline constexpr const char *PLUGIN_NAME = "vaapivideo"; ///< VDR plugin name; GetPlugin() / CallPlugin() key
-inline constexpr const char *PLUGIN_VERSION = "1.12.0";  ///< Reported to VDR; Makefile and release CI parse this line
+inline constexpr const char *PLUGIN_VERSION = "1.12.1";  ///< Reported to VDR; Makefile and release CI parse this line
 
 // ============================================================================
 // === TRANSLATION ===
@@ -464,10 +464,22 @@ struct FreeDrmConnector {
     auto operator()(drmModeConnector *conn) const noexcept -> void { drmModeFreeConnector(conn); }
 };
 
+/// Deleter for drmModeCrtc (drmModeFreeCrtc)
+struct FreeDrmCrtc {
+    /// Frees the snapshot from drmModeGetCrtc().
+    auto operator()(drmModeCrtc *crtc) const noexcept -> void { drmModeFreeCrtc(crtc); }
+};
+
 /// Deleter for drmDevice (drmFreeDevice)
 struct FreeDrmDevice {
     /// The exception: takes a double pointer.
     auto operator()(drmDevice *dev) const noexcept -> void { drmFreeDevice(&dev); }
+};
+
+/// Deleter for drmModeEncoder (drmModeFreeEncoder)
+struct FreeDrmEncoder {
+    /// Frees the snapshot from drmModeGetEncoder().
+    auto operator()(drmModeEncoder *encoder) const noexcept -> void { drmModeFreeEncoder(encoder); }
 };
 
 /// Deleter for drmModeObjectProperties (drmModeFreeObjectProperties)

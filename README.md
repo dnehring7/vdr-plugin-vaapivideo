@@ -221,15 +221,17 @@ does not prove the 10-bit → 8-bit or the 8-bit → 10-bit path), HDR tone mapp
 game-VRR, AMD FreeSync, and VESA range limits), the sink's EDID HDR
 capabilities, and per DRM plane its video/OSD formats and the CRTCs it can scan
 out on.
-For the link, it shows the deep color depths and TMDS limits from the sink's
-EDID, and which modes get 10 bpc once `max bpc` asks for 10 (which HDR and
-10-bit output do). Above the TMDS limit the kernel falls back to 8 bpc on its
-own. Run as root on an Intel GPU, it also shows the depth and clock the link
-runs at now, read from the kernel's debugfs.
+For the link, it shows the sink's pixel formats, deep color depths, and maximum
+bandwidth, the pixel formats the driver can be asked for, and, for an HDMI sink,
+which modes get 10 bpc in RGB or YCbCr 4:2:0 once HDR or 10-bit output asks for
+it. It also lists color tables that another program left on the output. Run as
+root, it adds the lanes and rate of a DisplayPort link and the depth the link
+runs at now, read from the kernel's debugfs (which Secure Boot blocks on AMD).
 It is built on demand:
 
     make probe
     ./vaapivideo-probe                       # the card the plugin picks without -d
+    ./vaapivideo-probe -c HDMI-A-1           # one output, on whichever GPU it is
     ./vaapivideo-probe /dev/dri/card1        # a specific GPU
     ./vaapivideo-probe /dev/dri/renderD128   # VAAPI only
 
@@ -444,9 +446,19 @@ a rebuild would lose the pictures the deinterlacer still holds.
   EDID support it in the current mode. It keeps the in-between levels that
   scaling and debanding produce, which 8-bit output would round back onto the
   source's steps; on its own it cannot remove the steps a source already has.
-  SDR stream changes keep the link depth. The bandwidth check assumes RGB over
-  HDMI TMDS, so HDMI 2.0 keeps 4K at 50/60 Hz at 8 bits. HDR passthrough is
-  independent of this setting.
+  SDR stream changes keep the link depth. RGB is used wherever it fits. HDMI
+  2.0 has no room for it at 4K 50/60 Hz, so there the plugin sends 10 bits as
+  YCbCr 4:2:0, which halves the color resolution (visible only on colored
+  menu text). That needs a sink that takes it and a driver with the
+  `color format` property (AMD, kernel 7.3+); without them, 4K 50/60 Hz stays
+  at 8 bits. YCbCr 4:2:2 is no way out: `i915` does not offer it, and
+  `amdgpu` refuses it or, budgeting it like RGB, falls back to 8 bits. HDMI 2.1
+  FRL is not taken into account, as no driver tells whether the link runs it.
+  AMD GPUs dither down to an 8-bit link, so there 10-bit output pays off on
+  any display. Intel GPUs do not, so there SDR output stays at 8 bits on such
+  a link, and HDR can show steps in smooth gradients. HDR passthrough picks
+  its link the same way, independent of this setting; the log names the choice
+  (`10-bit link at …`).
 - **Sharpening** — `auto` and `off` leave the picture alone: a sharpener puts
   dark rims around text and edges and lifts compression noise, and at native
   resolution it only loses detail. For those who prefer a crisper look,
@@ -1325,8 +1337,7 @@ full rules are in `.github/copilot-instructions.md`.
   (`VAProcFilterHighDynamicRangeToneMapping`, HDR-to-HDR mode) when the GPU
   exposes it; on drivers without it (Mesa `radeonsi`) falls back to a static
   per-channel transfer-function swap in the CRTC gamma LUT at zero per-frame
-  cost. Includes accepting BT.2020-RGB-only sinks in the HDR gate, which
-  today fall back to SDR even for native HDR10.
+  cost.
 
 
 ## Credits

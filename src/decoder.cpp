@@ -2535,8 +2535,7 @@ auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrSt
     params.stereo3d = display->GetActiveMode().flags & DRM_MODE_FLAG_3D_MASK;
     params.hdrPassthrough = hdrPassthrough;
     params.hdrInfo = hdrInfo;
-    // 10-bit output where plane, link and sink carry P010 at the active mode; each modeset rebuilds, so a
-    // mode past the sink's TMDS limit at 10 bpc falls back to NV12. The display caps line names the gate.
+    // The active mode decides, as a bigger one may exceed the link at 10 bpc; each modeset rebuilds.
     if (!hdrPassthrough && vaapiConfig.deepColor.load(std::memory_order_relaxed) == DeepColorMode::Auto) {
         params.deepOutput = vaapiContext->caps.vppP010 && display->SupportsDeepColorOutput();
         if (!params.deepOutput && !compactLog) {
