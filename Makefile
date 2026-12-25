@@ -4,14 +4,12 @@
 # VAAPI Video plugin for the Video Disk Recorder
 #
 
-# The official name of this plugin.
-# This name will be used in the '-P...' option of VDR to load the plugin.
-# By default the main source file also carries this name.
+# The name of this plugin, for VDR's '-P' option; the main source file carries it too.
 
 PLUGIN = vaapivideo
 
-# Every rule is spelled out below; without the built-in rules make does not probe each
-# prerequisite (Makefile, .clang-tidy, the sources) for RCS/SCCS/compiler rules.
+# Every rule is spelled out below: without the built-in ones make does not probe each prerequisite
+# for RCS/SCCS/compiler rules.
 MAKEFLAGS += --no-builtin-rules
 
 ### The version number of this plugin (taken from src/common.h):
@@ -20,11 +18,11 @@ VERSION = $(shell sed -n 's/.*PLUGIN_VERSION[^"]*"\([^"]*\)".*/\1/p' src/common.
 
 ### The directory environment:
 
-# Use package data if installed...otherwise assume the build runs under the VDR source directory:
+# Package data if installed, else that of the VDR source tree the build runs in:
 PKG_CONFIG ?= pkg-config
 PKGCFG = $(if $(VDRDIR),$(shell $(PKG_CONFIG) --variable=$(1) $(VDRDIR)/vdr.pc),$(shell PKG_CONFIG_PATH="$$PKG_CONFIG_PATH:../../.." $(PKG_CONFIG) --variable=$(1) vdr))
-# A pkg-config call is a process chain (Fedora's wrapper runs rpm): values every run needs are
-# expanded once (:=), as = reruns it on each use; values read once per run or only by install stay =.
+# A pkg-config call is a process chain (Fedora's wrapper runs rpm), and = reruns it on each use:
+# what every run needs is expanded once (:=), what is read once or only by install stays =.
 LIBDIR = $(call PKGCFG,libdir)
 LOCDIR := $(call PKGCFG,locdir)
 PLGCFG = $(call PKGCFG,plgcfg)
@@ -46,8 +44,7 @@ APIVERSION = $(call PKGCFG,apiversion)
 # ------------------------------------------------------------
 REQUIRED_LIBS = alsa libavcodec libavfilter libavformat libavutil libdrm libswresample libva-drm
 
-# One call fetches the flags and validates the set: pkg-config fails and names a missing package.
-# Goals that never compile skip the verdict.
+# pkg-config fails and names a missing package; goals that never compile skip the verdict.
 REQUIRED_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(REQUIRED_LIBS))
 ifneq ($(.SHELLSTATUS),0)
 ifeq ($(filter clean dist docs check-docs-defaults indent i18n,$(MAKECMDGOALS)),)
@@ -58,9 +55,8 @@ endif
 # ------------------------------------------------------------
 # Sanitizers -- `make SANITIZE=thread` (or =address); empty = packaging build.
 # ------------------------------------------------------------
-# TSan and ASan cannot coexist in one process. The flags REPLACE VDR's cxxflags:
-# core's -O3/-flto would defeat -Og/-fno-lto (the dropped VDR defines are no-ops
-# on LP64, so no ABI skew).
+# TSan and ASan cannot coexist in one process. The flags REPLACE VDR's cxxflags, as core's -O3/-flto
+# would defeat -Og/-fno-lto (the dropped VDR defines are no-ops on LP64, so no ABI skew).
 SANITIZE ?=
 
 ifeq ($(SANITIZE),thread)
@@ -81,31 +77,30 @@ endif
 #   TSAN_OPTIONS="log_path=/var/tmp/vdr-tsan:log_exe_name=1:strip_path_prefix=/srv/vdr-packages:history_size=7:second_deadlock_stack=1:print_full_thread_history=1:malloc_context_size=10:memory_limit_mb=16384:exitcode=0:suppressions=/etc/vdr/tsan-suppressions.txt:print_suppressions=1"
 #   LD_PRELOAD="/usr/lib64/libtsan.so.2"  # only when the core is NOT TSan-built (stock vdr)
 #
-# - TSAN_OPTIONS + suppressions live in /etc/sysconfig/vdr; reports land in
-#   /var/tmp/vdr-tsan.vdr.<pid>. log_path is mandatory as daemon (stderr goes to
-#   /dev/null); exitcode=0 keeps systemd from restart-looping on a finding.
-# - Build VDR core with the same flags via Make.config in the core tree (never on
-#   make's command line -- that silences the core Makefile's own `CXXFLAGS +=`).
-#   The vdr binary then links libtsan itself. Without that, LD_PRELOAD the
-#   runtime: pulled in first by dlopen it cannot allocate its static TLS block.
-# - The suppressions file must exist, or libtsan aborts at startup.
+# - Set in /etc/sysconfig/vdr; reports land in /var/tmp/vdr-tsan.vdr.<pid>. log_path is mandatory
+#   for a daemon (stderr goes to /dev/null), exitcode=0 keeps systemd from restart-looping on a
+#   finding, and without the suppressions file libtsan aborts at startup.
+# - Build VDR core with the same flags via Make.config in the core tree: on make's command line they
+#   would silence the core Makefile's own `CXXFLAGS +=`. The vdr binary then links libtsan itself. A
+#   stock vdr needs the LD_PRELOAD: pulled in first by dlopen, the runtime cannot allocate its
+#   static TLS block.
 #
 # ASan run: LD_PRELOAD libasan/libubsan and e.g.
 #   ASAN_OPTIONS="detect_leaks=1:abort_on_error=1:fast_unwind_on_malloc=0:detect_stack_use_after_return=1"
 #   UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=0"
 
-# Development warnings: lenient by default (safe for packaging); enable with `make DEV_WARNINGS=1`.
+# Development warnings: `make DEV_WARNINGS=1`; the default is lenient, for packaging.
 DEV_WARNINGS ?= 0
 ifeq ($(DEV_WARNINGS),1)
 CXXFLAGS += -pedantic-errors -Wall -Wextra
 CXXFLAGS += -Wformat=2 -Wconversion -Wsign-conversion -Wshadow -Werror -Wnull-dereference
 endif
 
-# libstdc++ debug mode -- bounds checking on iterators, vectors, strings
-# WARNING: changes ABI; VDR and all plugins must be recompiled with this flag
+# libstdc++ debug mode: bounds checks on iterators, vectors and strings. WARNING: changes the ABI,
+# so VDR and all plugins need this flag too.
 #CXXFLAGS += -D_GLIBCXX_DEBUG -D_GLIBCXX_DEBUG_PEDANTIC
 
-# GCC static analyzer (slow -- finds null-deref, use-after-free, double-free at compile time)
+# GCC static analyzer (slow): null dereference, use after free, double free.
 #CXXFLAGS += -fanalyzer
 
 CXXFLAGS += -std=c++20 -fPIC
@@ -117,10 +112,9 @@ ifeq ($(origin RPM_ARCH),undefined)
 LDFLAGS := $(filter-out %redhat-package-notes,$(LDFLAGS))
 endif
 
-# Derived from the final CXXFLAGS, not from SANITIZE, so compile and link can
-# never disagree (a sanitizer-built core also injects -fsanitize via vdr.pc's
-# cxxflags). Adds only the DT_NEEDED -- the runtime must already be in the
-# process (see the TSan setup notes above).
+# From the final CXXFLAGS, not from SANITIZE, so compile and link cannot disagree: a sanitizer-built
+# core also injects -fsanitize through vdr.pc. Adds only the DT_NEEDED: the runtime must already be
+# in the process (see the TSan setup above).
 LDFLAGS += $(filter -fsanitize=%,$(CXXFLAGS))
 
 SO_LDFLAGS = $(LDFLAGS) -shared -Wl,--no-as-needed
@@ -159,11 +153,10 @@ all: $(SOFILE) i18n
 $(SOFILE): $(OBJECTS)
 	$(CXX) $(SO_LDFLAGS) $(OBJECTS) -o $@ $(LDLIBS)
 
-# Compiler and flags of the last build, rewritten only when they change. A flag given on the
-# command line (SANITIZE=, DEV_WARNINGS=) touches no file, so without this stamp stale objects
-# would survive the switch: TSan would then see only part of the plugin, missing races in the
-# uninstrumented units and reporting bogus ones where a happens-before edge went unobserved.
-# CXXFLAGS comes from vdr.pc, not the environment, so a packaging `make install` sees the build's.
+# Compiler and flags of the last build, rewritten only when they change. A flag on the command line
+# (SANITIZE=, DEV_WARNINGS=) touches no file, so stale objects would survive the switch, and TSan
+# misses races and reports bogus ones when it sees only part of the plugin. CXXFLAGS comes from
+# vdr.pc, not the environment, so a packaging `make install` sees the build's.
 BUILD_FLAGS = .build-flags
 $(BUILD_FLAGS): FORCE
 	@flags='$(subst ','\'',$(CXX) $(CXXFLAGS))'; \
@@ -171,15 +164,15 @@ $(BUILD_FLAGS): FORCE
 
 FORCE:
 
-# Makefile in the prerequisites: a build-flag edit here must invalidate every object.
+# Makefile is a prerequisite, as a flag edited here must invalidate every object.
 %.o: %.cpp $(HEADERS) Makefile $(BUILD_FLAGS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # ------------------------------------------------------------
 # Internationalization (VDR newplugin template)
 # ------------------------------------------------------------
-# The .pot is extracted from every source AND header: config.h/common.h carry trNOOP() labels.
-# Building refreshes po/*.po against it (msgmerge), as in every VDR plugin.
+# The .pot covers the headers too: config.h and common.h carry trNOOP() labels. Building refreshes
+# po/*.po against it (msgmerge), as in every VDR plugin.
 PODIR    = po
 I18Npo   := $(wildcard $(PODIR)/*.po)
 I18Nmo   = $(I18Npo:.po=.mo)
@@ -234,8 +227,8 @@ clean:
 
 install: install-lib install-i18n
 
-# One call creates the parents the parallel installs share: concurrent "install -D" calls race on
-# them with uutils (Ubuntu's default install), failing make -j install at random.
+# One call creates the parents the installs share: concurrent "install -D" calls race on them with
+# uutils (Ubuntu's default install), failing make -j install at random.
 install-dirs:
 	install -d $(DESTDIR)$(LIBDIR) $(DESTDIR)$(LOCDIR)
 
@@ -250,10 +243,10 @@ dist: clean
 		vdr-plugin-$(PLUGIN)
 	@echo "Distribution package created as ../vdr-$(PLUGIN)-$(VERSION).tar.gz"
 
-# A brace-init that clang-format wrapped (declaration + trailing ///< over ColumnLimit) makes
-# Doxygen drop the default value from the rendered declaration -- silently, no warning. Catch the
-# pattern "IDENT{" at EOL followed by a lone "value};": aggregates keep their comma or open "{{",
-# so only the wrapped-scalar case matches. Fix by moving the comment above the member as "///".
+# Doxygen silently drops the default value of a member whose brace-init clang-format wrapped
+# (declaration + trailing ///< over ColumnLimit). The pattern is "IDENT{" at the line end, then a
+# lone "value};": aggregates keep their comma or open "{{". Fix: move the comment above the member
+# as "///".
 check-docs-defaults:
 	@awk '/[[:alnum:]_]\{[[:space:]]*$$/ { decl = $$0; file = FILENAME; line = FNR; next } \
 	      decl != "" { if ($$0 ~ /^[[:space:]]*[^,{}]+\};/) { \
@@ -266,17 +259,17 @@ docs: check-docs-defaults
 	@command -v doxygen >/dev/null 2>&1 || { echo "doxygen not found"; exit 1; }
 	@doxygen && echo "Doxygen documentation written to docs/html/index.html"
 
-# Static Code Analysis using clang-tidy (checks configured in .clang-tidy)
-# Filter out GCC-specific flags that clang doesn't understand.
+# Static analysis with clang-tidy (checks in .clang-tidy), without the GCC flags clang does not
+# know.
 CLANG_CXXFLAGS = $(filter-out -Wno-complain-wrong-lang -specs=% -grecord-gcc-switches -fanalyzer,$(CXXFLAGS))
 PROBE_CLANG_CXXFLAGS = $(filter-out -I/usr/include/ffmpeg,$(CLANG_CXXFLAGS)) \
 	$(shell $(PKG_CONFIG) --cflags $(PROBE_PKGS))
 
-# Default parallel job count: nproc if available, else 1. Override with `make lint NJOBS=N`.
+# Parallel lint jobs; override with `make lint NJOBS=N`.
 NJOBS ?= $(shell nproc 2>/dev/null || echo 1)
 
-# Per-source stamp files. Touching the source re-lints just that file; running with -j$(NJOBS)
-# spreads the per-file clang-tidy invocations across cores (clang-tidy itself is single-threaded).
+# A stamp per source re-lints only what changed, and -j spreads the single-threaded clang-tidy over
+# the cores.
 LINT_STAMPS = $(SOURCES:%.cpp=.lint/%.stamp) $(PROBE_SRC:%.cpp=.lint/%.stamp)
 
 lint:
@@ -287,17 +280,14 @@ lint:
 	echo "Running clang-tidy analysis (NJOBS=$(NJOBS))..."; \
 	$(MAKE) --no-print-directory -j$(NJOBS) $(LINT_STAMPS)
 
-# Probe uses libdrm/libva flags (specific rule). Plugin sources use the FFmpeg/VDR set
-# (pattern rule). Make prefers the explicit rule for the probe stamp.
-# .clang-tidy / Makefile in deps: a check-config or build-flag change invalidates the stamp
-# so the next lint actually picks them up.
+# The probe has a rule of its own, which make prefers to the pattern rule, for its libdrm/libva
+# flags. .clang-tidy and Makefile are prerequisites, so changed checks or flags re-lint.
 .lint/$(PROBE_SRC:%.cpp=%.stamp): $(PROBE_SRC) .clang-tidy Makefile
 	@mkdir -p $(dir $@)
 	@clang-tidy $< --quiet -- $(PROBE_CLANG_CXXFLAGS)
 	@touch $@
 
-# $(HEADERS) in deps: re-lint when any header changes (avoids stale results when a
-# transitively included symbol moves or a definition changes).
+# Any header change re-lints, as a symbol included through it may have moved or changed.
 .lint/%.stamp: %.cpp $(HEADERS) .clang-tidy Makefile
 	@mkdir -p $(dir $@)
 	@clang-tidy $< --quiet -- $(CLANG_CXXFLAGS)

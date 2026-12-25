@@ -4,13 +4,11 @@
  * @file osd.cpp
  * @brief OSD overlay backed by DRM dumb buffers, scanned out on the OSD plane.
  *
- * Each cVaapiOsd owns one CPU-mappable (dumb) GEM buffer + KMS framebuffer. Flush() copies VDR's
- * rendered ARGB8888 into the mmap'd buffer, and the display thread picks up the framebuffer id and
- * geometry (cVaapiDisplay::SetOsd()) on its next atomic commit.
+ * Each cVaapiOsd owns one CPU-mappable (dumb) buffer with a KMS framebuffer. Flush() copies VDR's rendered ARGB8888
+ * into it and stages it (cVaapiDisplay::SetOsd()) for the display thread's next commit.
  *
- * Threading: Flush() renders under VDR's LOCK_PIXMAPS on the OSD owner's thread (main, subtitle or dvd
- * player) and calls UpdateOsd() only after releasing it, so the global pixmap lock never waits on the display. KMS
- * scans the dumb buffer directly, so a buffer must outlive every commit that referenced its fbId (see ~cVaapiOsd).
+ * Threading: Flush() runs on the OSD owner's thread (main, subtitle or dvd player). KMS scans the buffer directly, so
+ * it must outlive every commit that references its framebuffer (see ~cVaapiOsd).
  */
 
 #include "osd.h"
@@ -28,7 +26,7 @@
 #include <sys/mman.h>
 #include <sys/types.h>
 
-// DRM
+// DRM/KMS
 #include <libdrm/drm.h>
 #include <libdrm/drm_fourcc.h>
 #include <libdrm/drm_mode.h>
@@ -48,8 +46,7 @@
 // ============================================================================
 
 cVaapiOsdProvider::cVaapiOsdProvider(cVaapiDisplay *const display) : display_(display) {
-    // display_ is null under --detached: skins probe ProvidesTrueColor() during VDR Start(), before
-    // the hardware is up, and AttachDisplay() wires the display later. Every pixel path checks it.
+    // Null while detached: skins probe ProvidesTrueColor() in their Start(), before the hardware is up.
     if (const auto *currentDisplay = GetDisplay()) {
         dsyslog("vaapivideo/osd: created OSD provider -- display %ux%u", currentDisplay->GetOutputWidth(),
                 currentDisplay->GetOutputHeight());
@@ -59,15 +56,13 @@ cVaapiOsdProvider::cVaapiOsdProvider(cVaapiDisplay *const display) : display_(di
 }
 
 cVaapiOsdProvider::~cVaapiOsdProvider() noexcept {
-    // Only if it still names this provider: never clear a registered replacement.
+    // Never clear a registered replacement.
     if (instance_ == this) {
         instance_ = nullptr;
     }
 
-    // cVaapiOsd objects may outlive the provider (an open menu when VDR's cOsdProvider ctor deletes
-    // it): hide, await and free each framebuffer while a display is still reachable (scanout rule,
-    // see ~cVaapiOsd), then orphan the OSD so Flush()/~cVaapiOsd skip the dead provider. The mutex
-    // also waits out an in-flight Flush().
+    // OSDs may outlive the provider (a menu open while VDR replaces it): hide, await and free each framebuffer while
+    // the display is reachable, then orphan the OSD so that it skips the dead provider.
     {
         const cMutexLock lock(&state_->mutex);
         for (auto *osd : state_->activeOsds) {
@@ -85,11 +80,11 @@ cVaapiOsdProvider::~cVaapiOsdProvider() noexcept {
 }
 
 // ============================================================================
-// === REGISTRATION ===
+// === LIFECYCLE ===
 // ============================================================================
 
 auto cVaapiOsdProvider::Register(cVaapiDisplay *display) -> void {
-    // The new provider's base ctor deletes a previous one, whose dtor still finds itself in instance_.
+    // The base ctor deletes the previous provider, whose dtor still finds itself in instance_.
     instance_ = new cVaapiOsdProvider(display);
 }
 
@@ -98,16 +93,15 @@ auto cVaapiOsdProvider::Register(cVaapiDisplay *display) -> void {
 // ============================================================================
 
 auto cVaapiOsdProvider::AttachDisplay(cVaapiDisplay *display) noexcept -> void {
-    const cMutexLock lock(&state_->mutex); // same lock as DetachDisplay: a Flush must not straddle the swap
+    const cMutexLock lock(&state_->mutex); // a Flush() must not straddle the swap
     if (display_.exchange(display, std::memory_order_acq_rel) != display) {
         dsyslog("vaapivideo/osd: attached display");
     }
 }
 
 auto cVaapiOsdProvider::DetachDisplay() noexcept -> void {
-    // Flush() and ~cVaapiOsd() drive the display under this mutex, so taking it waits out an
-    // in-flight flush that DetachHardware() would otherwise free the display under. Bounded: nothing
-    // held under that mutex waits on this thread.
+    // Flush() and ~cVaapiOsd() drive the display under this mutex, so taking it waits them out before the device frees
+    // the display. Bounded: no holder waits on this thread.
     const cMutexLock lock(&state_->mutex);
     if (display_.exchange(nullptr, std::memory_order_acq_rel) != nullptr) {
         dsyslog("vaapivideo/osd: detached display");
@@ -115,9 +109,8 @@ auto cVaapiOsdProvider::DetachDisplay() noexcept -> void {
 }
 
 auto cVaapiOsdProvider::ReleaseAllOsdResources() -> void {
-    // From cVaapiDevice::DetachHardware() before drmDropMaster: the mappings and GEM handles hold
-    // kernel refs that would outlive the fd close. The cVaapiOsd objects stay alive (VDR owns them)
-    // as no-ops (pixels_ == nullptr) until VDR destroys them.
+    // The mappings and GEM handles hold kernel references that would outlive the close of the DRM fd. The OSD objects
+    // stay, as VDR owns them, and do nothing without pixels_.
     const cMutexLock lock(&state_->mutex);
     for (auto *osd : state_->activeOsds) {
         osd->DestroyDumbBuffer();
@@ -131,8 +124,7 @@ auto cVaapiOsdProvider::ReleaseAllOsdResources() -> void {
 
 auto cVaapiOsdProvider::CompositeOntoRgb24(uint8_t *rgb24, const int width, const int height, const int stride,
                                            const uint32_t fbId) -> void {
-    // A pitch below width*3 would push row offsets out of the caller's canvas; size_t because
-    // width * 3 could overflow int.
+    // Below width*3 the writes would leave the caller's canvas; size_t, as width * 3 could overflow int.
     if (!rgb24 || fbId == 0 || width <= 0 || height <= 0 || stride <= 0 ||
         static_cast<size_t>(stride) < static_cast<size_t>(width) * 3U) [[unlikely]] {
         return;
@@ -140,31 +132,30 @@ auto cVaapiOsdProvider::CompositeOntoRgb24(uint8_t *rgb24, const int width, cons
 
     const cMutexLock lock(&state_->mutex);
     for (auto *osd : state_->activeOsds) {
-        // Only the framebuffer in scanout, not background OSDs whose buffers are allocated but
-        // hidden; pixels_ is null once ReleaseAllOsdResources() freed the buffer (SVDRP DETA).
+        // Only the framebuffer in scanout: background OSDs have buffers too. ReleaseAllOsdResources() leaves pixels_
+        // null.
         if (osd->framebufferId_ != fbId || !osd->pixels_) {
             continue;
         }
 
         const int osdLeft = osd->Left();
         const int osdTop = osd->Top();
-        const int osdW = static_cast<int>(osd->width_);
-        const int osdH = static_cast<int>(osd->height_);
+        const int osdWidth = static_cast<int>(osd->width_);
+        const int osdHeight = static_cast<int>(osd->height_);
         const uint32_t srcStride = osd->stride_;
         const uint8_t *srcBase = osd->pixels_;
 
-        // Clip to the canvas: an OSD may extend past it (negative origin, or a capture smaller than
-        // the screen).
+        // An OSD may extend past the canvas: negative origin, or a grab smaller than the screen.
         const int x0 = std::max(osdLeft, 0);
         const int y0 = std::max(osdTop, 0);
-        const int x1 = std::min(osdLeft + osdW, width);
-        const int y1 = std::min(osdTop + osdH, height);
+        const int x1 = std::min(osdLeft + osdWidth, width);
+        const int y1 = std::min(osdTop + osdHeight, height);
         if (x0 >= x1 || y0 >= y1) {
             continue;
         }
 
         for (int y = y0; y < y1; ++y) {
-            // DRM_FORMAT_ARGB8888 is little-endian: byte order in memory is B, G, R, A.
+            // DRM_FORMAT_ARGB8888 is little-endian: B, G, R, A in memory.
             const uint8_t *src =
                 srcBase + (static_cast<size_t>(y - osdTop) * srcStride) + (static_cast<size_t>(x0 - osdLeft) * 4);
             uint8_t *dst =
@@ -178,8 +169,8 @@ auto cVaapiOsdProvider::CompositeOntoRgb24(uint8_t *rgb24, const int width, cons
                     dst[1] = src[1]; // G
                     dst[2] = src[0]; // B
                 } else {
-                    // Straight alpha, as on screen: VDR's pixmaps are not premultiplied and the OSD
-                    // plane uses pixel blend mode "Coverage".
+                    // Straight alpha, as on screen: VDR's pixmaps are not premultiplied and the OSD plane blends with
+                    // "Coverage".
                     const uint16_t na = 255U - a;
                     dst[0] = static_cast<uint8_t>(((src[2] * a) + (dst[0] * na) + 127) / 255);
                     dst[1] = static_cast<uint8_t>(((src[1] * a) + (dst[1] * na) + 127) / 255);
@@ -199,9 +190,8 @@ auto cVaapiOsdProvider::CompositeOntoRgb24(uint8_t *rgb24, const int width, cons
 
 namespace {
 
-/// No-op OSD that CreateOsd() returns when it cannot make a real one. cOsd's constructor is
-/// protected, and its friend cOsdProvider does not extend to subclasses, so `new cOsd(...)` does
-/// not compile here; a plain cOsd shows nothing.
+/// No-op OSD for a CreateOsd() that fails. A plain cOsd would do, but its constructor is protected, and its friend
+/// cOsdProvider does not extend that to subclasses.
 class cVaapiDummyOsd : public cOsd {
   public:
     /// Forwards to cOsd's protected constructor.
@@ -211,9 +201,7 @@ class cVaapiDummyOsd : public cOsd {
 } // namespace
 
 [[nodiscard]] auto cVaapiOsdProvider::CreateOsd(const int left, const int top, const uint level) -> cOsd * {
-    // VDR's cOsdProvider::NewOsd() (vdr/osd.c ~2290) returns our result unchecked, nullptr
-    // included; its own dummy is only for the no-provider case. So every failure returns a
-    // cVaapiDummyOsd, the same kind of no-op.
+    // VDR's cOsdProvider::NewOsd() uses the result unchecked, so every failure returns a cVaapiDummyOsd, not nullptr.
     const auto *display = GetDisplay();
     if (!display || !display->IsInitialized()) [[unlikely]] {
         dsyslog("vaapivideo/osd: CreateOsd() while detached -- dummy OSD");
@@ -226,8 +214,8 @@ class cVaapiDummyOsd : public cOsd {
         return new cVaapiDummyOsd(left, top, level);
     }
 
-    // CreateOsd() gets no size (cOsd's Width()/Height() follow later from SetAreas()), so the FB
-    // spans (left, top) to the screen corner. Flush() clips any pixmap that overflows it.
+    // The size follows only with SetAreas(), so the framebuffer spans from (left, top) to the screen corner; Flush()
+    // clips pixmaps that overflow it.
     const auto screenWidth = static_cast<int>(display->GetOutputWidth());
     const auto screenHeight = static_cast<int>(display->GetOutputHeight());
     const int osdWidth = screenWidth - left;
@@ -245,7 +233,7 @@ class cVaapiDummyOsd : public cOsd {
         return new cVaapiDummyOsd(left, top, level);
     }
 
-    return osd; // logged once visible: display's "showing OSD" line
+    return osd; // cVaapiDisplay::SetOsd() logs it once visible
 }
 
 // ============================================================================
@@ -258,8 +246,8 @@ class cVaapiDummyOsd : public cOsd {
 
 auto cVaapiOsdProvider::HideOsd(const uint32_t fbId) -> void {
     if (auto *display = GetDisplay()) [[likely]] {
-        // Several cVaapiOsds can be alive (a menu over the replay display); destroying a background
-        // one must not blank the plane.
+        // Several OSDs can be alive (a menu over the replay display): destroying a background one must not blank the
+        // plane.
         display->ClearOsdIfActive(fbId);
     }
 }
@@ -281,26 +269,24 @@ auto cVaapiOsdProvider::UpdateOsd(cVaapiOsd &osd) const -> void {
 // === OSD ===
 // ============================================================================
 
-cVaapiOsd::cVaapiOsd(const int posX, const int posY, const uint lvl, const int fd, const int fbWidth,
+cVaapiOsd::cVaapiOsd(const int posX, const int posY, const uint osdLevel, const int fd, const int fbWidth,
                      const int fbHeight, cVaapiOsdProvider *provider)
-    // Not cOsd::Width()/Height(): those are the SetAreas() extent (0 until a skin sets areas).
-    // width_/height_ are the dumb-buffer extent (screen minus OSD origin).
-    : cOsd(posX, posY, lvl), drmFd_(fd), height_(static_cast<uint32_t>(fbHeight)), provider_(provider),
+    // Not cOsd::Width()/Height(), which are the SetAreas() extent: width_/height_ are the dumb buffer's.
+    : cOsd(posX, posY, osdLevel), drmFd_(fd), height_(static_cast<uint32_t>(fbHeight)), provider_(provider),
       providerState_(provider->state_), width_(static_cast<uint32_t>(fbWidth)) {
     const cMutexLock lock(&providerState_->mutex);
     providerState_->activeOsds.push_back(this);
 }
 
 cVaapiOsd::~cVaapiOsd() noexcept {
-    // The whole teardown under the state mutex: no window where this OSD is untracked yet still
-    // touches a provider that ~cVaapiOsdProvider may be freeing.
+    // All under the state mutex: ~cVaapiOsdProvider may be freeing the provider once this OSD is untracked.
     const cMutexLock lock(&providerState_->mutex);
 
     if (auto *provider = provider_.load(std::memory_order_acquire); provider && framebufferId_ != 0) [[likely]] {
         provider->HideOsd(framebufferId_);
 
-        // Strictly hide -> await -> destroy: KMS scans the buffer until the next commit lands,
-        // so freeing it before WaitForOsdHidden() returns lets the kernel read freed memory.
+        // Strictly hide, await, destroy: removing a framebuffer that is still in scanout makes the kernel disable its
+        // plane, and with some drivers the CRTC.
         if (cVaapiDisplay *display = provider->GetDisplay(); display && display->IsInitialized()) {
             display->WaitForOsdHidden(framebufferId_);
         }
@@ -311,26 +297,25 @@ cVaapiOsd::~cVaapiOsd() noexcept {
 }
 
 // ============================================================================
-// === cOsd OVERRIDES ===
+// === cOsd OVERRIDES (public) ===
 // ============================================================================
 
-[[nodiscard]] auto cVaapiOsd::CanHandleAreas(const tArea *areas, const int numAreas) -> eOsdError {
-    return cOsd::CanHandleAreas(areas, numAreas);
+[[nodiscard]] auto cVaapiOsd::CanHandleAreas(const tArea *areas, const int areaCount) -> eOsdError {
+    return cOsd::CanHandleAreas(areas, areaCount);
 }
 
 auto cVaapiOsd::Flush() -> void {
-    // The state mutex spans every pixel write: ReleaseAllOsdResources() (SVDRP DETA thread) unmaps
-    // the buffer and ~cVaapiOsdProvider orphans this OSD, both under it, so pixels_/provider_ stay
-    // valid for the whole flush. Cheap across UpdateOsd(): only other OSD owners and the rare SVDRP
-    // grab/detach contend it, never the display thread.
+    // ReleaseAllOsdResources() unmaps the buffer and ~cVaapiOsdProvider orphans this OSD under the state mutex, so it
+    // spans every pixel write. Only other OSD owners and the rare SVDRP grab or detach contend for it, never the
+    // display thread.
     const cMutexLock bufferLock(&providerState_->mutex);
     const auto *const provider = provider_.load(std::memory_order_acquire);
     if (!provider || !pixels_) [[unlikely]] {
         return;
     }
 
-    // LOCK_PIXMAPS spans the whole RenderPixmaps() loop, as VDR requires (osd.h): a pixmap changed
-    // between calls would be skipped or rendered twice.
+    // VDR requires LOCK_PIXMAPS around the whole RenderPixmaps() loop (osd.h): a pixmap changed between calls would be
+    // skipped or rendered twice.
     bool rendered = false;
     {
         LOCK_PIXMAPS;
@@ -339,8 +324,7 @@ auto cVaapiOsd::Flush() -> void {
             const uint8_t *src = pm->Data();
             const size_t srcStride = static_cast<size_t>(vp.Width()) * 4;
 
-            // Skins place pixmaps partly off-screen (animated slides); clamp to the FB or the
-            // writes overrun mappedSize_.
+            // Skins place pixmaps partly off-screen (animated slides); unclamped, the writes would overrun the mapping.
             const int dstX = std::max(vp.X(), 0);
             const int dstY = std::max(vp.Y(), 0);
             const int dstRight = std::min(vp.X() + vp.Width(), static_cast<int>(width_));
@@ -348,7 +332,6 @@ auto cVaapiOsd::Flush() -> void {
 
             if (dstX < dstRight && dstY < dstBottom) [[likely]] {
                 const size_t copyBytes = static_cast<size_t>(dstRight - dstX) * 4;
-                // Step by stride_, the driver's pitch, which may exceed width_*4 (row padding).
                 uint8_t *dst = pixels_ + (static_cast<size_t>(dstY) * stride_) + (static_cast<size_t>(dstX) * 4);
                 const uint8_t *srcRow =
                     src + (static_cast<size_t>(dstY - vp.Y()) * srcStride) + (static_cast<size_t>(dstX - vp.X()) * 4);
@@ -363,10 +346,9 @@ auto cVaapiOsd::Flush() -> void {
         }
     }
 
-    // Outside LOCK_PIXMAPS: UpdateOsd() takes the display's osdMutex, which the display thread also
-    // takes on every commit, and VDR's global pixmap lock must not wait on that. Only fbId and
-    // geometry go over; KMS scans the dumb buffer directly. An inactive OSD (subtitles under a menu) still
-    // renders into its own buffer but leaves the plane to the active one; SetActive(true) publishes it.
+    // Outside LOCK_PIXMAPS: UpdateOsd() takes the osdMutex the display thread takes on every commit, and VDR's global
+    // pixmap lock must not wait on that. An inactive OSD (subtitles under a menu) only renders; SetActive(true)
+    // publishes it.
     if (rendered || IsTrueColor()) {
         if (rendered && Active()) {
             provider->UpdateOsd(*this);
@@ -374,7 +356,7 @@ auto cVaapiOsd::Flush() -> void {
         return;
     }
 
-    // Indexed-color fallback for legacy 4/8bpp skins: a per-pixel palette lookup, slow but unavoidable.
+    // Legacy 4/8bpp skins: a palette lookup per pixel.
     bool anyDirty = false;
     for (int i = 0; cBitmap *bitmap = GetBitmap(i); ++i) {
         int x1 = 0;
@@ -385,7 +367,7 @@ auto cVaapiOsd::Flush() -> void {
             continue;
         }
 
-        // Bitmap-local (x,y) is FB (bmpX0+x, bmpY0+y); clamp the dirty rect to the mapping.
+        // Clamp the dirty rectangle, in bitmap coordinates, to the mapping.
         const int bmpX0 = bitmap->X0();
         const int bmpY0 = bitmap->Y0();
         const int cx1 = std::max(x1, -bmpX0);
@@ -413,9 +395,13 @@ auto cVaapiOsd::Flush() -> void {
     }
 }
 
+// ============================================================================
+// === cOsd OVERRIDES (protected) ===
+// ============================================================================
+
 auto cVaapiOsd::SetActive(const bool on) -> void {
-    // VDR calls this from whichever thread opens or closes another OSD. Under Flush()'s mutex, a flush
-    // never publishes after the switch, and the owner's thread alone touches the pixmaps.
+    // VDR calls this from whichever thread opens or closes another OSD: the mutex keeps a Flush() from publishing after
+    // the switch, and the pixmaps stay the owner thread's alone.
     const cMutexLock lock(&providerState_->mutex);
     if (on == Active()) {
         return;
@@ -448,25 +434,22 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
         return false;
     }
 
-    // Dumb buffers: CPU-mappable on every KMS driver, no GPU API. Always linear (no tiling or
-    // compression), which suits a buffer the CPU paints.
-    drm_mode_create_dumb createReq{};
-    createReq.width = fbWidth;
-    createReq.height = fbHeight;
-    createReq.bpp = 32;
+    // Dumb buffers are CPU-mappable on every KMS driver without a GPU API, and always linear, which suits CPU painting.
+    drm_mode_create_dumb createRequest{};
+    createRequest.width = fbWidth;
+    createRequest.height = fbHeight;
+    createRequest.bpp = 32;
 
-    if (drmIoctl(drmFd_, DRM_IOCTL_MODE_CREATE_DUMB, &createReq) < 0) [[unlikely]] {
+    if (drmIoctl(drmFd_, DRM_IOCTL_MODE_CREATE_DUMB, &createRequest) < 0) [[unlikely]] {
         esyslog("vaapivideo/osd: DRM_IOCTL_MODE_CREATE_DUMB failed: %s", std::strerror(errno));
         return false;
     }
 
-    gemHandle_ = createReq.handle;
-    // The driver's pitch verbatim: fbWidth*4 misses hardware row padding.
-    stride_ = createReq.pitch;
-    mappedSize_ = createReq.size;
+    gemHandle_ = createRequest.handle;
+    stride_ = createRequest.pitch;
+    mappedSize_ = createRequest.size;
 
-    // Every Flush()/CompositeOntoRgb24() bound rests on pitch >= width*4 and size >= pitch*height;
-    // the kernel guarantees both, but check once rather than trust a buggy driver.
+    // Every bound in Flush() and CompositeOntoRgb24() rests on these, so a buggy driver must not break them.
     if (stride_ < static_cast<size_t>(fbWidth) * 4U || mappedSize_ < static_cast<size_t>(stride_) * fbHeight)
         [[unlikely]] {
         esyslog("vaapivideo/osd: implausible dumb-buffer geometry -- stride=%u size=%zu for %ux%u", stride_,
@@ -475,7 +458,6 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
         return false;
     }
 
-    // ARGB8888 is single-plane: only handles[0] is set.
     const std::array<uint32_t, 4> handles{gemHandle_, 0, 0, 0};
     const std::array<uint32_t, 4> pitches{stride_, 0, 0, 0};
     const std::array<uint32_t, 4> offsets{};
@@ -487,18 +469,18 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
         return false;
     }
 
-    drm_mode_map_dumb mapReq{};
-    mapReq.handle = gemHandle_;
+    drm_mode_map_dumb mapRequest{};
+    mapRequest.handle = gemHandle_;
 
-    if (drmIoctl(drmFd_, DRM_IOCTL_MODE_MAP_DUMB, &mapReq) < 0) [[unlikely]] {
+    if (drmIoctl(drmFd_, DRM_IOCTL_MODE_MAP_DUMB, &mapRequest) < 0) [[unlikely]] {
         esyslog("vaapivideo/osd: DRM_IOCTL_MODE_MAP_DUMB failed: %s", std::strerror(errno));
         DestroyDumbBuffer();
         return false;
     }
 
-    // PROT_READ too: CompositeOntoRgb24() reads the pixels back for screen grabs.
+    // CompositeOntoRgb24() reads the pixels back, hence PROT_READ.
     pixels_ = static_cast<uint8_t *>(
-        mmap(nullptr, mappedSize_, PROT_READ | PROT_WRITE, MAP_SHARED, drmFd_, static_cast<off_t>(mapReq.offset)));
+        mmap(nullptr, mappedSize_, PROT_READ | PROT_WRITE, MAP_SHARED, drmFd_, static_cast<off_t>(mapRequest.offset)));
 
     if (pixels_ == MAP_FAILED) [[unlikely]] {
         esyslog("vaapivideo/osd: mmap of the dumb buffer failed: %s", std::strerror(errno));
@@ -507,15 +489,14 @@ auto cVaapiOsd::SetActive(const bool on) -> void {
         return false;
     }
 
-    // Zero = fully transparent ARGB; the dumb-buffer API does not promise zeroed memory.
+    // Zero is fully transparent; the dumb-buffer API does not promise zeroed memory.
     std::memset(pixels_, 0, mappedSize_);
     return true;
 }
 
 auto cVaapiOsd::DestroyDumbBuffer() -> void {
-    // Reverse allocation order. drmModeRmFB MUST precede destroy_dumb: the kernel WARN_ON()s if the
-    // GEM handle still has an FB attached. Each step zeroes its handle, so a second call
-    // (ReleaseAllOsdResources(), then ~cVaapiOsd) is a no-op.
+    // Reverse allocation order. Each step zeroes its handle, so a second call (ReleaseAllOsdResources(), then
+    // ~cVaapiOsd) is a no-op.
     if (pixels_) [[likely]] {
         munmap(pixels_, mappedSize_);
         pixels_ = nullptr;
@@ -527,9 +508,9 @@ auto cVaapiOsd::DestroyDumbBuffer() -> void {
             framebufferId_ = 0;
         }
         if (gemHandle_ != 0) {
-            drm_mode_destroy_dumb destroyReq{};
-            destroyReq.handle = gemHandle_;
-            (void)drmIoctl(drmFd_, DRM_IOCTL_MODE_DESTROY_DUMB, &destroyReq);
+            drm_mode_destroy_dumb destroyRequest{};
+            destroyRequest.handle = gemHandle_;
+            (void)drmIoctl(drmFd_, DRM_IOCTL_MODE_DESTROY_DUMB, &destroyRequest);
             gemHandle_ = 0;
         }
     }

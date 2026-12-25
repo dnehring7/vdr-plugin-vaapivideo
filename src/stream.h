@@ -2,12 +2,10 @@
 // Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file stream.h
- * @brief Shared stream data model: codec detection, SPS probe, backend-selection
- *        tables, and the IMediaSource seam for the mediaplayer.
+ * @brief Elementary stream data model: codec detection, SPS probe, backend selection tables and IMediaSource.
  *
- * Single home for "what is this elementary stream?": the VDR PES path and the
- * libavformat mediaplayer both fill VideoStreamInfo / AudioStreamInfo. Not here:
- * PES container framing (pes.h), DRM/VA-API details (display.h, decoder.h).
+ * The VDR PES path and the libavformat mediaplayer both fill VideoStreamInfo and AudioStreamInfo. PES framing is in
+ * pes.h.
  */
 
 #ifndef VDR_VAAPIVIDEO_STREAM_H
@@ -16,6 +14,7 @@
 #include "caps.h"
 #include "common.h"
 
+// C++ Standard Library
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -25,55 +24,50 @@
 // === STREAM DATA MODEL ===
 // ============================================================================
 
-/// Audio elementary stream descriptor. Designated-initializer call sites (audio.cpp) depend on the
-/// field order.
+/// Audio elementary stream descriptor; designated initializers depend on the field order.
 struct AudioStreamInfo {
-    // Container framing, read only by decoders without in-band configuration (raw PCM, WMA, ADPCM, APE); 0 =
-    // unknown, as on the PES path.
+    // Container framing for decoders without in-band configuration (raw PCM, WMA, ADPCM, APE); 0 = unknown, as on the
+    // PES path.
     int64_t bitRate{0};                  ///< Container bit rate (WMA sizes its frames by it)
     int bitsPerCodedSample{0};           ///< Bits per coded sample (APE, ADPCM)
     int blockAlign{0};                   ///< Bytes per coded block (WMA, ADPCM)
     uint64_t channelMask{0};             ///< Container's native speaker mask; 0 = unknown
     int channels{0};                     ///< Source channel count: the input layout of such a decoder, else a hint
     AVCodecID codecId{AV_CODEC_ID_NONE}; ///< FFmpeg codec identifier
-    const uint8_t *extradata{nullptr};   ///< Non-owning; caller owns the buffer lifetime
+    const uint8_t *extradata{nullptr};   ///< Borrowed from the caller
     int extradataSize{0};                ///< Byte length of @c extradata
-    int profile{AV_PROFILE_UNKNOWN};     ///< Container's codec profile (the DTS-HD flavor); unknown on the PES path
-    int sampleRate{0};                   ///< Audio sample rate in Hz
+    int profile{AV_PROFILE_UNKNOWN};     ///< Container's codec profile (tells DTS-HD); unknown on the PES path
+    int sampleRate{0};                   ///< Sample rate in Hz
 };
 
-/// Luma bit depth from the SPS or the container. Selects the decode backend (HEVC Main 10
-/// versus Main), not the output format: filter.cpp emits P010 only for HDR passthrough and
-/// downconverts 10-bit SDR to NV12.
+/// Luma bit depth from the SPS or the container. It selects the decode backend (HEVC Main 10 or Main), not the output
+/// format.
 enum class BitDepth : uint8_t {
-    k8 = 0,
-    k10 = 1,
+    k8 = 0,  ///< 8 bit
+    k10 = 1, ///< 10 bit
 };
 
-/// Video elementary stream descriptor: everything the decoder needs to select a
-/// backend and configure the filter chain. Filled by ProbeVideoSps() (PES path) or
-/// from AVCodecParameters (mediaplayer). Numeric fields default to unknown/unspecified;
-/// hasSps tells a partial guess from authoritative values. Chroma subsampling is tracked
-/// only where it picks the backend: the VA-API pipeline is 4:2:0 only.
+/// Video elementary stream descriptor, filled by ProbeVideoSps() (PES path) or from AVCodecParameters (mediaplayer).
+/// Chroma subsampling is tracked only where it picks the backend, as the VA-API pipeline is 4:2:0 only.
 struct VideoStreamInfo {
     // --- Codec and coded format ---
-    BitDepth bitDepth{BitDepth::k8};     ///< Luma bit-depth (drives backend selection)
+    BitDepth bitDepth{BitDepth::k8};     ///< Luma bit depth
     AVCodecID codecId{AV_CODEC_ID_NONE}; ///< FFmpeg codec id
     int codedHeight{0};                  ///< Coded picture height (luma samples)
     int codedWidth{0};                   ///< Coded picture width (luma samples)
-    const uint8_t *extradata{nullptr};   ///< Non-owning init data (SPS/PPS/VPS concat); nullptr on PES path
+    const uint8_t *extradata{nullptr};   ///< Borrowed SPS/PPS/VPS; nullptr on the PES path
     int extradataSize{0};                ///< Byte length of @c extradata
-    bool hasSps{false};              ///< True iff authoritative: in-band parameter set parsed, or container-supplied
-    int level{0};                    ///< Codec level (level_idc or general_level_idc)
-    bool mpeg2Chroma422{false};      ///< MPEG-2 with 4:2:2 chroma (422 or High profile): software decode only
-    int profile{AV_PROFILE_UNKNOWN}; ///< Codec profile, such as AV_PROFILE_HEVC_MAIN_10
+    bool hasSps{false};                  ///< Values come from a parameter set or the container; false = a guess
+    int level{0};                        ///< Codec level (level_idc or general_level_idc)
+    bool mpeg2Chroma422{false};          ///< MPEG-2 with 4:2:2 chroma (422 or High profile): software decode only
+    int profile{AV_PROFILE_UNKNOWN};     ///< Codec profile, such as AV_PROFILE_HEVC_MAIN_10
 
     // --- Frame rate, scan and 3D ---
-    int fpsDen{1};                      ///< Container-reported frame-rate denominator; 0 means unknown
-    int fpsNum{0};                      ///< Container-reported frame-rate numerator; 0 means unknown
-    bool hasStreamInterlaceInfo{false}; ///< True iff streamInterlaced came from bitstream/container metadata
-    uint32_t stereo3d{0};               ///< DRM_MODE_FLAG_3D_* layout the container declares; 0 = 2D
-    bool streamInterlaced{false};       ///< Positive sequence/container hint; forces deinterlace at graph build
+    int fpsDen{1};                ///< Container frame rate denominator; 0 = unknown
+    int fpsNum{0};                ///< Container frame rate numerator; 0 = unknown
+    bool hasInterlaceInfo{false}; ///< True iff streamInterlaced comes from the bitstream or container
+    uint32_t stereo3d{0};         ///< DRM_MODE_FLAG_3D_* layout the container declares; 0 = 2D
+    bool streamInterlaced{false}; ///< Interlaced according to the sequence or container; forces deinterlacing
 
     // --- VUI color ---
     AVColorSpace colorSpace{AVCOL_SPC_UNSPECIFIED};                ///< VUI matrix coefficients
@@ -82,30 +76,27 @@ struct VideoStreamInfo {
     AVColorTransferCharacteristic transfer{AVCOL_TRC_UNSPECIFIED}; ///< VUI transfer function
 
     // --- HDR ---
-    // Container HDR static metadata (codecpar coded_side_data); VP9/AV1 carry it here, not in the
-    // bitstream, so the HDR_OUTPUT_METADATA blob gets real luminance instead of zeros.
-    AVContentLightMetadata contentLight{};         ///< MaxCLL / MaxFALL
-    bool hasContentLight{false};                   ///< contentLight is valid
-    bool hasMasteringDisplay{false};               ///< masteringDisplay is valid
-    AVMasteringDisplayMetadata masteringDisplay{}; ///< Display primaries + luminance
+    // Container HDR static metadata: VP9 and AV1 carry it here, not in the bitstream, and without it
+    // HDR_OUTPUT_METADATA would get zeros.
+    AVContentLightMetadata contentLight{};  ///< MaxCLL / MaxFALL
+    bool hasContentLight{false};            ///< contentLight is valid
+    bool hasMastering{false};               ///< mastering is valid
+    AVMasteringDisplayMetadata mastering{}; ///< Display primaries + luminance
 };
 
 // ============================================================================
 // === BACKEND SELECTION TABLES ===
 // ============================================================================
 
-/// One row in the backend selection table: (codec, profile, bit depth) -> GpuCaps flag.
-/// profile == AV_PROFILE_UNKNOWN matches any profile. The first matching row in
-/// STREAM_VIDEO_BACKEND_TABLE wins, so rows go most-specific first. Adding a codec: a
-/// GpuCaps flag, a row here and a case in ProbeGpuCaps().
+/// One row of STREAM_VIDEO_BACKEND_TABLE. A new codec needs a GpuCaps flag, a row and a case in ProbeGpuCaps().
 struct VideoBackendCap {
-    AVCodecID codecId;   ///< Codec this row answers for
-    int profile;         ///< AV_PROFILE_UNKNOWN = match-all
-    BitDepth bitDepth;   ///< Bit depth this row answers for (8-bit and 10-bit are probed separately)
-    bool GpuCaps::*flag; ///< Member of GpuCaps that ProbeGpuCaps() sets when the driver advertises this combination
+    AVCodecID codecId;   ///< Codec to match
+    int profile;         ///< Profile to match; AV_PROFILE_UNKNOWN = any
+    BitDepth bitDepth;   ///< Bit depth to match
+    bool GpuCaps::*flag; ///< Set by ProbeGpuCaps() when the driver offers this combination
 };
 
-/// Codec/profile/depth -> GpuCaps flag lookup, most-specific row first (see VideoBackendCap).
+/// GpuCaps flag per codec, profile and bit depth: the first matching row wins, so the most specific go first.
 inline constexpr std::array<VideoBackendCap, 11> STREAM_VIDEO_BACKEND_TABLE{{
     {.codecId = AV_CODEC_ID_MPEG2VIDEO,
      .profile = AV_PROFILE_UNKNOWN,
@@ -138,16 +129,15 @@ inline constexpr std::array<VideoBackendCap, 11> STREAM_VIDEO_BACKEND_TABLE{{
     {.codecId = AV_CODEC_ID_VVC, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwVvc},
 }};
 
-// A null flag makes SelectVideoBackendCap() return nullptr for that row's queries: silent software decode.
+// A null flag would silently select software decode.
 static_assert(std::ranges::all_of(STREAM_VIDEO_BACKEND_TABLE,
                                   [](const VideoBackendCap &c) constexpr noexcept -> bool {
                                       return c.flag != nullptr;
                                   }),
               "STREAM_VIDEO_BACKEND_TABLE has a row with a null GpuCaps flag pointer");
 
-/// Codecs this passthrough path can IEC61937-wrap (AC-4 and MPEG-H once FFmpeg's spdif muxer does). DTS covers
-/// DTS-HD, which FFmpeg tells apart only by profile. Sink availability (ELD check) is separate; use
-/// AudioSinkCaps::Supports (caps.h).
+/// Codecs with an IEC61937 wrapper (AC-4 and MPEG-H once FFmpeg's spdif muxer has one). DTS covers DTS-HD, which FFmpeg
+/// tells apart only by profile. AudioSinkCaps::Supports() tells what the sink takes.
 inline constexpr std::array<AVCodecID, 6> STREAM_AUDIO_PASSTHROUGH_TABLE{{
     AV_CODEC_ID_AC3,
     AV_CODEC_ID_EAC3,
@@ -157,78 +147,70 @@ inline constexpr std::array<AVCodecID, 6> STREAM_AUDIO_PASSTHROUGH_TABLE{{
     AV_CODEC_ID_MPEGH_3D_AUDIO,
 }};
 
-/// True iff @p codec has an IEC61937 wrapper (table lookup only; no sink ELD check).
+/// True iff @p codec is in STREAM_AUDIO_PASSTHROUGH_TABLE; the sink is not asked.
 [[nodiscard]] auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool;
 
-/// Look up the GpuCaps member-pointer that gates hardware decode for @p info.
-/// Dereference with caps.*(result). Returns nullptr if no table row matches.
+/// The GpuCaps member that gates hardware decode of @p info, read as caps.*(result); nullptr = software decode.
 [[nodiscard]] auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::*;
 
 // ============================================================================
 // === CODEC DETECTION ===
 // ============================================================================
 
-/// DetectAudioCodec() verdict. `chained` marks the strongest corroboration (two complete frame
-/// headers linked by an exact frame-length step, so two real audio frames) versus single-frame
-/// evidence (exact payload fill, Dolby head-span, lone DTS/TrueHD sync). Only `chained` is strong
-/// enough for cVaapiDevice::PlayAudio's one-payload fresh-stream confirm; anything weaker needs 2-of-2.
+/// DetectAudioCodec() verdict. Only a `chained` one lets cVaapiDevice::PlayAudio() confirm a fresh stream from one
+/// payload; single-frame evidence (exact payload fill, Dolby head-span, lone DTS/TrueHD sync) needs two payloads.
 struct AudioDetection {
-    bool chained{false};                 ///< True iff two chained frame headers corroborated codecId
-    AVCodecID codecId{AV_CODEC_ID_NONE}; ///< Detected codec; AV_CODEC_ID_NONE = nothing corroborated
-    int sampleRate{48000};               ///< Stream rate: 48 kHz unless a TrueHD major sync names its own
+    bool chained{false};                 ///< Two frame headers lie exactly one frame length apart
+    AVCodecID codecId{AV_CODEC_ID_NONE}; ///< AV_CODEC_ID_NONE = nothing corroborated
+    int sampleRate{48000};               ///< 48 kHz unless a TrueHD major sync names its own
 };
 
-/// Identify an audio codec from ES bytes (AC-3/E-AC-3/AAC/AAC-LATM/DTS/MP2 Layer II/
-/// TrueHD). Linear sync-word scan; a short-sync hit counts only when its declared frame
-/// length is corroborated (a valid chained header one frame ahead, an exact payload fill
-/// from offset 0, or, Dolby only, a head frame spanning past the payload): a lone short
-/// sync inside compressed payload is noise. codecId == AV_CODEC_ID_NONE means "wait for
-/// the next payload".
+/// Identify the audio codec of ES bytes (AC-3, E-AC-3, AAC, AAC-LATM, DTS, MP2, TrueHD). A short sync word counts only
+/// when its frame length is corroborated, as compressed payload is full of them. AV_CODEC_ID_NONE means to wait for the
+/// next payload.
 [[nodiscard]] auto DetectAudioCodec(std::span<const uint8_t> data) noexcept -> AudioDetection;
 
-/// Identify a video codec from ES bytes (HEVC/H.264/MPEG-2). Weighted multi-codec
-/// Annex-B scan with cross-codec phantom-hit invalidation. Returns AV_CODEC_ID_NONE
-/// when evidence is insufficient.
+/// Identify the video codec of ES bytes (HEVC, H.264, MPEG-2) by their start codes; AV_CODEC_ID_NONE when the evidence
+/// is insufficient.
 [[nodiscard]] auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID;
 
 // ============================================================================
 // === SPS PEEK ===
 // ============================================================================
 
-/// Minimal in-band parameter-set peek. Per-codec coverage:
-///   H.264  (NAL type 7):  profile / level / bit-depth
-///   HEVC   (NAL type 33): profile / level / bit-depth / coded size
-///   MPEG-2 (start 0xB3 + sequence_extension 0xB5): coded size + progressive_sequence
-/// VUI color metadata is not parsed, nor are other codecs (the mediaplayer takes their
-/// profile/bit depth from AVCodecParameters). Returns hasSps=false on error or an
-/// unsupported codec; callers wait for an access unit with parameter sets rather than
-/// committing to an 8-bit guess.
+/// Minimal in-band parameter set peek:
+///   H.264  (NAL type 7):  profile / level / bit depth
+///   HEVC   (NAL type 33): profile / level / bit depth / coded size
+///   MPEG-2 (sequence_header + sequence_extension): coded size / progressive_sequence / 4:2:2 chroma
+/// VUI color is not parsed. On an error or another codec hasSps stays false; callers then wait for an access unit with
+/// parameter sets instead of guessing 8 bit.
 [[nodiscard]] auto ProbeVideoSps(AVCodecID codec, std::span<const uint8_t> accessUnit) noexcept -> VideoStreamInfo;
 
 // ============================================================================
 // === MEDIAPLAYER SEAM ===
 // ============================================================================
 
-/// Which tracked elementary stream a packet from IMediaSource::ReadPacket belongs to. Returned
-/// out-of-band because AVPacket::stream_index is implementation-internal.
-enum class MediaPacketStream : uint8_t { Video, Audio, Subtitle };
+/// Kind of a packet from IMediaSource::ReadPacket(), as AVPacket::stream_index is private to the implementation.
+enum class MediaPacketStream : uint8_t {
+    Video,   ///< The video stream
+    Audio,   ///< The selected audio track
+    Subtitle ///< The selected subtitle track
+};
 
-/// Abstract input source for the decoder pipeline, implemented over libavformat by the
-/// mediaplayer. The PES path (device.cpp) bypasses it and pushes raw bytes into
-/// cVaapiDecoder::EnqueueData / cAudioProcessor::EnqueueData.
+/// Input source of the decoder pipeline, implemented over libavformat by the mediaplayer; the PES path (device.cpp)
+/// bypasses it.
 ///
 /// Contract:
-///  - One cursor, demux order, routed by ReadPacket()'s @p stream out-arg. Per-stream reads
-///    would need side queues that drop packets when one stream runs ahead (audible/visible gaps).
-///  - AVPacket::pts is in the 90 kHz VDR domain, already rebased from the source timebase.
-///  - AVPacket buffers are owned by the packet; the consumer calls av_packet_unref.
-///  - Callers serialize access; implementations need not be thread-safe.
+///  - One cursor in demux order: per-stream reads would need side queues that drop packets when one stream runs ahead.
+///  - AVPacket::pts is already rebased to VDR's 90 kHz.
+///  - The consumer calls av_packet_unref().
+///  - Callers serialize access.
 class IMediaSource {
   public:
-    IMediaSource() = default;                   ///< Interface: no state.
-    virtual ~IMediaSource() noexcept = default; ///< Virtual: callers delete through the interface.
+    IMediaSource() = default;                   ///< Interface: no state
+    virtual ~IMediaSource() noexcept = default; ///< Virtual: callers delete through the interface
     ///@{
-    IMediaSource(const IMediaSource &) = delete; ///< Implementations own I/O state: no copies, no moves.
+    IMediaSource(const IMediaSource &) = delete; ///< Implementations own I/O state: no copies, no moves
     IMediaSource(IMediaSource &&) noexcept = delete;
     auto operator=(const IMediaSource &) -> IMediaSource & = delete;
     auto operator=(IMediaSource &&) noexcept -> IMediaSource & = delete;
@@ -237,20 +219,18 @@ class IMediaSource {
     // ========================================================================
     // === PACKET INPUT ===
     // ========================================================================
-    /// Pull one tracked packet in demux order. Returns 0 on success (@p stream names its
-    /// kind), AVERROR(EAGAIN) when none is ready yet (network sources, an interrupted read),
-    /// AVERROR_EOF at end of input, or AVERROR_EXIT when stopped. @p out must be blank on entry
-    /// (av_read_frame's own precondition) and stays blank on any other return. Untracked
-    /// streams (data, unselected audio and subtitle tracks) are skipped.
+    /// Pull the next tracked packet: 0 with its kind in @p stream, AVERROR(EAGAIN) when none is ready yet (network
+    /// source, interrupted read), AVERROR_EOF at the end of input, AVERROR_EXIT when stopped. @p out must be blank on
+    /// entry, as for av_read_frame(), and stays blank on an error. Untracked streams are skipped.
     [[nodiscard]] virtual auto ReadPacket(AVPacket *out, MediaPacketStream &stream) -> int = 0;
 
     // ========================================================================
-    // === STREAM DESCRIPTORS ===
+    // === STREAM INFO ===
     // ========================================================================
-    /// Audio stream descriptor. Valid after the implementation's Open(); an audio track switch replaces it.
+    /// Audio stream descriptor, valid after the implementation's Open(); an audio track switch replaces it.
     [[nodiscard]] virtual auto GetAudioInfo() const noexcept -> const AudioStreamInfo & = 0;
 
-    /// Video stream descriptor. Stable after the implementation's Open(); undefined before.
+    /// Video stream descriptor, valid and stable after the implementation's Open().
     [[nodiscard]] virtual auto GetVideoInfo() const noexcept -> const VideoStreamInfo & = 0;
 };
 

@@ -10,25 +10,24 @@ INPUT                  = README.md AVSYNC.md vaapivideo.cpp vaapivideo-probe.cpp
 RECURSIVE              = YES
 USE_MDFILE_AS_MAINPAGE = README.md
 
-# The .md files are read on GitHub too, so their [text](#heading) links must keep working there:
-# generate GitHub-style heading anchors instead of Doxygen's own, rather than littering the
-# headings with {#label} markers that GitHub would render verbatim.
+# The .md files are read on GitHub too: its heading anchors keep their [text](#heading) links
+# working in both, and {#label} markers would show up there verbatim.
 MARKDOWN_ID_STYLE      = GITHUB
 
-# EXTRACT_ALL would publish undocumented entities silently AND disable WARN_IF_UNDOCUMENTED, so a
-# missing brief would never be noticed. Off, every entity is documented, and the next one that is not
-# fails the build.
+# EXTRACT_ALL would publish undocumented entities silently AND disable WARN_IF_UNDOCUMENTED. Off, an
+# undocumented entity fails the build.
 EXTRACT_ALL            = NO
 WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_UNDOC_ENUM_VAL = YES
 EXTRACT_PRIVATE        = YES
 EXTRACT_STATIC         = YES
-# Anonymous namespaces hold most of the implementation; without this setting their undocumented
-# members would pass WARN_IF_UNDOCUMENTED silently.
+# Anonymous namespaces hold most of the implementation; without this their undocumented members
+# would pass silently.
 EXTRACT_ANON_NSPACES   = YES
-# A ///@{ ... ///@} group shares its first member's comment (rows of parallel members need just one).
+# A ///@{ ... ///@} group shares the comment above it; inside, its first sentence is no brief.
 DISTRIBUTE_GROUP_DOC   = YES
-# A multi-line /// block has no brief otherwise, leaving its summary-table row blank (about 700 of
-# them). The first sentence becomes the brief, so it must not contain "e.g. ", "i.e. " or "cf. ".
+# The first sentence of a /// block becomes its brief, or its summary-table row stays blank. It must
+# not contain "e.g. ", "i.e. " or "cf. ", which would end it.
 JAVADOC_AUTOBRIEF      = YES
 
 # @R appears in "-r WxH@R" in README.md -- not a Doxygen command
@@ -37,7 +36,7 @@ ALIASES                = "R=R"
 GENERATE_LATEX         = NO
 SHOW_INCLUDE_FILES     = NO
 
-# Progress chatter off so `make docs` shows warnings and nothing else, and a warning fails the
-# target -- same contract as the -Werror build. Docs are still written; the exit code is the signal.
+# `make docs` shows warnings only, and one fails the target, as -Werror does. The docs are still
+# written; the exit code is the signal.
 QUIET                  = YES
 WARN_AS_ERROR          = FAIL_ON_WARNINGS

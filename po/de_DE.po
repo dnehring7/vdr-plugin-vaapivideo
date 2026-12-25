@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.12.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-21 23:12+0100\n"
+"POT-Creation-Date: 2026-12-24 23:42+0100\n"
 "PO-Revision-Date: 2026-12-24 15:12+0100\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: German <vdr@linuxtv.org>\n"
@@ -21,6 +21,9 @@ msgstr "Status"
 
 msgid "VAAPI Video"
 msgstr "VAAPI Video"
+
+msgid "Invalid Hyperion server"
+msgstr "Ungültiger Hyperion-Server"
 
 msgid "Audio"
 msgstr "Audio"
@@ -116,9 +119,6 @@ msgstr "Bild beim Kanalwechsel schwarz schalten"
 msgid "Quick action"
 msgstr "Schnellaktion"
 
-msgid "Invalid Hyperion server"
-msgstr "Ungültiger Hyperion-Server"
-
 msgid "Off"
 msgstr "Aus"
 
@@ -192,15 +192,15 @@ msgstr "Untertitel"
 msgid "File info"
 msgstr "Dateiinfo"
 
+msgid "Playback aborted"
+msgstr "Wiedergabe abgebrochen"
+
 msgid "Cannot start playback"
 msgstr "Wiedergabe kann nicht gestartet werden"
 
 #, c-format
 msgid "Delete failed: %s"
 msgstr "Löschen fehlgeschlagen: %s"
-
-msgid "Empty or unreadable playlist"
-msgstr "Wiedergabeliste leer oder nicht lesbar"
 
 msgid "Position"
 msgstr "Position"
@@ -285,18 +285,6 @@ msgstr "Software: bilinear (schnell)"
 msgid "unlimited"
 msgstr "unbegrenzt"
 
-msgid "zoom"
-msgstr "Zoom"
-
-msgid "mediaplayer"
-msgstr "Mediaplayer"
-
-msgid "audio passthrough"
-msgstr "Audio-Passthrough"
-
-msgid "ambient light"
-msgstr "Umgebungslicht"
-
 msgid "inactive"
 msgstr "inaktiv"
 
@@ -314,3 +302,15 @@ msgstr "zeigt ein Testbild"
 
 msgid "error"
 msgstr "Fehler"
+
+msgid "zoom"
+msgstr "Zoom"
+
+msgid "mediaplayer"
+msgstr "Mediaplayer"
+
+msgid "audio passthrough"
+msgstr "Audio-Passthrough"
+
+msgid "ambient light"
+msgstr "Umgebungslicht"

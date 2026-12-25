@@ -2,15 +2,10 @@
 // Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file config.cpp
- * @brief DisplayConfig and VaapiConfig: resolution parsing and setup.conf load/store.
+ * @brief Resolution parsing and setup.conf load/store.
  */
 
 #include "config.h"
-
-// POSIX
-#include <arpa/inet.h>
-#include <strings.h>
-#include <sys/socket.h>
 
 // C++ Standard Library
 #include <array>
@@ -27,6 +22,11 @@
 #include <utility>
 #include <vector>
 
+// POSIX
+#include <arpa/inet.h>
+#include <strings.h>
+#include <sys/socket.h>
+
 // VDR
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wvariadic-macros"
@@ -40,9 +40,8 @@
 
 namespace {
 
-// The audio latency bounds live in config.h: the setup menu shares them.
-constexpr uint32_t CONFIG_VIDEO_HEIGHT_MAX = 2160U; ///< 4K UHD ceiling for ParseResolution() (px)
-constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for ParseResolution() (px)
+constexpr uint32_t CONFIG_VIDEO_HEIGHT_MAX = 2160U; ///< Largest height ParseResolution() accepts (px)
+constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< Largest width ParseResolution() accepts (px)
 
 } // namespace
 
@@ -57,50 +56,49 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
     return static_cast<double>(outputWidth) / static_cast<double>(outputHeight);
 }
 
-[[nodiscard]] auto DisplayConfig::ParseResolution(const char *resolutionStr) -> bool {
-    if (!resolutionStr || resolutionStr[0] == '\0') [[unlikely]] {
+[[nodiscard]] auto DisplayConfig::ParseResolution(const char *resolutionString) -> bool {
+    if (!resolutionString || resolutionString[0] == '\0') [[unlikely]] {
         esyslog("vaapivideo/config: empty resolution string");
         return false;
     }
 
-    // Strict WIDTHxHEIGHT@RATE, such as "1920x1080@50": no optional fields, no whitespace.
-    const char *widthStart = resolutionStr;
+    // Strict: no optional fields, no whitespace.
+    const char *widthStart = resolutionString;
     const char *xPos = std::strchr(widthStart, 'x');
     if (!xPos) [[unlikely]] {
-        esyslog("vaapivideo/config: invalid resolution format '%s' (missing 'x')", resolutionStr);
+        esyslog("vaapivideo/config: invalid resolution format '%s' (missing 'x')", resolutionString);
         return false;
     }
 
     const char *heightStart = xPos + 1;
     const char *atPos = std::strchr(heightStart, '@');
     if (!atPos) [[unlikely]] {
-        esyslog("vaapivideo/config: invalid resolution format '%s' (missing '@')", resolutionStr);
+        esyslog("vaapivideo/config: invalid resolution format '%s' (missing '@')", resolutionString);
         return false;
     }
 
     const char *rateStart = atPos + 1;
     const char *rateEnd = rateStart + std::strlen(rateStart);
 
-    // For each field, require std::from_chars to consume *exactly* up to the delimiter:
-    // ec == errc{} alone would accept "1920abc" by stopping at 'a'.
+    // std::from_chars must end exactly at the delimiter: its error code alone would accept "1920abc".
     uint32_t width{};
-    auto [ptrW, ecW] = std::from_chars(widthStart, xPos, width);
-    if (ecW != std::errc{} || ptrW != xPos) [[unlikely]] {
-        esyslog("vaapivideo/config: invalid width in '%s'", resolutionStr);
+    auto [widthStop, widthError] = std::from_chars(widthStart, xPos, width);
+    if (widthError != std::errc{} || widthStop != xPos) [[unlikely]] {
+        esyslog("vaapivideo/config: invalid width in '%s'", resolutionString);
         return false;
     }
 
     uint32_t height{};
-    auto [ptrH, ecH] = std::from_chars(heightStart, atPos, height);
-    if (ecH != std::errc{} || ptrH != atPos) [[unlikely]] {
-        esyslog("vaapivideo/config: invalid height in '%s'", resolutionStr);
+    auto [heightStop, heightError] = std::from_chars(heightStart, atPos, height);
+    if (heightError != std::errc{} || heightStop != atPos) [[unlikely]] {
+        esyslog("vaapivideo/config: invalid height in '%s'", resolutionString);
         return false;
     }
 
     uint32_t rate{};
-    auto [ptrR, ecR] = std::from_chars(rateStart, rateEnd, rate);
-    if (ecR != std::errc{} || ptrR != rateEnd) [[unlikely]] {
-        esyslog("vaapivideo/config: invalid refresh rate in '%s'", resolutionStr);
+    auto [rateStop, rateError] = std::from_chars(rateStart, rateEnd, rate);
+    if (rateError != std::errc{} || rateStop != rateEnd) [[unlikely]] {
+        esyslog("vaapivideo/config: invalid refresh rate in '%s'", resolutionString);
         return false;
     }
 
@@ -129,7 +127,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
 }
 
 // ============================================================================
-// === HYPERION ===
+// === AMBIENT LIGHT ===
 // ============================================================================
 
 [[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string {
@@ -145,7 +143,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
 }
 
 [[nodiscard]] auto ParseHyperionServer(std::string_view server) -> std::optional<HyperionServerAddress> {
-    // Host names as resolvers take them; "_" for local names that break the DNS rule. Also a scope's interface name.
+    // The "_" is for local names that break the DNS rule; the set also covers a scope's interface name.
     constexpr std::string_view kNameChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
     if (server.empty() || server.size() >= CONFIG_HYPERION_SERVER_CAPACITY) {
         return std::nullopt;
@@ -164,7 +162,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
         }
         ipv6 = true;
     } else if (const size_t colon = server.find(':'); colon != std::string_view::npos) {
-        // One colon separates the port; more make a bare IPv6 address, which takes the default port.
+        // Several colons make a bare IPv6 address, which takes the default port.
         ipv6 = server.rfind(':') != colon;
         if (!ipv6) {
             address.host = server.substr(0, colon);
@@ -183,7 +181,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
                    ? std::optional{address}
                    : std::nullopt;
     }
-    // An IPv6 literal, with an optional "%interface" scope (fe80::1%eth0).
+    // The literal may carry a "%interface" scope (fe80::1%eth0), which inet_pton() refuses.
     const size_t scope = address.host.find('%');
     if (scope != std::string_view::npos &&
         (scope + 1 == address.host.size() ||
@@ -201,8 +199,8 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< 4K UHD ceiling for Pars
 
 namespace {
 
-/// VDR's compactspace() (cSetupLine::Parse) trims a value and folds whitespace runs, and a line break ends it: so
-/// `'%'`, control bytes and every space but a lone inner one go out as `%XX`.
+/// VDR's cSetupLine::Parse() trims a value, folds whitespace runs and ends at a line break: so `'%'`, control bytes and
+/// every space but a lone inner one go out as `%XX`.
 [[nodiscard]] auto EscapeBookmarkUri(std::string_view uri) -> std::string {
     std::string out;
     out.reserve(uri.size());
@@ -221,8 +219,8 @@ namespace {
 
 } // namespace
 
-[[nodiscard]] auto FormatBookmarkValue(const MediaBookmark &bm) -> std::string {
-    return std::format("{} {}", bm.positionMs, EscapeBookmarkUri(bm.uri));
+[[nodiscard]] auto FormatBookmarkValue(const MediaBookmark &bookmark) -> std::string {
+    return std::format("{} {}", bookmark.positionMs, EscapeBookmarkUri(bookmark.uri));
 }
 
 // ============================================================================
@@ -230,8 +228,7 @@ namespace {
 // ============================================================================
 
 [[nodiscard]] auto VaapiConfig::BuildSummary() const -> std::string {
-    const std::vector<MediaBookmark> marks = ReadBookmarks(); // locked: a teardown thread may be writing them
-    // Zoom levels are tenths of a percent.
+    const std::vector<MediaBookmark> marks = ReadBookmarks(); // locked: a teardown thread may write them
     std::string zoom;
     for (size_t i = 0; i < zoomLevel.size(); ++i) {
         const int level = zoomLevel.at(i).load(std::memory_order_relaxed);
@@ -241,7 +238,7 @@ namespace {
             zoom += std::format("{}{}=+{:.1f}%", i == 0 ? "" : " ", i + 1, static_cast<double>(level) / 10.0);
         }
     }
-    // Post-processing policies; a hardware denoise/sharpen shows its strength ("hardware:4").
+    // A hardware denoise/sharpen shows its strength ("hardware:4").
     const auto withLevel = [](const char *name, bool hardware, const std::atomic<int> &level) -> std::string {
         return hardware ? std::format("{}:{}", name, level.load(std::memory_order_relaxed)) : std::string{name};
     };
@@ -249,7 +246,7 @@ namespace {
     const SharpenMode sharpen = sharpenMode.load(std::memory_order_relaxed);
     const std::string postProc =
         std::format("deint='{}' denoise='{}' deband={} sharpen='{}' scale='{}'",
-                    DeinterlaceModeName(deinterlaceMode.load(std::memory_order_relaxed)),
+                    DeintModeName(deintMode.load(std::memory_order_relaxed)),
                     withLevel(DenoiseModeName(denoise), denoise == DenoiseMode::Hw, denoiseLevel),
                     deband.load(std::memory_order_relaxed) ? "on" : "off",
                     withLevel(SharpenModeName(sharpen), sharpen == SharpenMode::Hw, sharpenLevel),
@@ -257,7 +254,6 @@ namespace {
     const std::string mark =
         marks.empty() ? std::string{}
                       : std::format(" latest='{}' position={}ms", marks.front().uri, marks.front().positionMs);
-    // Scope switches as a "live,replay" list, "none" when all are off.
     std::string modeScope;
     const auto appendScope = [&modeScope](bool enabled, std::string_view label) -> void {
         if (!enabled) {
@@ -297,8 +293,7 @@ namespace {
 
 namespace {
 
-/// Guards the Hyperion members of VaapiConfig (ambient, effects, server, status): the main thread and the
-/// Hyperion client share them.
+/// Guards the non-atomic Hyperion and ambient members of VaapiConfig, shared by main thread, SVDRP and Hyperion client.
 [[nodiscard]] auto HyperionMutex() -> cMutex & {
     static cMutex mutex;
     return mutex;
@@ -341,7 +336,7 @@ auto VaapiConfig::SetAmbient(AmbientMode mode, std::string_view effect) -> void 
     if (mode != ambient.mode || effect != ambient.effect) {
         ambient.mode = mode;
         ambient.effect = effect;
-        ambientGeneration.fetch_add(1, std::memory_order_release);
+        ambientGen.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -351,7 +346,7 @@ auto VaapiConfig::SetAmbient(AmbientMode mode, std::string_view effect) -> void 
         return false;
     }
     hyperionEffects = std::move(effects);
-    hyperionEffectsGeneration.fetch_add(1, std::memory_order_release);
+    hyperionEffectsGen.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -364,7 +359,7 @@ auto VaapiConfig::SetAmbient(AmbientMode mode, std::string_view effect) -> void 
     const cMutexLock lock(&HyperionMutex());
     if (server != hyperionServer) {
         hyperionServer = server;
-        hyperionServerGeneration.fetch_add(1, std::memory_order_release);
+        hyperionServerGen.fetch_add(1, std::memory_order_release);
     }
     return true;
 }
@@ -373,13 +368,13 @@ auto VaapiConfig::SetHyperionStatus(HyperionStatus status) -> void {
     const cMutexLock lock(&HyperionMutex());
     if (status != hyperionStatus) {
         hyperionStatus = std::move(status);
-        hyperionStatusGeneration.fetch_add(1, std::memory_order_release);
+        hyperionStatusGen.fetch_add(1, std::memory_order_release);
     }
 }
 
 namespace {
 
-/// from_chars over the WHOLE string -- stopping at the first bad character would accept "50x" as 50.
+/// Parse the whole string: from_chars() alone would accept "50x" as 50.
 [[nodiscard]] auto ParseWholeInt(const char *value) -> std::optional<int> {
     int parsed{};
     const auto *end = value + std::strlen(value);
@@ -412,7 +407,7 @@ namespace {
     return out;
 }
 
-/// Parse "<positionMs> <escaped uri>", as FormatBookmarkValue() writes it; position 0 is no bookmark.
+/// Parse "<positionMs> <escaped uri>" from FormatBookmarkValue(); position 0 is no bookmark.
 [[nodiscard]] auto ParseBookmarkValue(std::string_view value) -> std::optional<MediaBookmark> {
     const auto space = value.find(' ');
     if (space == std::string_view::npos) [[unlikely]] {
@@ -426,15 +421,14 @@ namespace {
     return MediaBookmark{.positionMs = *position, .uri = std::move(*uri)};
 }
 
-/// Log a rejected setup.conf value. It says "keeping the current value", not "the default": an earlier duplicate
-/// of the key may have parsed. The bad line stays on disk until the key is stored again, and SetupStore() replaces
-/// only the first of several duplicates, so that can take more than one save.
+/// Log a rejected setup.conf value. The setting keeps its current value and not the default, as an earlier duplicate of
+/// the key may have parsed. The bad line stays on disk until the key is stored again.
 auto RejectValue(const char *key, const char *value, std::string_view why) -> void {
     esyslog("vaapivideo/config: %s value '%s' %.*s -- keeping the current value", key, value,
             static_cast<int>(why.size()), why.data());
 }
 
-/// Only VDR's canonical 0/1 encoding: anything else is a corrupt line, not an implicit false.
+/// Accepts only VDR's 0 and 1: anything else is a corrupt line, not a false.
 auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &target) -> void {
     const std::string_view v{value};
     if (v != "0" && v != "1") [[unlikely]] {
@@ -444,8 +438,7 @@ auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &targe
     target.store(v == "1", std::memory_order_relaxed);
 }
 
-/// Relaxed store: every consumer re-reads on its own cadence (latency at each frame sync, zoom and filter
-/// strengths at each filter rebuild).
+/// Relaxed store: every consumer re-reads the value on its own (latency per frame, zoom and strengths per graph build).
 auto ParseBoundedIntValue(const char *key, const char *value, std::atomic<int> &target, int min, int max) -> void {
     const auto parsed = ParseWholeInt(value);
     if (!parsed) [[unlikely]] {
@@ -459,8 +452,7 @@ auto ParseBoundedIntValue(const char *key, const char *value, std::atomic<int> &
     target.store(*parsed, std::memory_order_relaxed);
 }
 
-/// Enum indices are contiguous from zero -- that is what cMenuEditStraItem writes -- so @p count
-/// alone bounds them.
+/// The setup menu writes enum indices contiguous from zero, so @p count alone bounds them.
 template <typename EnumT>
 auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &target, int count) -> void {
     const auto parsed = ParseWholeInt(value);
@@ -482,9 +474,19 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         return false;
     }
 
-    // strcasecmp, like PLUGINS.html and VDR's own lookup (cSetupLine::Compare): exact matching would ignore a
-    // hand-edited "vaapivideo.maxrefreshrate" that Store() then updates. Key spellings must match the SetupStore()
-    // calls (vaapivideo.cpp, mediaplayer.cpp); a typo drops the setting silently.
+    // Case-insensitive like VDR's own lookup (cSetupLine::Compare): exact matching would ignore a hand-edited key that
+    // Store() then updates. The spellings must match the SetupStore() calls (vaapivideo.cpp, mediaplayer.cpp), or a
+    // setting is lost silently.
+
+    // --- Audio ---
+    if (strcasecmp(name, "PassthroughMode") == 0) {
+        ParseEnumValue("PassthroughMode", value, passthroughMode, CONFIG_PASSTHROUGH_MODE_COUNT);
+        return true;
+    }
+    if (strcasecmp(name, "PcmChannelMode") == 0) {
+        ParseEnumValue("PcmChannelMode", value, pcmChannelMode, CONFIG_PCM_CHANNEL_MODE_COUNT);
+        return true;
+    }
     if (strcasecmp(name, "PcmLatency") == 0) {
         ParseBoundedIntValue("PcmLatency", value, pcmLatency, CONFIG_AUDIO_LATENCY_MIN_MS, CONFIG_AUDIO_LATENCY_MAX_MS);
         return true;
@@ -494,36 +496,10 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
                              CONFIG_AUDIO_LATENCY_MAX_MS);
         return true;
     }
-    if (strcasecmp(name, "PassthroughMode") == 0) {
-        ParseEnumValue("PassthroughMode", value, passthroughMode, CONFIG_PASSTHROUGH_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "HdrMode") == 0) {
-        ParseEnumValue("HdrMode", value, hdrMode, CONFIG_HDR_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "DeepColor") == 0) {
-        ParseEnumValue("DeepColor", value, deepColor, CONFIG_DEEP_COLOR_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "PcmChannelMode") == 0) {
-        ParseEnumValue("PcmChannelMode", value, pcmChannelMode, CONFIG_PCM_CHANNEL_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "ClearOnChannelSwitch") == 0) {
-        ParseBoolValue("ClearOnChannelSwitch", value, clearOnChannelSwitch);
-        return true;
-    }
-    if (strcasecmp(name, "QuickAction") == 0) {
-        ParseEnumValue("QuickAction", value, quickAction, CONFIG_QUICK_ACTION_COUNT);
-        return true;
-    }
+
+    // --- Video ---
     if (strcasecmp(name, "DeinterlaceMode") == 0) {
-        ParseEnumValue("DeinterlaceMode", value, deinterlaceMode, CONFIG_DEINTERLACE_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "Deband") == 0) {
-        ParseBoolValue("Deband", value, deband);
+        ParseEnumValue("DeinterlaceMode", value, deintMode, CONFIG_DEINT_MODE_COUNT);
         return true;
     }
     if (strcasecmp(name, "DenoiseMode") == 0) {
@@ -534,6 +510,14 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         ParseBoundedIntValue("DenoiseLevel", value, denoiseLevel, CONFIG_DENOISE_LEVEL_MIN, CONFIG_DENOISE_LEVEL_MAX);
         return true;
     }
+    if (strcasecmp(name, "Deband") == 0) {
+        ParseBoolValue("Deband", value, deband);
+        return true;
+    }
+    if (strcasecmp(name, "ScaleMode") == 0) {
+        ParseEnumValue("ScaleMode", value, scaleMode, CONFIG_SCALE_MODE_COUNT);
+        return true;
+    }
     if (strcasecmp(name, "SharpenMode") == 0) {
         ParseEnumValue("SharpenMode", value, sharpenMode, CONFIG_SHARPEN_MODE_COUNT);
         return true;
@@ -542,12 +526,16 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         ParseBoundedIntValue("SharpenLevel", value, sharpenLevel, CONFIG_SHARPEN_LEVEL_MIN, CONFIG_SHARPEN_LEVEL_MAX);
         return true;
     }
-    if (strcasecmp(name, "ScaleMode") == 0) {
-        ParseEnumValue("ScaleMode", value, scaleMode, CONFIG_SCALE_MODE_COUNT);
+    if (strcasecmp(name, "HdrMode") == 0) {
+        ParseEnumValue("HdrMode", value, hdrMode, CONFIG_HDR_MODE_COUNT);
         return true;
     }
-    // Display mode switching: every switch defaults to off, so a setup.conf without these keys keeps the fixed
-    // --resolution mode.
+    if (strcasecmp(name, "DeepColor") == 0) {
+        ParseEnumValue("DeepColor", value, deepColor, CONFIG_DEEP_COLOR_MODE_COUNT);
+        return true;
+    }
+
+    // --- Display mode ---
     if (strcasecmp(name, "MatchRefreshRate") == 0) {
         ParseBoolValue("MatchRefreshRate", value, matchRefreshRate);
         return true;
@@ -568,14 +556,28 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         ParseBoolValue("ModeSwitchLiveTv", value, modeSwitchLiveTv);
         return true;
     }
-    if (strcasecmp(name, "ModeSwitchMediaplayer") == 0) {
-        ParseBoolValue("ModeSwitchMediaplayer", value, modeSwitchMediaplayer);
-        return true;
-    }
     if (strcasecmp(name, "ModeSwitchReplay") == 0) {
         ParseBoolValue("ModeSwitchReplay", value, modeSwitchReplay);
         return true;
     }
+    if (strcasecmp(name, "ModeSwitchMediaplayer") == 0) {
+        ParseBoolValue("ModeSwitchMediaplayer", value, modeSwitchMediaplayer);
+        return true;
+    }
+
+    // --- Zoom ---
+    // Written by the SetupStore() loop in vaapivideo.cpp.
+    static_assert(CONFIG_ZOOM_PRESET_COUNT <= 9, "key decode below reads a single preset digit");
+    if (strncasecmp(name, "Zoom", 4) == 0 && name[4] != '\0' && name[5] == '\0') {
+        const int preset = name[4] - '1';
+        if (preset >= 0 && preset < CONFIG_ZOOM_PRESET_COUNT) {
+            ParseBoundedIntValue(name, value, zoomLevel.at(static_cast<size_t>(preset)), CONFIG_ZOOM_LEVEL_MIN,
+                                 CONFIG_ZOOM_LEVEL_MAX);
+            return true;
+        }
+    }
+
+    // --- Ambient light ---
     if (strcasecmp(name, "Hyperion") == 0) {
         ParseBoolValue("Hyperion", value, hyperion);
         return true;
@@ -586,24 +588,25 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         }
         return true;
     }
-    // Keys Zoom1..Zoom<N>, written by the SetupStore() loop in vaapivideo.cpp. zoomActive is
-    // deliberately not persisted: zoom is transient and must reset to Off on every restart.
-    static_assert(CONFIG_ZOOM_PRESET_COUNT <= 9, "key decode below reads a single preset digit");
-    if (strncasecmp(name, "Zoom", 4) == 0 && name[4] != '\0' && name[5] == '\0') {
-        const int preset = name[4] - '1';
-        if (preset >= 0 && preset < CONFIG_ZOOM_PRESET_COUNT) {
-            ParseBoundedIntValue(name, value, zoomLevel.at(static_cast<size_t>(preset)), CONFIG_ZOOM_LEVEL_MIN,
-                                 CONFIG_ZOOM_LEVEL_MAX);
-            return true;
-        }
+
+    // --- General ---
+    if (strcasecmp(name, "ClearOnChannelSwitch") == 0) {
+        ParseBoolValue("ClearOnChannelSwitch", value, clearOnChannelSwitch);
+        return true;
     }
-    // Keys Bookmark1..Bookmark<N>, written by FlushPendingBookmarkSave(); the uri is checked at use.
+    if (strcasecmp(name, "QuickAction") == 0) {
+        ParseEnumValue("QuickAction", value, quickAction, CONFIG_QUICK_ACTION_COUNT);
+        return true;
+    }
+
+    // --- Outside the setup page ---
+    // Written by FlushBookmarkSave(); the uri is checked at use.
     static_assert(CONFIG_BOOKMARK_CAPACITY <= 9, "key decode below reads a single slot digit");
     if (strncasecmp(name, "Bookmark", 8) == 0 && name[8] != '\0' && name[9] == '\0') {
         const int slot = name[8] - '1';
         if (slot >= 0 && slot < CONFIG_BOOKMARK_CAPACITY) {
-            if (auto bm = ParseBookmarkValue(value)) {
-                bookmarks.at(static_cast<size_t>(slot)) = std::move(*bm);
+            if (auto bookmark = ParseBookmarkValue(value)) {
+                bookmarks.at(static_cast<size_t>(slot)) = std::move(*bookmark);
             } else {
                 RejectValue(name, value, "is not '<positionMs> <uri>' with a position above 0");
             }
@@ -611,8 +614,7 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
         }
     }
 
-    // Not ours -- a key a newer build wrote, or an older one dropped. VDR keeps the line, so a
-    // build that owns it again still finds its value.
+    // A key of a newer or older build. VDR keeps the line, so a build that knows it still finds its value.
     return false;
 }
 

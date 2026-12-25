@@ -2,15 +2,14 @@
 // Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file stream.cpp
- * @brief Codec detection + minimal SPS peek + backend-table lookup helpers.
+ * @brief Codec detection, minimal SPS peek and backend table lookup.
  */
 
 #include "stream.h"
-
 #include "caps.h"
 #include "common.h"
 
-// C++ standard library
+// C++ Standard Library
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -39,7 +38,7 @@ auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool {
 }
 
 auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::* {
-    // MPEG-2 4:2:2 (XDCAM HD422, IMX): VA-API has no profile for it and FFmpeg offers no hwaccel for 4:2:2 chroma.
+    // MPEG-2 4:2:2 (XDCAM HD422, IMX) has neither a VA-API profile nor an FFmpeg hwaccel.
     if (info.codecId == AV_CODEC_ID_MPEG2VIDEO && (info.mpeg2Chroma422 || info.profile == AV_PROFILE_MPEG2_422)) {
         return nullptr;
     }
@@ -64,12 +63,11 @@ auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps
 
 namespace {
 
-/// Accumulated NAL evidence for one codec during a DetectVideoCodec() scan. On equal hit
-/// counts the later evidence wins: it more likely reflects the current stream than stale
-/// bytes of the previous one.
+/// NAL evidence for one codec in a DetectVideoCodec() scan. On equal hits the later evidence wins, as earlier bytes may
+/// be left over from the previous stream.
 struct CodecEvidence {
-    uint8_t seenMask{}; ///< Distinct strong-NAL type bits seen so far
-    size_t lastPos{};   ///< Buffer offset of the most recent matching NAL (tie-break)
+    size_t lastPos{};   ///< Offset of the latest matching NAL (tie-break)
+    uint8_t seenMask{}; ///< Distinct strong NAL types seen
 
     /// Note a strong NAL of type @p bit at offset @p pos.
     auto Note(uint8_t bit, size_t pos) noexcept -> void {
@@ -78,16 +76,14 @@ struct CodecEvidence {
     }
 };
 
-/// Strength of a frame-length corroboration (CorroborateFrameLength). Chained (two complete frame
-/// headers linked by an exact frame-length step, so two real audio frames) beats a single frame.
+/// Strength of a CorroborateFrameLength() verdict.
 enum class Corroboration : uint8_t {
-    None = 0,    ///< Not corroborated; the sync hit is payload noise
-    SingleFrame, ///< One frame of evidence (exact fill / head-span)
-    Chained,     ///< Two chained frame headers
+    None = 0,    ///< The sync word is payload noise
+    SingleFrame, ///< One frame (exact fill or head-span)
+    Chained,     ///< Two frame headers exactly one frame length apart
 };
 
-/// Syncframe byte-length from AC-3 fscod/frmsizecod (ATSC A/52 sec.5.4.1 / Table 5.18).
-/// Returns 0 for reserved fscod 3 or out-of-range frmsizecod.
+/// Length in bytes of an AC-3 syncframe (ATSC A/52 Table 5.18); 0 for a reserved or out-of-range code.
 [[nodiscard]] auto Ac3FrameLength(uint8_t fscod, uint8_t frmsizecod) noexcept -> size_t {
     if (fscod == 3 || frmsizecod > 37) {
         return 0;
@@ -98,7 +94,7 @@ enum class Corroboration : uint8_t {
     uint32_t words = 0;
     if (fscod == 0) { // 48 kHz
         words = 2U * kbps;
-    } else if (fscod == 1) { // 44.1 kHz: Table 5.18 values; odd frmsizecod adds one pad word
+    } else if (fscod == 1) { // 44.1 kHz: odd frmsizecod adds one pad word
         words = ((320U * kbps) / 147U) + (frmsizecod & 1U);
     } else { // 32 kHz
         words = 3U * kbps;
@@ -106,21 +102,19 @@ enum class Corroboration : uint8_t {
     return static_cast<size_t>(words) * 2U;
 }
 
-/// Byte-length of one ADTS frame (ISO 14496-3 sec.1.A.2.2); @p hdr must expose >= 6 bytes.
-/// Returns 0 for a reserved sampling_frequency_index or a length below the header size
-/// (9, not 7, when protection_absent == 0: aac_frame_length counts the CRC).
+/// Length in bytes of one ADTS frame (ISO 14496-3 sec.1.A.2.2); @p hdr must hold 6 bytes. 0 for a reserved
+/// sampling_frequency_index or a length below the header size, which includes a CRC when protection_absent is 0.
 [[nodiscard]] auto AdtsFrameLength(const uint8_t *hdr) noexcept -> size_t {
     if (((hdr[2] >> 2) & 0x0F) >= 13) { // sampling_frequency_index: 13/14 reserved, 15 escape
         return 0;
     }
-    const size_t frameLen =
+    const size_t frameLength =
         (static_cast<size_t>(hdr[3] & 0x03) << 11) | (static_cast<size_t>(hdr[4]) << 3) | (hdr[5] >> 5);
-    const size_t headerLen = (hdr[1] & 0x01) != 0 ? 7U : 9U;
-    return frameLen >= headerLen ? frameLen : 0;
+    const size_t headerLength = (hdr[1] & 0x01) != 0 ? 7U : 9U;
+    return frameLength >= headerLength ? frameLength : 0;
 }
 
-/// Returns 3 for `00 00 01`, 4 for `00 00 00 01`, 0 otherwise. Shared by DetectVideoCodec(),
-/// FindNal() and ParseMpeg2SequenceHeader() to find start codes.
+/// Length of the Annex-B start code at @p offset: 3 or 4, 0 for none.
 [[nodiscard]] constexpr auto AnnexBStartCodeLength(const uint8_t *data, size_t size, size_t offset) noexcept -> size_t {
     if (offset + 3 > size) {
         return 0;
@@ -137,22 +131,20 @@ enum class Corroboration : uint8_t {
     return 0;
 }
 
-/// Builds the DetectAudioCodec() verdict for a corroborated hit.
+/// The DetectAudioCodec() verdict for a corroborated hit.
 [[nodiscard]] constexpr auto BuildDetection(AVCodecID codecId, Corroboration hit) noexcept -> AudioDetection {
     return {.chained = hit == Corroboration::Chained, .codecId = codecId};
 }
 
-/// Corroborate a sync candidate at @p pos declaring @p frameLen bytes. A lone short-sync hit
-/// is not decisive: compressed payload aliases 11/12-bit sync words constantly. Accepted only
-/// on a valid chained header one frame ahead, an exact payload fill from offset 0 (the DVB
-/// one-AU-per-PES shape), or, with @p allowHeadSpan, a head frame overrunning the payload.
-/// Head-span has only the header as evidence, so it is Dolby-only (exact 16-bit sync); on the
-/// short syncs it would reopen the alias hole. All three anchor at offset 0 or a validated
-/// neighbor; a length that merely lands on the boundary deeper in is coincidence.
+/// Corroborate a sync word at @p pos that declares @p frameLength bytes, as compressed payload aliases 11/12-bit sync
+/// words constantly. Accepted are a valid header one frame ahead, an exact payload fill from offset 0 (DVB sends one AU
+/// per PES) and, with @p allowHeadSpan, a frame at offset 0 that overruns the payload. The last has only the header as
+/// evidence, so it is for Dolby's exact 16-bit sync. A length that merely lands on the payload's end from deeper in is
+/// coincidence.
 template <typename SyncPredicate>
-[[nodiscard]] auto CorroborateFrameLength(size_t pos, size_t frameLen, size_t size, bool allowHeadSpan,
+[[nodiscard]] auto CorroborateFrameLength(size_t pos, size_t frameLength, size_t size, bool allowHeadSpan,
                                           const SyncPredicate &syncAt) noexcept -> Corroboration {
-    const size_t next = pos + frameLen;
+    const size_t next = pos + frameLength;
     if (next > size) {
         return (allowHeadSpan && pos == 0) ? Corroboration::SingleFrame : Corroboration::None;
     }
@@ -165,19 +157,17 @@ template <typename SyncPredicate>
     return Corroboration::None;
 }
 
-/// Byte-length of one MPEG audio Layer II frame (ISO 11172-3 / 13818-3 LSF Table B.1).
-/// Layer-II-only: the detector opens AV_CODEC_ID_MP2 and DVB (TS 101 154) mandates Layer II,
-/// so accepting Layer I/III or MPEG2.5 would confirm an id the bitstream does not match.
-/// Returns 0 for any reserved/free-format field: without a length, nothing can be checked against
-/// the next frame header.
+/// Length in bytes of one MPEG audio Layer II frame (ISO 11172-3 / 13818-3 LSF Table B.1); 0 for a reserved or
+/// free-format field. Other layers and MPEG2.5 are refused too, as DVB (TS 101 154) mandates Layer II and the verdict
+/// is AV_CODEC_ID_MP2.
 [[nodiscard]] auto Mp2FrameLength(uint32_t header) noexcept -> size_t {
     const uint32_t versionBits = (header >> 19) & 0x03; // 00=MPEG2.5, 01=reserved, 10=MPEG2, 11=MPEG1
     const uint32_t layerBits = (header >> 17) & 0x03;   // 00=reserved, 01=III, 10=II, 11=I
-    const uint32_t bitrateIdx = (header >> 12) & 0x0F;
-    const uint32_t samplerateIdx = (header >> 10) & 0x03;
+    const uint32_t bitrateIndex = (header >> 12) & 0x0F;
+    const uint32_t sampleRateIndex = (header >> 10) & 0x03;
     const uint32_t padding = (header >> 9) & 0x01;
 
-    if (versionBits < 2 || layerBits != 2 || bitrateIdx == 0 || bitrateIdx == 15 || samplerateIdx == 3) {
+    if (versionBits < 2 || layerBits != 2 || bitrateIndex == 0 || bitrateIndex == 15 || sampleRateIndex == 3) {
         return 0;
     }
 
@@ -188,17 +178,16 @@ template <typename SyncPredicate>
     constexpr std::array<uint32_t, 3> kMpeg1SampleRates{44100, 48000, 32000};
 
     const size_t isMpeg1 = versionBits == 3 ? 1 : 0;
-    const uint32_t bitrate = static_cast<uint32_t>(kBitrateKbps.at(isMpeg1).at(bitrateIdx - 1)) * 1000U;
-    const uint32_t sampleRate = kMpeg1SampleRates.at(samplerateIdx) / (isMpeg1 != 0 ? 1U : 2U); // LSF halves the rate
-    return (144U * bitrate / sampleRate) + padding; // Layer II is always 1152 samples -> coefficient 144
+    const uint32_t bitrate = static_cast<uint32_t>(kBitrateKbps.at(isMpeg1).at(bitrateIndex - 1)) * 1000U;
+    const uint32_t sampleRate = kMpeg1SampleRates.at(sampleRateIndex) / (isMpeg1 != 0 ? 1U : 2U); // LSF halves the rate
+    return (144U * bitrate / sampleRate) + padding; // 144 = 1152 samples / 8 bits
 }
 
 } // namespace
 
 auto DetectAudioCodec(std::span<const uint8_t> data) noexcept -> AudioDetection {
-    // First CorroborateFrameLength() match wins. A raw short-sync hit is never enough: AAC-LATM payloads
-    // alias the 11-bit MPEG audio sync (0xFFE?) every few packets, and a false mp2 confirm on an
-    // HE-AAC service mutes its audio for good.
+    // A raw short-sync hit is never enough: AAC-LATM payloads alias the 11-bit MPEG audio sync (0xFFE?) every few
+    // packets, and a false MP2 verdict mutes an HE-AAC service for good.
     if (data.size() < 4) [[unlikely]] {
         return {};
     }
@@ -210,14 +199,13 @@ auto DetectAudioCodec(std::span<const uint8_t> data) noexcept -> AudioDetection 
         const uint16_t sync = ReadBe16(p + i);
 
         if ((sync & 0xFF00) == 0xFF00) [[unlikely]] {
-            // ADTS (layer 00) and MPEG audio (layer 01/10/11) exclude each other on the layer bits.
-            // Every chained predicate re-parses the neighbor header, not just its sync bits, so a
-            // random second sync-alike one frame ahead cannot confirm a false first header.
+            // The layer bits separate ADTS (00) from MPEG audio (01/10/11). Both predicates parse the next header, not
+            // just its sync bits, or a random sync one frame ahead could confirm a false hit.
             if ((sync & 0xFFF6) == 0xFFF0 && i + 6 <= size) [[unlikely]] {
-                const size_t frameLen = AdtsFrameLength(p + i);
-                if (frameLen != 0) {
+                const size_t frameLength = AdtsFrameLength(p + i);
+                if (frameLength != 0) {
                     const Corroboration hit = CorroborateFrameLength(
-                        i, frameLen, size, /*allowHeadSpan=*/false, [p, size](size_t pos) noexcept -> bool {
+                        i, frameLength, size, /*allowHeadSpan=*/false, [p, size](size_t pos) noexcept -> bool {
                             return pos + 6 <= size && (ReadBe16(p + pos) & 0xFFF6) == 0xFFF0 &&
                                    AdtsFrameLength(p + pos) != 0;
                         });
@@ -227,11 +215,11 @@ auto DetectAudioCodec(std::span<const uint8_t> data) noexcept -> AudioDetection 
                 }
             }
             if ((sync & 0xFFE0) == 0xFFE0) [[likely]] {
-                const size_t frameLen = Mp2FrameLength(ReadBe32(p + i));
-                // Mask 0xFFFE requires the neighbor to repeat version + layer (drops only protection).
-                if (frameLen != 0) {
+                const size_t frameLength = Mp2FrameLength(ReadBe32(p + i));
+                // Mask 0xFFFE leaves out only the protection bit: the next header must repeat version and layer.
+                if (frameLength != 0) {
                     const Corroboration hit = CorroborateFrameLength(
-                        i, frameLen, size, /*allowHeadSpan=*/false, [p, size, sync](size_t pos) noexcept -> bool {
+                        i, frameLength, size, /*allowHeadSpan=*/false, [p, size, sync](size_t pos) noexcept -> bool {
                             return pos + 4 <= size && (ReadBe16(p + pos) & 0xFFFE) == (sync & 0xFFFE) &&
                                    Mp2FrameLength(ReadBe32(p + pos)) != 0;
                         });
@@ -242,18 +230,18 @@ auto DetectAudioCodec(std::span<const uint8_t> data) noexcept -> AudioDetection 
             }
         }
 
-        // AAC-LATM/LOAS (ISO 14496-3 sec.1.7.3): 11-bit sync + 13-bit audioMuxLengthBytes. DVB
-        // carries one AudioMuxElement per PES, so exact fill (not the chained sync) usually confirms.
+        // AAC-LATM/LOAS (ISO 14496-3 sec.1.7.3): 11-bit sync and 13-bit audioMuxLengthBytes. DVB sends one
+        // AudioMuxElement per PES, so usually the exact fill confirms.
         if ((sync & 0xFFE0) == 0x56E0) [[unlikely]] {
-            const auto muxLen = static_cast<size_t>(((sync & 0x1FU) << 8) | p[i + 2]);
-            if (muxLen >= 2) {
+            const auto muxLength = static_cast<size_t>(((sync & 0x1FU) << 8) | p[i + 2]);
+            if (muxLength >= 2) {
                 const Corroboration hit = CorroborateFrameLength(
-                    i, muxLen + 3, size, /*allowHeadSpan=*/false, [p, size](size_t pos) noexcept -> bool {
+                    i, muxLength + 3, size, /*allowHeadSpan=*/false, [p, size](size_t pos) noexcept -> bool {
                         if (pos + 3 > size || (ReadBe16(p + pos) & 0xFFE0) != 0x56E0) {
                             return false;
                         }
-                        const auto nextMuxLen = static_cast<size_t>(((ReadBe16(p + pos) & 0x1FU) << 8) | p[pos + 2]);
-                        return nextMuxLen >= 2;
+                        const auto nextMuxLength = static_cast<size_t>(((ReadBe16(p + pos) & 0x1FU) << 8) | p[pos + 2]);
+                        return nextMuxLength >= 2;
                     });
                 if (hit != Corroboration::None) {
                     return BuildDetection(AV_CODEC_ID_AAC_LATM, hit);
@@ -261,23 +249,23 @@ auto DetectAudioCodec(std::span<const uint8_t> data) noexcept -> AudioDetection 
             }
         }
 
-        // AC-3 / E-AC-3 share sync 0x0B77 (ATSC A/52); bsid (byte +5 bits 7..3, A/52 sec.A.4.3)
-        // tells them apart: <= 10 AC-3, 16 E-AC-3, the reserved 11-15 E-AC-3 as in FFmpeg.
+        // AC-3 and E-AC-3 share the sync word; bsid (ATSC A/52 sec.A.4.3) tells them apart: AC-3 up to 10, E-AC-3 at 16
+        // and, as in FFmpeg, at the reserved 11-15.
         if (sync == 0x0B77 && i + 6 <= size) [[unlikely]] {
             const uint8_t bsid = (p[i + 5] >> 3) & 0x1F;
-            size_t frameLen = 0;
+            size_t frameLength = 0;
             AVCodecID dolby = AV_CODEC_ID_NONE;
             if (bsid <= 10) {
-                frameLen = Ac3FrameLength(p[i + 4] >> 6, p[i + 4] & 0x3F);
+                frameLength = Ac3FrameLength(p[i + 4] >> 6, p[i + 4] & 0x3F);
                 dolby = AV_CODEC_ID_AC3;
             } else if (bsid <= 16 && (p[i + 2] >> 6) != 3) { // strmtyp 3 is reserved
-                // E-AC-3 frmsiz (11 bits, bytes +2/+3): frame bytes = (frmsiz + 1) * 2.
-                frameLen = (static_cast<size_t>(ReadBe16(p + i + 2) & 0x07FF) + 1) * 2;
-                dolby = frameLen >= 6 ? AV_CODEC_ID_EAC3 : AV_CODEC_ID_NONE;
+                // The 11-bit frmsiz counts 16-bit words, minus one.
+                frameLength = (static_cast<size_t>(ReadBe16(p + i + 2) & 0x07FF) + 1) * 2;
+                dolby = frameLength >= 6 ? AV_CODEC_ID_EAC3 : AV_CODEC_ID_NONE;
             }
-            if (dolby != AV_CODEC_ID_NONE && frameLen != 0) {
+            if (dolby != AV_CODEC_ID_NONE && frameLength != 0) {
                 const Corroboration hit =
-                    CorroborateFrameLength(i, frameLen, size, /*allowHeadSpan=*/true,
+                    CorroborateFrameLength(i, frameLength, size, /*allowHeadSpan=*/true,
                                            [p](size_t pos) noexcept -> bool { return ReadBe16(p + pos) == 0x0B77; });
                 if (hit != Corroboration::None) {
                     return BuildDetection(dolby, hit);
@@ -285,14 +273,13 @@ auto DetectAudioCodec(std::span<const uint8_t> data) noexcept -> AudioDetection 
             }
         }
 
-        // DTS Coherent Acoustics core (ETSI TS 102 114). The 32-bit sync is unambiguous, but a lone
-        // sync is still one header of evidence: chained=false keeps the 2-of-2 payload rule.
+        // DTS core (ETSI TS 102 114): the 32-bit sync is unambiguous, but still only one header of evidence.
         if (ReadBe32(p + i) == 0x7FFE8001) [[unlikely]] {
             return BuildDetection(AV_CODEC_ID_DTS, Corroboration::SingleFrame);
         }
 
-        // TrueHD major sync (0xF8726FBA, Dolby TrueHD sec.5.3): mandatory in the first frame and
-        // periodic after. Its rate code picks the passthrough carrier: 48 or 44.1 kHz times 1, 2 or 4.
+        // TrueHD major sync (Dolby TrueHD sec.5.3), in the first frame and periodic after. Its rate code picks the
+        // passthrough carrier: 48 or 44.1 kHz times 1, 2 or 4.
         if (ReadBe32(p + i) == 0xF8726FBA && i + 4 < size) [[unlikely]] {
             if (const unsigned rateCode = p[i + 4] >> 4U; (rateCode & 7U) <= 2) {
                 return {.codecId = AV_CODEC_ID_TRUEHD,
@@ -305,14 +292,8 @@ auto DetectAudioCodec(std::span<const uint8_t> data) noexcept -> AudioDetection 
 }
 
 auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
-    // Single Annex-B pass accumulating per-codec "strong NAL" evidence. Thresholds:
-    //   HEVC   -- popcount(seenMask) >= 2 AND (VPS bit set OR popcount(params) >= 2)
-    //   H.264  -- popcount(seenMask) >= 2 of {SPS, PPS, IDR}
-    //   MPEG-2 -- sequence_header(0xB3) AND (extension(0xB5) OR GOP(0xB8))
-    //
-    // Cross-codec hazard: MPEG-2 slice start codes (0x01..0xAF) read as H.264/HEVC NAL headers
-    // alias SPS/PPS/IDR/VPS types and inflate avc/hevc evidence with phantom hits. Confirmed
-    // MPEG-2 voids avc/hevc via the !mpegOk gates below.
+    // MPEG-2 slice start codes (0x01..0xAF) read as NAL headers alias H.264 and HEVC types, so confirmed MPEG-2 voids
+    // both below.
     const size_t size = data.size();
     if (size < 6) [[unlikely]] {
         return AV_CODEC_ID_NONE;
@@ -328,7 +309,7 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
     constexpr uint8_t kHevcParamMask = 0x07;
 
     for (size_t i = 0; i + 4 <= size;) {
-        // memchr skips the long zero-free runs that dominate compressed video; SIMD on x86_64.
+        // memchr() skips the long zero-free runs of compressed video with SIMD.
         const auto *found = static_cast<const uint8_t *>(std::memchr(p + i, 0x00, size - i));
         if (!found) [[unlikely]] {
             break;
@@ -339,21 +320,21 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
             break;
         }
 
-        const size_t startCodeLen = AnnexBStartCodeLength(p, size, i);
-        if (startCodeLen == 0) {
+        const size_t startCodeLength = AnnexBStartCodeLength(p, size, i);
+        if (startCodeLength == 0) {
             ++i;
             continue;
         }
 
-        const size_t nalPos = i + startCodeLen;
+        const size_t nalPos = i + startCodeLength;
         if (nalPos >= size) [[unlikely]] {
             break;
         }
 
         const uint8_t nalHeader0 = p[nalPos];
 
-        // 0xB3/0xB5/0xB8 set the H.264/HEVC forbidden_zero_bit, so they are unambiguous MPEG-2 start
-        // codes. mpeg2 seenMask: sequence_header(0xB3)=0x01, extension(0xB5)=0x02, GOP(0xB8)=0x04.
+        // 0xB3, 0xB5 and 0xB8 set the forbidden_zero_bit of H.264 and HEVC, so they are MPEG-2. mpeg2 seenMask:
+        // sequence_header(0xB3)=0x01, extension(0xB5)=0x02, GOP(0xB8)=0x04.
         if (nalHeader0 == 0xB3 || nalHeader0 == 0xB5 || nalHeader0 == 0xB8) {
             uint8_t bit = 0x04;
             if (nalHeader0 == 0xB3) {
@@ -362,18 +343,15 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
                 bit = 0x02;
             }
             mpeg2.Note(bit, i);
-            // Early exit on the mpegOk threshold used below.
+            // Stop at the threshold of mpegOk below.
             if ((mpeg2.seenMask & 0x01) != 0 && (mpeg2.seenMask & 0x06) != 0) [[unlikely]] {
                 break;
             }
         }
 
-        // HEVC NAL header (2 bytes, H.265 sec.7.3.1.2):
-        //   byte0: forbidden_zero_bit(1) | nal_unit_type(6) | nuh_layer_id_high(1)
-        //   byte1: nuh_layer_id_low(5)   | nuh_temporal_id_plus1(3)
-        // Require nuh_layer_id == 0: H.264 header bytes alias HEVC types (0x41, a non-IDR slice,
-        // reads as type 32 VPS) but rarely carry a zero layer id. nuh_temporal_id_plus1 == 0 is
-        // forbidden, a cheap H.264 reject too.
+        // HEVC NAL header (H.265 sec.7.3.1.2): forbidden_zero_bit(1), nal_unit_type(6), nuh_layer_id(6),
+        // nuh_temporal_id_plus1(3). H.264 header bytes alias HEVC types (0x41, a non-IDR slice, reads as VPS), but
+        // rarely with nuh_layer_id 0 and the mandatory nonzero nuh_temporal_id_plus1.
         if (nalPos + 1 < size && (nalHeader0 & 0x80) == 0) {
             const uint8_t nalHeader1 = p[nalPos + 1];
             const uint8_t temporalIdPlus1 = nalHeader1 & 0x07;
@@ -386,8 +364,8 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
                 if (hevcType >= 32 && hevcType <= 34 && layerIdZero) {
                     bit = static_cast<uint8_t>(1U << (hevcType - 32)); // VPS=0x01, SPS=0x02, PPS=0x04
                 } else if (hevcType >= 19 && hevcType <= 21 && layerIdZero && (hevc.seenMask & kHevcParamMask) != 0) {
-                    // IDR_W_RADL(19)/IDR_N_LP(20)/CRA(21) need a prior param set: H.264 bytes
-                    // 0x27/0x28 alias HEVC types 19/20.
+                    // IDR_W_RADL(19)/IDR_N_LP(20)/CRA(21) need a prior parameter set: H.264 bytes 0x27/0x28 alias types
+                    // 19/20.
                     bit = 0x08;
                 }
 
@@ -397,9 +375,8 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
             }
         }
 
-        // H.264 NAL header (1 byte, sec.7.3.1): forbidden_zero_bit(1)|nal_ref_idc(2)|type(5).
-        // Spec requires nal_ref_idc != 0 for SPS(7)/PPS(8)/IDR(5) (sec.7.4.1), which also rejects
-        // MPEG-2 slice start codes 0x01..0x1F.
+        // H.264 NAL header (sec.7.3.1): forbidden_zero_bit(1), nal_ref_idc(2), type(5). SPS, PPS and IDR have a nonzero
+        // nal_ref_idc (sec.7.4.1), which also rejects MPEG-2 slice start codes 0x01..0x1F.
         if ((nalHeader0 & 0x80) == 0 && (nalHeader0 & 0x60) != 0) {
             const uint8_t avcType = nalHeader0 & 0x1F;
             uint8_t bit = 0;
@@ -420,7 +397,7 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
         i = nalPos;
     }
 
-    // VPS is essentially HEVC-unique, so VPS + one more NAL suffices; without it, two param sets.
+    // A VPS is practically unique to HEVC, so one more type suffices; without it, two parameter sets.
     const int hevcHits = std::popcount(hevc.seenMask);
     const int hevcParams = std::popcount(static_cast<uint8_t>(hevc.seenMask & kHevcParamMask));
     const bool hevcOk = (hevcHits >= 2) && ((hevc.seenMask & 0x01) != 0 || hevcParams >= 2);
@@ -428,24 +405,23 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
     const bool avcOk = std::popcount(avc.seenMask) >= 2;
     const bool mpegOk = ((mpeg2.seenMask & 0x01) != 0) && ((mpeg2.seenMask & 0x06) != 0);
 
-    // Confirmed MPEG-2 voids avc/hevc (phantom hits from MPEG-2 start codes as NAL headers).
     const bool hevcFinal = hevcOk && !mpegOk;
     const bool avcFinal = avcOk && !mpegOk;
 
-    // More distinct NAL types wins; on equal hits the later buffer position wins.
+    // More distinct NAL types win, then the later position.
     AVCodecID best = AV_CODEC_ID_NONE;
     size_t bestPos = 0;
     int bestHits = 0;
 
     const auto consider = [&best, &bestPos, &bestHits](AVCodecID id, bool ok,
-                                                       const CodecEvidence &ev) noexcept -> void {
+                                                       const CodecEvidence &evidence) noexcept -> void {
         if (!ok) {
             return;
         }
-        const int hits = std::popcount(ev.seenMask);
-        if (best == AV_CODEC_ID_NONE || hits > bestHits || (hits == bestHits && ev.lastPos > bestPos)) {
+        const int hits = std::popcount(evidence.seenMask);
+        if (best == AV_CODEC_ID_NONE || hits > bestHits || (hits == bestHits && evidence.lastPos > bestPos)) {
             best = id;
-            bestPos = ev.lastPos;
+            bestPos = evidence.lastPos;
             bestHits = hits;
         }
     };
@@ -463,17 +439,16 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
 
 namespace {
 
-/// Bounds-checked bitstream reader for SPS parsing. Overrun returns 0 and sets a sticky
-/// flag; callers check HasOverrun() before committing parsed values.
+/// Bounds-checked bitstream reader. An overrun returns 0 and is sticky: check HasOverrun() before using the values.
 class BitReader {
   public:
     /// Reads @p bytes, which must outlive the reader.
     explicit BitReader(std::span<const uint8_t> bytes) noexcept : data{bytes} {}
 
-    /// True once a read or skip ran past the end: values parsed since are garbage.
+    /// True once a read or skip ran past the end.
     [[nodiscard]] auto HasOverrun() const noexcept -> bool { return overran; }
 
-    /// Read @p n bits (n in [0, 32]); returns 0 and sets overran on overrun.
+    /// Read @p n bits (0 to 32), MSB first.
     [[nodiscard]] auto ReadBits(int n) noexcept -> uint32_t {
         uint32_t value = 0;
         for (int i = 0; i < n; ++i) {
@@ -481,18 +456,17 @@ class BitReader {
                 overran = true;
                 return 0;
             }
-            const size_t byteIdx = bitPos / 8;
+            const size_t byteIndex = bitPos / 8;
             const unsigned bitInByte = 7U - static_cast<unsigned>(bitPos % 8);
-            // Unsigned before the shift: int promotion trips -Wsign-conversion against 0x01U.
-            const uint32_t byteVal = data[byteIdx];
-            value = (value << 1U) | ((byteVal >> bitInByte) & 0x01U);
+            // Unsigned before the shift, as int promotion trips -Wsign-conversion.
+            const uint32_t byteValue = data[byteIndex];
+            value = (value << 1U) | ((byteValue >> bitInByte) & 0x01U);
             ++bitPos;
         }
         return value;
     }
 
-    /// Unsigned Exp-Golomb (H.264 sec.9.1 / HEVC sec.9.2). 32 leading zeros (malformed or
-    /// adversarial input) count as overrun.
+    /// Unsigned Exp-Golomb (H.264 sec.9.1, HEVC sec.9.2); 32 leading zeros, only in malformed input, count as overrun.
     [[nodiscard]] auto ReadUe() noexcept -> uint32_t {
         int leadingZeros = 0;
         while (leadingZeros < 32 && ReadBits(1) == 0 && !overran) {
@@ -517,14 +491,12 @@ class BitReader {
     }
 
   private:
-    std::span<const uint8_t> data; ///< Bytes being read
     size_t bitPos{0};              ///< Next bit, counted from the MSB of data[0]
+    std::span<const uint8_t> data; ///< Bytes being read
     bool overran{false};           ///< Sticky: set by the first overrun
 };
 
-/// Returns a span over the payload (after the header) of the first Annex-B NAL of @p targetType,
-/// or an empty span. H.264: type = low 5 bits of byte 0, 1-byte header. HEVC: type = bits 1..6
-/// of byte 0 (H.265 sec.7.3.1.2), 2-byte header.
+/// Payload, after the NAL header, of the first Annex-B NAL of @p targetType (H.264 or HEVC); empty if none.
 [[nodiscard]] auto FindNal(std::span<const uint8_t> data, AVCodecID codec, uint8_t targetType) noexcept
     -> std::span<const uint8_t> {
     const size_t size = data.size();
@@ -540,18 +512,18 @@ class BitReader {
         }
         i = static_cast<size_t>(found - p);
 
-        const size_t startCodeLen = AnnexBStartCodeLength(p, size, i);
-        if (startCodeLen == 0) {
+        const size_t startCodeLength = AnnexBStartCodeLength(p, size, i);
+        if (startCodeLength == 0) {
             ++i;
             continue;
         }
-        const size_t nalPos = i + startCodeLen;
+        const size_t nalPos = i + startCodeLength;
         if (nalPos >= size) {
             break;
         }
 
         uint8_t nalType = 0;
-        size_t headerLen = 0;
+        size_t headerLength = 0;
         if (codec == AV_CODEC_ID_H264) {
             // Reject forbidden_zero_bit != 0.
             if ((p[nalPos] & 0x80) != 0) {
@@ -559,7 +531,7 @@ class BitReader {
                 continue;
             }
             nalType = p[nalPos] & 0x1F;
-            headerLen = 1;
+            headerLength = 1;
         } else if (codec == AV_CODEC_ID_HEVC) {
             // Reject forbidden_zero_bit != 0.
             if (nalPos + 1 >= size || (p[nalPos] & 0x80) != 0) {
@@ -567,13 +539,13 @@ class BitReader {
                 continue;
             }
             nalType = (p[nalPos] >> 1) & 0x3F;
-            headerLen = 2;
+            headerLength = 2;
         } else {
             return {};
         }
 
         if (nalType == targetType) {
-            const size_t payloadStart = nalPos + headerLen;
+            const size_t payloadStart = nalPos + headerLength;
             if (payloadStart >= size) {
                 return {};
             }
@@ -593,10 +565,9 @@ class BitReader {
     return {};
 }
 
-/// True iff @p profileIdc carries the extended SPS fields (chroma_format_idc,
-/// bit_depth_luma_minus8 and the rest of H.264 sec.7.3.2.1.1). Not the same as high bit depth:
-/// High(100) and Scalable Baseline(83) are 8-bit but carry the syntax, which the cursor must cross.
-[[nodiscard]] constexpr auto HasH264ExtendedSpsFields(int profileIdc) noexcept -> bool {
+/// True iff the SPS of @p profileIdc carries chroma_format_idc, bit_depth_luma_minus8 and the rest of H.264
+/// sec.7.3.2.1.1. That includes 8-bit profiles such as High, whose fields must be crossed too.
+[[nodiscard]] constexpr auto HasH264ExtendedSps(int profileIdc) noexcept -> bool {
     switch (profileIdc) {
         case 44:  // CAVLC 4:4:4 Intra
         case 83:  // Scalable Baseline
@@ -617,18 +588,18 @@ class BitReader {
     }
 }
 
-/// Returns @p nal with emulation-prevention bytes (00 00 03) removed, as bit-field parsing
-/// requires (H.264 sec.7.4.1.1, HEVC sec.7.4.2.4).
-[[nodiscard]] auto StripEmulationPreventionBytes(std::span<const uint8_t> nal) noexcept -> std::vector<uint8_t> {
+/// A copy of @p nal without emulation prevention bytes (H.264 sec.7.4.1.1, HEVC sec.7.4.2.4), as bit-field parsing
+/// requires.
+[[nodiscard]] auto StripEmulationBytes(std::span<const uint8_t> nal) noexcept -> std::vector<uint8_t> {
     std::vector<uint8_t> rbsp;
     rbsp.reserve(nal.size());
     const size_t n = nal.size();
     for (size_t i = 0; i < n; ++i) {
-        // An EPB is followed only by 0x00..0x03 (H.264 sec.7.4.1.1); `00 00 03 <other>` is malformed.
+        // Only 0x00..0x03 may follow (H.264 sec.7.4.1.1); anything else is malformed.
         if (i + 3 < n && nal[i] == 0x00 && nal[i + 1] == 0x00 && nal[i + 2] == 0x03 && nal[i + 3] <= 0x03) {
             rbsp.push_back(0x00);
             rbsp.push_back(0x00);
-            i += 2; // skip the 0x03 stuffing byte
+            i += 2; // skip the 0x03
         } else {
             rbsp.push_back(nal[i]);
         }
@@ -636,9 +607,7 @@ class BitReader {
     return rbsp;
 }
 
-/// Parse H.264 SPS for profile / level / bit depth. chroma_format_idc is read only to reach
-/// bit_depth_luma_minus8 (the pipeline is 4:2:0 only); profiles without the extended fields
-/// (HasH264ExtendedSpsFields()) are 8-bit.
+/// Profile, level and bit depth of an H.264 SPS; profiles without extended fields (HasH264ExtendedSps()) are 8-bit.
 [[nodiscard]] auto ParseH264Sps(std::span<const uint8_t> sps) noexcept -> VideoStreamInfo {
     VideoStreamInfo info;
     info.codecId = AV_CODEC_ID_H264;
@@ -646,11 +615,11 @@ class BitReader {
         return info;
     }
 
-    // profile_idc, constraint_set_flags, level_idc: the first three bytes.
+    // The SPS starts with profile_idc, constraint_set_flags and level_idc.
     info.profile = static_cast<int>(sps[0]);
     info.level = static_cast<int>(sps[2]);
 
-    const std::vector<uint8_t> rbsp = StripEmulationPreventionBytes(sps.subspan(3));
+    const std::vector<uint8_t> rbsp = StripEmulationBytes(sps.subspan(3));
     BitReader br{std::span<const uint8_t>{rbsp.data(), rbsp.size()}};
 
     (void)br.ReadUe(); // seq_parameter_set_id
@@ -658,7 +627,7 @@ class BitReader {
         return info;
     }
 
-    if (HasH264ExtendedSpsFields(info.profile)) {
+    if (HasH264ExtendedSps(info.profile)) {
         const uint32_t chromaFormatIdc = br.ReadUe();
         if (chromaFormatIdc == 3) {
             (void)br.ReadBits(1); // separate_colour_plane_flag
@@ -677,15 +646,15 @@ class BitReader {
     return info;
 }
 
-/// Parse HEVC SPS for profile / level / bit depth / coded size: profile_tier_level (H.265
-/// sec.7.3.3), then seq_parameter_set_rbsp (sec.7.3.2.2.1). chroma_format_idc is only crossed.
+/// Profile, level, bit depth and coded size of an HEVC SPS: profile_tier_level (H.265 sec.7.3.3), then
+/// seq_parameter_set_rbsp (sec.7.3.2.2.1).
 [[nodiscard]] auto ParseHevcSps(std::span<const uint8_t> sps) noexcept -> VideoStreamInfo {
     VideoStreamInfo info;
     info.codecId = AV_CODEC_ID_HEVC;
     if (sps.size() < 2) {
         return info;
     }
-    const std::vector<uint8_t> rbsp = StripEmulationPreventionBytes(sps);
+    const std::vector<uint8_t> rbsp = StripEmulationBytes(sps);
     BitReader br{std::span<const uint8_t>{rbsp.data(), rbsp.size()}};
 
     br.Skip(4); // sps_video_parameter_set_id
@@ -702,7 +671,7 @@ class BitReader {
 
     std::array<bool, 8> subProfilePresent{};
     std::array<bool, 8> subLevelPresent{};
-    // Spec cap is 6; the clamp only guards .at() (the 3-bit field already stays below 8).
+    // The spec allows 6 and the field 7; the clamp only guards at().
     const uint32_t subLayerLimit = std::min<uint32_t>(maxSubLayersMinus1, 8U);
     for (uint32_t i = 0; i < subLayerLimit; ++i) {
         subProfilePresent.at(i) = br.ReadBits(1) != 0;
@@ -722,7 +691,6 @@ class BitReader {
         }
     }
 
-    // seq_parameter_set_rbsp() fields after profile_tier_level():
     (void)br.ReadUe(); // sps_seq_parameter_set_id
     const uint32_t chromaFormatIdc = br.ReadUe();
     if (chromaFormatIdc == 3) {
@@ -749,10 +717,9 @@ class BitReader {
     return info;
 }
 
-/// Parse the MPEG-2 sequence_header (ISO 13818-2 sec.6.2.2.1) for coded size and the following
-/// sequence_extension (0xB5) for progressive_sequence, the authoritative interlace verdict (see
-/// ShouldDeinterlaceFrame), and chroma_format: 4:2:2 (contribution feeds) has no VA-API decode.
-[[nodiscard]] auto ParseMpeg2SequenceHeader(std::span<const uint8_t> data) noexcept -> VideoStreamInfo {
+/// Coded size from the MPEG-2 sequence_header (ISO 13818-2 sec.6.2.2.1); progressive_sequence, the interlace verdict
+/// (see ShouldDeinterlace()), and chroma_format from the following sequence_extension.
+[[nodiscard]] auto ParseMpeg2Sequence(std::span<const uint8_t> data) noexcept -> VideoStreamInfo {
     VideoStreamInfo info;
     info.codecId = AV_CODEC_ID_MPEG2VIDEO;
 
@@ -769,36 +736,34 @@ class BitReader {
         }
         i = static_cast<size_t>(found - p);
 
-        const size_t startCodeLen = AnnexBStartCodeLength(p, size, i);
-        if (startCodeLen == 0) {
+        const size_t startCodeLength = AnnexBStartCodeLength(p, size, i);
+        if (startCodeLength == 0) {
             ++i;
             continue;
         }
-        const size_t headerPos = i + startCodeLen;
+        const size_t headerPos = i + startCodeLength;
         if (headerPos + 4 > size) {
             break;
         }
-        if (!info.hasSps) { // scanning for sequence_header_code: horizontal_size(12) + vertical_size(12)
+        if (!info.hasSps) { // sequence_header: horizontal_size(12), vertical_size(12)
             if (p[headerPos] == 0xB3) {
-                const uint32_t hv = ReadBe24(p + headerPos + 1);
-                info.codedWidth = static_cast<int>((hv >> 12) & 0x0FFF);
-                info.codedHeight = static_cast<int>(hv & 0x0FFF);
+                const uint32_t sizeBits = ReadBe24(p + headerPos + 1);
+                info.codedWidth = static_cast<int>((sizeBits >> 12) & 0x0FFF);
+                info.codedHeight = static_cast<int>(sizeBits & 0x0FFF);
                 info.hasSps = info.codedWidth > 0 && info.codedHeight > 0;
             }
             i = headerPos;
             continue;
         }
-        // The first start code after the sequence_header decides. MPEG-2 mandates the
-        // sequence_extension here (id 0x1 in byte +1's top nibble; progressive_sequence is bit 3 of
-        // byte +2). Any other start code means MPEG-1 (also detected as mpeg2video), always
-        // progressive, so the caller never blocks on it. A 0xB5 with another extension id is
-        // malformed: the verdict stays unset and the caller retries rather than assume progressive.
+        // MPEG-2 mandates the sequence_extension (0xB5, id 0x1) as the next start code. Any other one means MPEG-1,
+        // also detected as mpeg2video and always progressive. Another extension id is malformed: the verdict stays
+        // unset and the caller retries.
         if (p[headerPos] == 0xB5 && (p[headerPos + 1] >> 4) == 0x1) {
-            info.hasStreamInterlaceInfo = true;
+            info.hasInterlaceInfo = true;
             info.streamInterlaced = (p[headerPos + 2] & 0x08) == 0;
             info.mpeg2Chroma422 = (p[headerPos + 2] & 0x06) == 0x04; // chroma_format 2
         } else if (p[headerPos] != 0xB5) {
-            info.hasStreamInterlaceInfo = true; // MPEG-1: no sequence_extension -> progressive
+            info.hasInterlaceInfo = true; // MPEG-1: progressive
         }
         return info;
     }
@@ -822,8 +787,8 @@ auto ProbeVideoSps(AVCodecID codec, std::span<const uint8_t> accessUnit) noexcep
             return ParseHevcSps(sps);
         }
     } else if (codec == AV_CODEC_ID_MPEG2VIDEO) {
-        return ParseMpeg2SequenceHeader(accessUnit);
+        return ParseMpeg2Sequence(accessUnit);
     }
-    // No parameter set found, or a codec without in-band parsing: hasSps stays false.
+    // No parameter set, or a codec without in-band parsing: hasSps stays false.
     return info;
 }

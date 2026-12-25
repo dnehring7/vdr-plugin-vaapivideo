@@ -4,25 +4,15 @@
  * @file hyperion.cpp
  * @brief Hyperion.ng FlatBuffers client: the displayed surface, GPU-scaled, sent as RGB24 over TCP.
  *
- * Hyperion's FlatBuffers server takes requests framed by a 4-byte big-endian length and answers each with a Reply.
- * The requests are encoded by hand from hyperion_request.fbs, so no FlatBuffers library is needed. RGB24, not NV12:
- * Hyperion converts NV12 with a fixed BT.601 matrix, which shifts BT.709 and BT.2020 hues, and every hyperion.ng and
- * HyperHDR release takes RGB24.
+ * Requests are framed by a 4-byte big-endian length and encoded by hand from hyperion_request.fbs, which saves the
+ * FlatBuffers library. They carry RGB24, as Hyperion converts NV12 with a fixed BT.601 matrix, which shifts BT.709 and
+ * BT.2020 hues.
  */
 
 #include "hyperion.h"
 #include "common.h"
 #include "config.h"
 #include "display.h"
-
-// POSIX
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/poll.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
 
 // C++ Standard Library
 #include <algorithm>
@@ -45,6 +35,15 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+// POSIX
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 // FFmpeg
 #pragma GCC diagnostic push
@@ -77,70 +76,63 @@ extern "C" {
 namespace {
 
 // --- Sender thread ---
-constexpr int HYPERION_AMBIENT_POLL_MS = 200; ///< Pace of the client while nothing or an effect is picked
-/// 25 images per second: Hyperion's smoothing updates the LEDs at 25 Hz by default, so more are never shown.
-constexpr int HYPERION_FRAME_INTERVAL_MS = 40;
-constexpr int HYPERION_IDLE_POLL_MS = 1000; ///< How often a switched-off client looks at the setting
-/// Shutdown() logs once when the thread takes this long to end (a DNS lookup or a VA call holds it).
-constexpr uint64_t HYPERION_SLOW_STOP_MS = 1000;
-constexpr uint64_t HYPERION_STOP_POLL_MS = 50; ///< Longest socket wait between two looks at `stopping`
-/// Pace of the client during a test pattern: the LEDs follow a new phase within this.
-constexpr int HYPERION_TEST_POLL_MS = 10;
+constexpr int HYPERION_AMBIENT_POLL_MS = 200;    ///< Pace while nothing or an effect is picked
+constexpr int HYPERION_FRAME_INTERVAL_MS = 40;   ///< Hyperion updates the LEDs at 25 Hz by default
+constexpr int HYPERION_IDLE_POLL_MS = 1000;      ///< Pace while switched off
+constexpr uint64_t HYPERION_SLOW_STOP_MS = 1000; ///< Shutdown() logs once when the thread takes this long to end
+constexpr uint64_t HYPERION_STOP_POLL_MS = 50;   ///< Longest socket wait between two looks at `stopping`
+constexpr int HYPERION_TEST_POLL_MS = 10;        ///< Pace during a test pattern
 
 // --- FlatBuffers server ---
+/// Union tag from hyperion_request.fbs.
 ///@{
-/// Union tag from hyperion_request.fbs: Command {Color, Image, Clear, Register}, ImageType {RawImage, NV12Image}.
 constexpr uint32_t HYPERION_COMMAND_IMAGE = 2;
 constexpr uint32_t HYPERION_COMMAND_REGISTER = 4;
 constexpr uint32_t HYPERION_IMAGE_RAW = 1;
 ///@}
-/// Bound on one connect attempt per address, and on one request with its reply, however the bytes trickle.
+/// Limit of one connect attempt per address, and of one request with its reply.
 constexpr uint64_t HYPERION_IO_TIMEOUT_MS = 1000;
-/// Repeat an unchanged picture this often: Hyperion drops a client silent for its timeout, which can be as low as 1 s.
+/// Repeat interval of an unchanged picture: Hyperion drops a silent client after a timeout as low as 1 s.
 constexpr uint64_t HYPERION_KEEPALIVE_MS = 500;
-constexpr std::string_view HYPERION_ORIGIN = "VDR"; ///< Name Hyperion lists our priority under
+constexpr std::string_view HYPERION_ORIGIN = "VDR"; ///< Name of the priority in Hyperion
 constexpr int HYPERION_PRIORITY = 150;              ///< Inside Hyperion's FlatBuffers range 100-199; lower wins
 constexpr uint64_t HYPERION_RECONNECT_MS = 3000;    ///< Retry delay after a failed connection, from its end
-/// No current picture for this long closes the connection: it bridges a zap or a mode change, and ends the repeats
-/// of an old picture while captures fail.
+/// The connection closes this long after the last current picture, which bridges a zap or a mode change.
 constexpr uint64_t HYPERION_RELEASE_MS = 3000;
-constexpr uint32_t HYPERION_REPLY_MAX_BYTES = 65536; ///< A longer reply is corrupt (a Reply is a few dozen bytes)
+constexpr uint32_t HYPERION_REPLY_MAX_BYTES = 65536; ///< A longer reply is corrupt
 
-// --- Effects (JSON-RPC) ---
-/// Bound on waiting for a stopped effect's script to end; random.py, for one, finishes a 750 ms fade first.
+// --- Effects ---
+/// Limit of the wait for a stopped effect's script: random.py finishes a 750 ms fade first.
 constexpr uint64_t HYPERION_EFFECT_END_TIMEOUT_MS = 2000;
-/// Hyperion removes a cleared priority only at its 250 ms housekeeping, and an effect started there before that dies
-/// with it. Waited out after leaving the video priority; also the pace of the checks for a stopped effect's end.
+/// Hyperion removes a cleared priority only at its 250 ms housekeeping, and an effect started there earlier dies with
+/// it. Also the pace of the checks for a stopped effect's end.
 constexpr uint64_t HYPERION_EFFECT_SETTLE_MS = 250;
-constexpr int HYPERION_EFFECT_START_LIMIT = 3; ///< Starts of an effect that does not stay on before giving up
-/// Check this long after its start that an effect runs at our priority, which also catches a late clear.
-constexpr uint64_t HYPERION_EFFECT_VERIFY_MS = 1000;
+constexpr int HYPERION_EFFECT_START_LIMIT = 3;           ///< Starts of an effect that does not stay on
+constexpr uint64_t HYPERION_EFFECT_VERIFY_MS = 1000;     ///< Delay of the check that a started effect is still on
 constexpr int HYPERION_JSON_DEPTH_MAX = 32;              ///< Nesting bound of the JSON parser
 constexpr size_t HYPERION_JSON_HEADER_MAX_BYTES = 16384; ///< Longer HTTP headers are not Hyperion's
-/// Name Hyperion lists our effects under; its JSON-RPC wants 4 to 20 characters, so not HYPERION_ORIGIN.
+/// Name of the effects in Hyperion: 4 to 20 characters, so not HYPERION_ORIGIN.
 constexpr std::string_view HYPERION_JSON_ORIGIN = "VDR vaapivideo";
-/// Hyperion's web server, whose JSON-RPC runs effects: the FlatBuffers server has no effect command.
-constexpr std::string_view HYPERION_JSON_PORT = "8090";
+constexpr std::string_view HYPERION_JSON_PORT = "8090"; ///< Port of Hyperion's web server, which takes JSON-RPC
 constexpr size_t HYPERION_JSON_REPLY_MAX_BYTES = size_t{4} << 20; ///< Longer JSON answers are not Hyperion's
-/// Bound on one JSON-RPC request and its answer; serverinfo answers with about 50 KiB.
-constexpr uint64_t HYPERION_JSON_TIMEOUT_MS = 2000;
+constexpr uint64_t HYPERION_JSON_TIMEOUT_MS = 2000; ///< Limit of one request with its answer (serverinfo: about 50 KiB)
 
 // --- Capture ---
-/// Retry delay after a failed scale or download, so a refusing GPU is not asked 25 times a second under the VA lock.
+/// Retry delay after a failed capture, or a refusing GPU is asked 25 times a second under the VA lock.
 constexpr uint64_t HYPERION_CAPTURE_RETRY_MS = 500;
+/// Image sent to Hyperion, 16:9. Hyperion snaps LED areas to whole pixels: 128x72 is too coarse for a letterboxed film,
+/// more than 256x144 only costs CPU and bandwidth.
 ///@{
-/// Image sent to Hyperion, 16:9. Hyperion snaps LED areas and the black border to whole pixels: 128x72 put the edge
-/// LEDs of a letterboxed film up to two rows off, and more than 256x144 only costs Hyperion CPU and bandwidth.
 constexpr int HYPERION_IMAGE_HEIGHT = 144;
 constexpr int HYPERION_IMAGE_WIDTH = 256;
 ///@}
 constexpr size_t HYPERION_RGB_BYTES = size_t{HYPERION_IMAGE_WIDTH} * HYPERION_IMAGE_HEIGHT * 3; ///< RGB24 image size
 constexpr uint64_t HYPERION_SCALER_RETRY_MS = 10000; ///< Retry delay after a failed VPP setup
-/// The VPP scales to this multiple of the image size and the CPU averages each square. Scaling 7-15x down in one step
-/// the VPP aliases, and fine detail makes the LEDs flicker; at twice the size each LED matches an area average.
+/// The VPP scales to this multiple and the CPU averages each square: 7-15x down in one step, the VPP aliases, and fine
+/// detail makes the LEDs flicker.
 constexpr int HYPERION_SUPERSAMPLE = 2;
-///@{
 /// Size the VPP scales to.
+///@{
 constexpr int HYPERION_VPP_HEIGHT = HYPERION_IMAGE_HEIGHT * HYPERION_SUPERSAMPLE;
 constexpr int HYPERION_VPP_WIDTH = HYPERION_IMAGE_WIDTH * HYPERION_SUPERSAMPLE;
 ///@}
@@ -186,9 +178,7 @@ auto cHyperionClient::Shutdown() -> void {
         return;
     }
     wakeup.Signal();
-    // No Cancel(): it kills the thread without joining, possibly inside a VA call that still uses what is released
-    // below. Action() sees `stopping` within HYPERION_STOP_POLL_MS (HYPERION_EFFECT_SETTLE_MS while an effect stops);
-    // only a DNS lookup or a VA call takes longer.
+    // No Cancel(): it may kill the thread inside a VA call that still uses what is released below.
     const cTimeMs slowStop(static_cast<int>(HYPERION_SLOW_STOP_MS));
     bool slowLogged = false;
     while (!hasExited.load(std::memory_order_acquire)) {
@@ -204,7 +194,7 @@ auto cHyperionClient::Shutdown() -> void {
     }
 
     Disconnect("stopping");
-    // An effect we started would outlive VDR. Bounded, but not watching `stopping`, which is set by now.
+    // An effect would outlive VDR. Its stop must not watch `stopping`, which is set by now.
     if (!appliedEffect.empty()) {
         const std::atomic<bool> noAbort{false};
         if (std::string failure; !StopEffect(noAbort, failure)) {
@@ -225,19 +215,18 @@ auto cHyperionClient::Shutdown() -> void {
 // ============================================================================
 
 auto cHyperionClient::Action() -> void {
-    uint32_t generation = vaapiConfig.hyperionServerGeneration.load(std::memory_order_acquire);
+    uint32_t gen = vaapiConfig.hyperionServerGen.load(std::memory_order_acquire);
     server = vaapiConfig.GetHyperionServer();
-    uint32_t ambientGeneration = vaapiConfig.ambientGeneration.load(std::memory_order_acquire);
+    uint32_t ambientGen = vaapiConfig.ambientGen.load(std::memory_order_acquire);
     AmbientSetting ambient = vaapiConfig.GetAmbient();
     uint64_t lastPictureMs = 0; // when the picture on screen was last the one in imagePacket
 
     while (!stopping.load(std::memory_order_acquire)) {
-        // Another server: stop our effect on the old one (one try, it may be gone), then try the new one at once.
-        if (const uint32_t current = vaapiConfig.hyperionServerGeneration.load(std::memory_order_acquire);
-            current != generation) {
-            generation = current;
+        // Stop the effect on the old server with one try, as it may be gone.
+        if (const uint32_t current = vaapiConfig.hyperionServerGen.load(std::memory_order_acquire); current != gen) {
+            gen = current;
             if (std::string failure; !StopEffect(stopping, failure)) {
-                appliedEffect.clear(); // the old server is out of reach: forget it
+                appliedEffect.clear();
             }
             Disconnect("server changed");
             JsonDisconnect();
@@ -250,9 +239,8 @@ auto cHyperionClient::Action() -> void {
             videoProblem.clear();
             effectProblem.clear();
         }
-        if (const uint32_t current = vaapiConfig.ambientGeneration.load(std::memory_order_acquire);
-            current != ambientGeneration) {
-            ambientGeneration = current;
+        if (const uint32_t current = vaapiConfig.ambientGen.load(std::memory_order_acquire); current != ambientGen) {
+            ambientGen = current;
             ambient = vaapiConfig.GetAmbient();
             effectRefused.clear();
             effectProblem.clear();
@@ -262,7 +250,7 @@ auto cHyperionClient::Action() -> void {
         const uint64_t now = cTimeMs::Now();
         const uint32_t test = vaapiConfig.hyperionTest.load(std::memory_order_acquire);
 
-        // Stop an effect no longer wanted, also under a test pattern; a failed stop is retried with the next request.
+        // A failed stop is retried after jsonRetryDueMs.
         if (!appliedEffect.empty() && (!enabled || test != 0 || ambient.mode != AmbientMode::Effect) &&
             now >= jsonRetryDueMs) {
             if (std::string failure; !StopEffect(stopping, failure)) {
@@ -281,7 +269,7 @@ auto cHyperionClient::Action() -> void {
             continue;
         }
         if (test != 0) {
-            // Our test images clear an effect we could not stop: it is started again after the test.
+            // The test replaces an effect that could not be stopped: start it again afterwards.
             effectLost = effectLost || !appliedEffect.empty();
             RunTest(test, now);
             PublishStatus(sock < 0 && !videoProblem.empty() ? HyperionActivity::Failing : HyperionActivity::Test,
@@ -290,21 +278,20 @@ auto cHyperionClient::Action() -> void {
             continue;
         }
         if (testShown != 0) {
-            // Test over: disconnecting takes its picture out of Hyperion, and the pick starts afresh.
+            // Disconnecting takes the test picture out of Hyperion.
             testShown = 0;
             Disconnect("test pattern ended");
             effectStartDueMs = now + HYPERION_EFFECT_SETTLE_MS;
             imageSerial = 0;
             imageUnsent = false;
         }
-        // Effect names: once per server when Hyperion is first reached, and whenever a menu or AMBI asks.
         if (now >= jsonRetryDueMs && (vaapiConfig.hyperionEffectsWanted.exchange(false, std::memory_order_acq_rel) ||
                                       (!effectsListed && (sock >= 0 || ambient.mode == AmbientMode::Effect)))) {
             ListEffects();
         }
 
         if (ambient.mode != AmbientMode::Video) {
-            // Closing the FlatBuffers connection hands the video priority back; an effect then takes it.
+            // Closing the FlatBuffers connection frees the priority for the effect.
             if (sock >= 0) {
                 Disconnect("ambient light set to an effect or off");
                 effectStartDueMs = now + HYPERION_EFFECT_SETTLE_MS;
@@ -329,8 +316,7 @@ auto cHyperionClient::Action() -> void {
         }
 
         if (sock >= 0 || now >= retryDueMs) {
-            // Hold the shown surface only for the capture, not across the network waits: a slow server must not
-            // hold a surface of the filter's pool. After a failed capture, not before the retry is due.
+            // Hold the shown surface only for the capture: a slow server must not keep it from the filter's pool.
             bool current = false; // the picture on screen is the one in imagePacket
             if (now >= captureRetryDueMs) {
                 const cVaapiDisplay::ShownSurface shown = display->RefShownSurface(imageSerial);
@@ -351,7 +337,7 @@ auto cHyperionClient::Action() -> void {
             } else if (sock < 0 && !Connect()) {
                 retryDueMs = cTimeMs::Now() + HYPERION_RECONNECT_MS;
             } else if (imageUnsent || now - lastSendMs >= HYPERION_KEEPALIVE_MS) {
-                // A new picture, or the last one again without GPU work (pause, still, unreleased gap).
+                // A pause, a still or a short gap repeats the last picture, without GPU work.
                 const bool repeat = !imageUnsent;
                 if (SendImage()) {
                     imageUnsent = false;
@@ -369,7 +355,7 @@ auto cHyperionClient::Action() -> void {
         constexpr auto kInterval = static_cast<uint64_t>(HYPERION_FRAME_INTERVAL_MS);
         wakeup.Wait(spent < kInterval ? static_cast<int>(kInterval - spent) : 1);
     }
-    hasExited.store(true, std::memory_order_release); // the last access to the display and the VA state is behind
+    hasExited.store(true, std::memory_order_release); // the display and the VA state are not used after this
 }
 
 // ============================================================================
@@ -386,7 +372,7 @@ struct FreeAddrInfo {
 };
 
 /// ECANCELED once @p abort is set, ETIMEDOUT once @p deadlineMs has passed, else 0. Checked before every send and
-/// receive, not only before a wait: a peer trickling bytes must not hold a request past its deadline or a stop.
+/// receive, as trickled bytes keep WaitForSocket() from timing out.
 [[nodiscard]] auto DeadlineError(uint64_t deadlineMs, const std::atomic<bool> &abort) -> int {
     if (abort.load(std::memory_order_acquire)) {
         return ECANCELED;
@@ -394,8 +380,8 @@ struct FreeAddrInfo {
     return cTimeMs::Now() >= deadlineMs ? ETIMEDOUT : 0;
 }
 
-/// Wait until @p fd is ready for @p events, @p stopping is set or @p deadlineMs passes. 0 when ready or failed (the
-/// next call on the socket reports that), else ECANCELED, ETIMEDOUT or poll()'s errno.
+/// Wait for @p events on @p fd. 0 when ready or failed (the next call on the socket reports that), else ECANCELED,
+/// ETIMEDOUT or poll()'s errno.
 [[nodiscard]] auto WaitForSocket(int fd, short events, uint64_t deadlineMs, const std::atomic<bool> &stopping) -> int {
     pollfd entry{.fd = fd, .events = events, .revents = 0};
     while (!stopping.load(std::memory_order_acquire)) {
@@ -414,8 +400,8 @@ struct FreeAddrInfo {
     return ECANCELED;
 }
 
-/// Open a non-blocking TCP connection to the host of @p server ("host[:port]") at @p port, or at the server's own
-/// port when @p port is empty; each address gets HYPERION_IO_TIMEOUT_MS. -1 with the reason in @p failure.
+/// Non-blocking TCP connection to the host of @p server ("host[:port]"), at @p port unless that is empty; -1 with the
+/// reason in @p failure.
 [[nodiscard]] auto OpenTcp(std::string_view server, std::string_view port, const std::atomic<bool> &abort,
                            std::string &failure) -> int {
     const auto address = ParseHyperionServer(server);
@@ -436,7 +422,7 @@ struct FreeAddrInfo {
     }
     const std::unique_ptr<addrinfo, FreeAddrInfo> list{found};
     for (const addrinfo *candidate = list.get(); candidate != nullptr; candidate = candidate->ai_next) {
-        // Also after a lookup that took long: a stop tries no further address.
+        // A stop may have come during the lookup.
         if (abort.load(std::memory_order_acquire)) {
             failure = std::strerror(ECANCELED);
             break;
@@ -447,8 +433,7 @@ struct FreeAddrInfo {
             failure = std::strerror(errno);
             continue;
         }
-        // Non-blocking, so each wait watches `abort`. TCP_NODELAY: each request waits for its answer, and Nagle would
-        // hold back its last segment for a delayed ACK.
+        // TCP_NODELAY, or Nagle holds back a request's last segment for a delayed ACK.
         int error = connect(fd, candidate->ai_addr, candidate->ai_addrlen) == 0 ? 0 : errno;
         if (error == EINPROGRESS) {
             error = WaitForSocket(fd, POLLOUT, cTimeMs::Now() + HYPERION_IO_TIMEOUT_MS, abort);
@@ -470,8 +455,7 @@ struct FreeAddrInfo {
     return -1;
 }
 
-/// Send all of @p data on the non-blocking @p fd by @p deadlineMs: 0, else the reason (ETIMEDOUT, ECANCELED, or
-/// send()'s errno).
+/// Send all of @p data on the non-blocking @p fd by @p deadlineMs: 0, else ETIMEDOUT, ECANCELED or send()'s errno.
 template <typename Byte>
 [[nodiscard]] auto SendAll(int fd, std::span<const Byte> data, uint64_t deadlineMs, const std::atomic<bool> &abort)
     -> int {
@@ -496,126 +480,125 @@ template <typename Byte>
 
 // --- FlatBuffers requests ---
 /// Append @p value as @p bytes little-endian bytes (FlatBuffers byte order).
-auto AppendLe(std::vector<uint8_t> &buf, uint64_t value, size_t bytes) -> void {
+auto AppendLe(std::vector<uint8_t> &buffer, uint64_t value, size_t bytes) -> void {
     for (size_t i = 0; i < bytes; ++i) {
-        buf.push_back(static_cast<uint8_t>(value >> (8U * i)));
+        buffer.push_back(static_cast<uint8_t>(value >> (8U * i)));
     }
 }
 
 /// Append a string and return its position.
-auto AppendString(std::vector<uint8_t> &buf, std::string_view text) -> size_t {
-    const size_t pos = buf.size();
-    AppendLe(buf, text.size(), 4);
-    buf.insert(buf.end(), text.begin(), text.end());
-    buf.resize((buf.size() + 1 + 3) & ~size_t{3}); // the terminator, then padding
+auto AppendString(std::vector<uint8_t> &buffer, std::string_view text) -> size_t {
+    const size_t pos = buffer.size();
+    AppendLe(buffer, text.size(), 4);
+    buffer.insert(buffer.end(), text.begin(), text.end());
+    buffer.resize((buffer.size() + 1 + 3) & ~size_t{3}); // the terminator, then padding
     return pos;
 }
 
-/// Append a table, its vtable in front, and return the table's position. Every field takes a 4-byte slot (an int, a
-/// union tag in its low byte, or an offset LinkField() fills in), which keeps every object 4-byte aligned.
-auto AppendTable(std::vector<uint8_t> &buf, std::initializer_list<uint32_t> slots) -> size_t {
-    const size_t vtable = buf.size();
-    AppendLe(buf, 4 + (2 * slots.size()), 2); // vtable size
-    AppendLe(buf, 4 + (4 * slots.size()), 2); // table size
+/// Append a table behind its vtable and return the table's position. Every field is a 4-byte slot (an int, a union tag
+/// in its low byte, or an offset for LinkField()), which keeps every object 4-byte aligned.
+auto AppendTable(std::vector<uint8_t> &buffer, std::initializer_list<uint32_t> slots) -> size_t {
+    const size_t vtable = buffer.size();
+    AppendLe(buffer, 4 + (2 * slots.size()), 2); // vtable size
+    AppendLe(buffer, 4 + (4 * slots.size()), 2); // table size
     for (size_t i = 0; i < slots.size(); ++i) {
-        AppendLe(buf, 4 + (4 * i), 2); // field i's offset in the table
+        AppendLe(buffer, 4 + (4 * i), 2); // field i's offset in the table
     }
-    buf.resize((buf.size() + 3) & ~size_t{3});
-    const size_t table = buf.size();
-    AppendLe(buf, table - vtable, 4); // soffset: the vtable lies this far before the table
+    buffer.resize((buffer.size() + 3) & ~size_t{3});
+    const size_t table = buffer.size();
+    AppendLe(buffer, table - vtable, 4); // soffset: the vtable lies this far before the table
     for (const uint32_t slot : slots) {
-        AppendLe(buf, slot, 4);
+        AppendLe(buffer, slot, 4);
     }
     return table;
 }
 
 /// Append a [ubyte] vector of @p size zero bytes and return its position.
-auto AppendVector(std::vector<uint8_t> &buf, size_t size) -> size_t {
-    const size_t pos = buf.size();
-    AppendLe(buf, size, 4);
-    buf.resize((buf.size() + size + 3) & ~size_t{3});
+auto AppendVector(std::vector<uint8_t> &buffer, size_t size) -> size_t {
+    const size_t pos = buffer.size();
+    AppendLe(buffer, size, 4);
+    buffer.resize((buffer.size() + size + 3) & ~size_t{3});
     return pos;
 }
 
 /// Overwrite the 32-bit little-endian value at @p pos.
-auto StoreLe32(std::vector<uint8_t> &buf, size_t pos, uint32_t value) -> void {
+auto StoreLe32(std::vector<uint8_t> &buffer, size_t pos, uint32_t value) -> void {
     for (size_t i = 0; i < 4; ++i) {
-        buf.at(pos + i) = static_cast<uint8_t>(value >> (8U * i));
+        buffer.at(pos + i) = static_cast<uint8_t>(value >> (8U * i));
     }
 }
 
 /// Set the root to @p request and the big-endian length prefix.
-auto FinishRequest(std::vector<uint8_t> &buf, size_t request) -> void {
-    StoreLe32(buf, 4, static_cast<uint32_t>(request - 4));
-    const auto length = static_cast<uint32_t>(buf.size() - 4);
+auto FinishRequest(std::vector<uint8_t> &buffer, size_t request) -> void {
+    StoreLe32(buffer, 4, static_cast<uint32_t>(request - 4));
+    const auto length = static_cast<uint32_t>(buffer.size() - 4);
     for (size_t i = 0; i < 4; ++i) {
-        buf.at(i) = static_cast<uint8_t>(length >> (8U * (3 - i)));
+        buffer.at(i) = static_cast<uint8_t>(length >> (8U * (3 - i)));
     }
 }
 
-/// Point offset field @p field of @p table at @p target. FlatBuffers offsets count forward from the field.
-auto LinkField(std::vector<uint8_t> &buf, size_t table, size_t field, size_t target) -> void {
+/// Point field @p field of @p table at @p target; FlatBuffers offsets count forward from the field.
+auto LinkField(std::vector<uint8_t> &buffer, size_t table, size_t field, size_t target) -> void {
     const size_t slot = table + 4 + (4 * field);
-    StoreLe32(buf, slot, static_cast<uint32_t>(target - slot));
+    StoreLe32(buffer, slot, static_cast<uint32_t>(target - slot));
 }
 
-/// A request buffer: Hyperion's length prefix, then the root offset. The FlatBuffer starts at byte 4, so it is
-/// 4-byte aligned like the buffer.
+/// A request buffer: Hyperion's length prefix, then the root offset, where the FlatBuffer starts.
 [[nodiscard]] auto StartRequest() -> std::vector<uint8_t> { return std::vector<uint8_t>(8); }
 
-/// Request{Image{RawImage{data, width, height}}} with zeroed RGB24 pixels at @p pixelOffset. The duration stays at
-/// its default, -1: the picture holds until the next one, and closing the connection clears it.
+/// Request{Image{RawImage{data, width, height}}} with zeroed RGB24 pixels at @p pixelOffset. The default duration, -1,
+/// holds the picture until the next one.
 [[nodiscard]] auto BuildImageRequest(size_t &pixelOffset) -> std::vector<uint8_t> {
-    std::vector<uint8_t> buf = StartRequest();
-    const size_t request = AppendTable(buf, {HYPERION_COMMAND_IMAGE, 0});
-    const size_t image = AppendTable(buf, {HYPERION_IMAGE_RAW, 0});
-    const size_t raw = AppendTable(buf, {0, HYPERION_IMAGE_WIDTH, HYPERION_IMAGE_HEIGHT});
-    const size_t data = AppendVector(buf, HYPERION_RGB_BYTES);
-    LinkField(buf, request, 1, image);
-    LinkField(buf, image, 1, raw);
-    LinkField(buf, raw, 0, data);
-    FinishRequest(buf, request);
+    std::vector<uint8_t> buffer = StartRequest();
+    const size_t request = AppendTable(buffer, {HYPERION_COMMAND_IMAGE, 0});
+    const size_t image = AppendTable(buffer, {HYPERION_IMAGE_RAW, 0});
+    const size_t raw = AppendTable(buffer, {0, HYPERION_IMAGE_WIDTH, HYPERION_IMAGE_HEIGHT});
+    const size_t data = AppendVector(buffer, HYPERION_RGB_BYTES);
+    LinkField(buffer, request, 1, image);
+    LinkField(buffer, image, 1, raw);
+    LinkField(buffer, raw, 0, data);
+    FinishRequest(buffer, request);
     pixelOffset = data + 4;
-    return buf;
+    return buffer;
 }
 
 /// Request{Register{origin, priority}}.
 [[nodiscard]] auto BuildRegisterRequest() -> std::vector<uint8_t> {
-    std::vector<uint8_t> buf = StartRequest();
-    const size_t request = AppendTable(buf, {HYPERION_COMMAND_REGISTER, 0});
-    const size_t reg = AppendTable(buf, {0, HYPERION_PRIORITY});
-    const size_t origin = AppendString(buf, HYPERION_ORIGIN);
-    LinkField(buf, request, 1, reg);
-    LinkField(buf, reg, 0, origin);
-    FinishRequest(buf, request);
-    return buf;
+    std::vector<uint8_t> buffer = StartRequest();
+    const size_t request = AppendTable(buffer, {HYPERION_COMMAND_REGISTER, 0});
+    const size_t registration = AppendTable(buffer, {0, HYPERION_PRIORITY});
+    const size_t origin = AppendString(buffer, HYPERION_ORIGIN);
+    LinkField(buffer, request, 1, registration);
+    LinkField(buffer, registration, 0, origin);
+    FinishRequest(buffer, request);
+    return buffer;
 }
 
 // --- FlatBuffers replies ---
 /// The fields of hyperion_reply.fbs this client acts on.
 struct HyperionReply {
-    std::string error;  ///< Why the request was refused; meaningful when `rejected`
-    int registered{-1}; ///< Our priority; -1 asks to register (again)
+    std::string error;  ///< Why the request was refused, if `rejected`
+    int registered{-1}; ///< This client's priority; -1 asks to register (again)
     bool rejected{};    ///< The reply carries an error
 };
 
-/// Little-endian value of @p bytes bytes at @p pos, nullopt past the end of @p buf.
-[[nodiscard]] auto ReadLe(std::span<const uint8_t> buf, size_t pos, size_t bytes) -> std::optional<uint32_t> {
-    if (pos > buf.size() || buf.size() - pos < bytes) {
+/// Little-endian value of @p bytes bytes at @p pos, nullopt past the end of @p buffer.
+[[nodiscard]] auto ReadLe(std::span<const uint8_t> buffer, size_t pos, size_t bytes) -> std::optional<uint32_t> {
+    if (pos > buffer.size() || buffer.size() - pos < bytes) {
         return std::nullopt;
     }
     uint32_t value = 0;
     for (size_t i = 0; i < bytes; ++i) {
-        value |= uint32_t{buf[pos + i]} << (8U * i);
+        value |= uint32_t{buffer[pos + i]} << (8U * i);
     }
     return value;
 }
 
-/// Decode a Reply table (error: field 0, registered: field 2); nullopt when malformed. Checked like FlatBuffers'
-/// verifier: vtable, table, fields and the terminated string all lie inside the message.
-[[nodiscard]] auto ParseReply(std::span<const uint8_t> msg) -> std::optional<HyperionReply> {
-    const auto table = ReadLe(msg, 0, 4);
-    const auto soffset = table ? ReadLe(msg, *table, 4) : std::nullopt;
+/// Decode a Reply table (error: field 0, registered: field 2), checked like FlatBuffers' verifier; nullopt when
+/// malformed.
+[[nodiscard]] auto ParseReply(std::span<const uint8_t> message) -> std::optional<HyperionReply> {
+    const auto table = ReadLe(message, 0, 4);
+    const auto soffset = table ? ReadLe(message, *table, 4) : std::nullopt;
     if (!soffset) {
         return std::nullopt;
     }
@@ -624,17 +607,17 @@ struct HyperionReply {
         return std::nullopt;
     }
     const auto vtable = static_cast<size_t>(vtablePos);
-    // vtable: its own size and the table's (both counting their header), then one 2-byte offset per field.
-    const auto vtableSize = ReadLe(msg, vtable, 2);
-    const auto tableSize = ReadLe(msg, vtable + 2, 2);
-    if (!vtableSize || !tableSize || *vtableSize < 4 || *vtableSize % 2 != 0 || msg.size() - vtable < *vtableSize ||
-        *tableSize < 4 || msg.size() - *table < *tableSize) {
+    // The vtable holds its own size, the table's and one 2-byte offset per field.
+    const auto vtableSize = ReadLe(message, vtable, 2);
+    const auto tableSize = ReadLe(message, vtable + 2, 2);
+    if (!vtableSize || !tableSize || *vtableSize < 4 || *vtableSize % 2 != 0 || message.size() - vtable < *vtableSize ||
+        *tableSize < 4 || message.size() - *table < *tableSize) {
         return std::nullopt;
     }
-    // Position of the 4-byte field @p index: 0 when the vtable leaves it out, nullopt when it overruns the table.
+    // Position of a 4-byte field: 0 when absent, nullopt when it overruns the table.
     const auto fieldPos = [&](size_t index) -> std::optional<size_t> {
         const size_t entry = 4 + (2 * index);
-        const uint32_t offset = entry + 2 <= *vtableSize ? ReadLe(msg, vtable + entry, 2).value_or(0) : 0;
+        const uint32_t offset = entry + 2 <= *vtableSize ? ReadLe(message, vtable + entry, 2).value_or(0) : 0;
         if (offset == 0) {
             return size_t{0};
         }
@@ -648,18 +631,18 @@ struct HyperionReply {
 
     HyperionReply reply;
     if (*errorPos != 0) {
-        // A forward offset (never 0) to the string: its 4-byte length, the bytes, then a NUL.
-        const size_t string = *errorPos + ReadLe(msg, *errorPos, 4).value_or(0);
-        const auto length = string != *errorPos ? ReadLe(msg, string, 4) : std::nullopt;
-        if (!length || msg.size() - (string + 4) <= *length || msg[string + 4 + *length] != 0) {
+        // The string's offset is never 0; its 4-byte length, the bytes and a NUL follow.
+        const size_t string = *errorPos + ReadLe(message, *errorPos, 4).value_or(0);
+        const auto length = string != *errorPos ? ReadLe(message, string, 4) : std::nullopt;
+        if (!length || message.size() - (string + 4) <= *length || message[string + 4 + *length] != 0) {
             return std::nullopt;
         }
-        const auto bytes = msg.subspan(string + 4, *length);
+        const auto bytes = message.subspan(string + 4, *length);
         reply.error.assign(bytes.begin(), bytes.end());
         reply.rejected = true;
     }
     if (*registeredPos != 0) {
-        const auto registered = ReadLe(msg, *registeredPos, 4);
+        const auto registered = ReadLe(message, *registeredPos, 4);
         if (!registered) {
             return std::nullopt;
         }
@@ -683,7 +666,7 @@ struct HyperionReply {
         return false;
     }
     connectFailure.clear();
-    needRegister = true;
+    needsRegister = true;
     lastSendMs = 0;
     rxBuffer.clear();
     isyslog("vaapivideo/hyperion: connected to '%s'", server.c_str());
@@ -712,7 +695,7 @@ auto cHyperionClient::Disconnect(std::string_view reason, bool failed) -> void {
 }
 
 [[nodiscard]] auto cHyperionClient::Exchange(std::span<const uint8_t> packet, std::string &failure) -> bool {
-    // One deadline for request and reply: per call, a server taking a few bytes at a time could stretch it forever.
+    // One deadline for both, or trickled replies could stretch it forever.
     const uint64_t deadlineMs = cTimeMs::Now() + HYPERION_IO_TIMEOUT_MS;
     if (const int error = SendAll(sock, packet, deadlineMs, stopping); error != 0) {
         failure = error == ETIMEDOUT ? "send timed out" : std::strerror(error);
@@ -751,10 +734,10 @@ auto cHyperionClient::PreparePackets() -> void {
                 failure = "request rejected: " + reply->error;
                 return false;
             }
-            // Each request is answered with our priority. A -1 comes unasked when Hyperion lost it (cleared in its UI,
-            // instance restarted); counted as an answer, it would shift every later answer by one.
+            // A -1 comes unasked when Hyperion lost the priority (cleared in its UI, instance restarted); counted as an
+            // answer, it would shift every later one.
             if (reply->registered < 0) {
-                needRegister = true;
+                needsRegister = true;
             } else if (reply->registered == HYPERION_PRIORITY) {
                 consumed = true;
             }
@@ -784,7 +767,7 @@ auto cHyperionClient::PreparePackets() -> void {
             }
         }
         if (error == ETIMEDOUT) {
-            // Without @p wait, only replies that never stop arrive until the deadline.
+            // Without `wait`, only endless replies reach the deadline.
             failure = wait ? "no reply" : "endless replies";
             return false;
         }
@@ -797,13 +780,13 @@ auto cHyperionClient::PreparePackets() -> void {
 
 [[nodiscard]] auto cHyperionClient::SendImage() -> bool {
     std::string failure;
-    // Take in an unasked request to register again first, so the Register goes out ahead of this image.
+    // Read an unasked request to register again first, so the Register goes out ahead of this image.
     if (!ReadReplies(false, cTimeMs::Now() + HYPERION_IO_TIMEOUT_MS, failure)) {
         Disconnect(failure, /*failed=*/true);
         return false;
     }
-    if (needRegister) {
-        needRegister = false;
+    if (needsRegister) {
+        needsRegister = false;
         if (!Exchange(registerPacket, failure)) {
             Disconnect(failure, /*failed=*/true);
             return false;
@@ -819,26 +802,39 @@ auto cHyperionClient::PreparePackets() -> void {
 }
 
 // ============================================================================
-// === EFFECTS (JSON-RPC) ===
+// === EFFECTS ===
 // ============================================================================
+
+auto cHyperionClient::JsonDisconnect() -> void {
+    if (jsonSock >= 0) {
+        close(jsonSock);
+        jsonSock = -1;
+    }
+}
+
+[[nodiscard]] auto cHyperionClient::JsonPeerClosed() -> bool {
+    if (jsonSock < 0) {
+        return false;
+    }
+    // Nothing is due on an idle connection: readable means closed, reset or out of step.
+    pollfd entry{.fd = jsonSock, .events = POLLIN, .revents = 0};
+    if (poll(&entry, 1, 0) <= 0) {
+        return false;
+    }
+    JsonDisconnect();
+    return true;
+}
 
 namespace {
 
 // --- HTTP ---
-/// @p text equals @p lower, ignoring the case of ASCII letters in @p text.
-[[nodiscard]] auto EqualsLower(std::string_view text, std::string_view lower) -> bool {
-    return std::ranges::equal(text, lower, [](char a, char b) -> bool {
-        return (a >= 'A' && a <= 'Z' ? static_cast<char>(a - 'A' + 'a') : a) == b;
-    });
-}
-
-/// Check an HTTP answer's header (status line and fields, without the blank line): status 200 and a body length,
-/// which goes to @p contentLength. @p keep turns false when the server closes the connection after this answer.
+/// Check an HTTP answer's header for status 200 and a body length, which goes to @p contentLength. @p keep turns false
+/// when the server will close the connection.
 [[nodiscard]] auto ParseHttpHeader(std::string_view header, size_t &contentLength, bool &keep, std::string &failure)
     -> bool {
     size_t lineEnd = header.find("\r\n");
     const std::string_view status = header.substr(0, lineEnd);
-    // "HTTP/1.1 200 OK"; Hyperion's reason phrase varies, only the code counts.
+    // Only the code counts, as Hyperion's reason phrase varies.
     unsigned code = 0;
     if (const size_t space = status.find(' ');
         !status.starts_with("HTTP/1.") || space == std::string_view::npos || status.size() < space + 4 ||
@@ -869,7 +865,7 @@ namespace {
         while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
             value.remove_suffix(1);
         }
-        if (EqualsLower(name, "content-length")) {
+        if (IsEqualIgnoringCase(name, "content-length")) {
             const auto [end, error] =
                 std::from_chars(std::to_address(value.begin()), std::to_address(value.end()), contentLength);
             if (error != std::errc{} || end != std::to_address(value.end()) ||
@@ -878,10 +874,10 @@ namespace {
                 return false;
             }
             sized = true;
-        } else if (EqualsLower(name, "transfer-encoding")) {
-            failure = "chunked HTTP answer"; // not Hyperion's: it sends JSON-RPC answers whole
+        } else if (IsEqualIgnoringCase(name, "transfer-encoding")) {
+            failure = "chunked HTTP answer"; // Hyperion sends its answers whole
             return false;
-        } else if (EqualsLower(name, "connection") && EqualsLower(value, "close")) {
+        } else if (IsEqualIgnoringCase(name, "connection") && IsEqualIgnoringCase(value, "close")) {
             keep = false;
         }
     }
@@ -891,8 +887,8 @@ namespace {
     return sized;
 }
 
-/// Send the HTTP @p request on @p fd and read the answer's body into @p body by @p deadlineMs. @p answered: an answer
-/// byte came (a kept connection the server closed fails without one); @p keep: the connection takes another request.
+/// Send HTTP @p request and read the answer's @p body by @p deadlineMs. @p answered: an answer byte came (none on a
+/// kept connection the server closed); @p keep: the connection takes another request.
 [[nodiscard]] auto HttpExchange(int fd, std::string_view request, uint64_t deadlineMs, const std::atomic<bool> &abort,
                                 std::string &body, std::string &failure, bool &answered, bool &keep) -> bool {
     if (const int error = SendAll(fd, std::span{request}, deadlineMs, abort); error != 0) {
@@ -918,7 +914,7 @@ namespace {
         }
         if (bodyStart != std::string::npos && in.size() - bodyStart >= contentLength) {
             body.assign(in, bodyStart, contentLength);
-            // More than the body would be an answer nobody asked for: the connection is out of step.
+            // Bytes after the body are an unasked answer: the connection is out of step.
             keep = keep && in.size() - bodyStart == contentLength;
             return true;
         }
@@ -949,11 +945,18 @@ namespace {
 }
 
 // --- JSON ---
-/// A parsed JSON value. Only what Hyperion's answers need: numbers as double, objects in member order.
+/// A parsed JSON value; numbers are double, objects keep the member order.
 struct JsonValue {
     /// JSON value types.
-    enum class Kind : uint8_t { Null, Bool, Number, String, Array, Object };
-    Kind kind{Kind::Null};         ///< Which of the fields below holds the value
+    enum class Kind : uint8_t {
+        Null,   ///< No value; the default
+        Bool,   ///< Value in boolean
+        Number, ///< Value in number
+        String, ///< Value in text
+        Array,  ///< Elements in items
+        Object  ///< Names in keys, values in items
+    };
+    Kind kind{Kind::Null};         ///< Which field below holds the value
     bool boolean{};                ///< Kind::Bool
     std::vector<JsonValue> items;  ///< Kind::Array elements, or Kind::Object member values
     std::vector<std::string> keys; ///< Kind::Object member names, parallel to items
@@ -975,8 +978,7 @@ struct JsonValue {
     }
 };
 
-/// Strict RFC 8259 parser for Hyperion's answers; anything malformed fails the whole text. An explicit stack instead
-/// of recursion, so hostile nesting hits the depth limit, not the end of the thread's stack.
+/// Strict RFC 8259 parser, without recursion, so that hostile nesting cannot overflow the thread's stack.
 class JsonParser {
   public:
     explicit JsonParser(std::string_view text) : in(text) {} ///< @p text must outlive the parser
@@ -992,7 +994,7 @@ class JsonParser {
             // A container just opened takes its first member; after a complete value comes ',' or a closer.
             slot = !open.empty() && open.back() == slot ? AddMember(*slot) : NextMember(open);
         }
-        // Also here when a member is malformed: then containers are still open.
+        // A malformed member also ends the loop, but leaves containers open.
         SkipSpace();
         return open.empty() && pos == in.size();
     }
@@ -1002,10 +1004,10 @@ class JsonParser {
     /// Peek(), then step past it.
     [[nodiscard]] auto Next() -> char { return pos < in.size() ? in[pos++] : '\0'; }
 
-    /// The next character, or NUL at the end. NUL is never valid JSON text, so it doubles as the end marker.
+    /// The next character; NUL at the end, as it is never valid in JSON text.
     [[nodiscard]] auto Peek() const -> char { return pos < in.size() ? in[pos] : '\0'; }
 
-    /// Skip the four whitespace characters JSON allows.
+    /// Skip JSON whitespace.
     auto SkipSpace() -> void {
         while (Peek() == ' ' || Peek() == '\t' || Peek() == '\n' || Peek() == '\r') {
             ++pos;
@@ -1022,7 +1024,7 @@ class JsonParser {
         return true;
     }
 
-    /// Consume the literal @p word, such as "true", if the text continues with it.
+    /// Consume the literal @p word if the text continues with it.
     [[nodiscard]] auto TakeWord(std::string_view word) -> bool {
         if (in.size() - pos < word.size() || !std::ranges::equal(in.subspan(pos, word.size()), word)) {
             return false;
@@ -1033,7 +1035,7 @@ class JsonParser {
 
     // --- Grammar ---
     /// Append a member to @p container (for an object, read its name and ':') and return its value's slot; null when
-    /// the name is malformed. Only the innermost open container grows, so the pointers on the open stack stay valid.
+    /// malformed. Only the innermost open container grows, so the pointers on the open stack stay valid.
     [[nodiscard]] auto AddMember(JsonValue &container) -> JsonValue * {
         if (container.kind == JsonValue::Kind::Object) {
             std::string key;
@@ -1051,8 +1053,8 @@ class JsonParser {
         return container.kind == JsonValue::Kind::Object ? '}' : ']';
     }
 
-    /// After a complete value: the slot after a ',', closing every container that ends here. Null when the text is
-    /// done (@p open empty) or malformed.
+    /// After a complete value: close the containers that end here and return the slot after a ','; null at the end
+    /// (@p open empty) or when malformed.
     [[nodiscard]] auto NextMember(std::vector<JsonValue *> &open) -> JsonValue * {
         while (!open.empty()) {
             JsonValue &container = *open.back();
@@ -1110,7 +1112,7 @@ class JsonParser {
         return error == std::errc{} && end == std::to_address(hex.end());
     }
 
-    /// The JSON number grammar checked by hand: from_chars alone would also take "inf", "1." or a leading zero run.
+    /// A number, its grammar checked by hand: from_chars alone would also take "inf", "1." or leading zeros.
     [[nodiscard]] auto ParseNumber(JsonValue &out) -> bool {
         const size_t start = pos;
         const auto digits = [this]() -> size_t {
@@ -1146,11 +1148,11 @@ class JsonParser {
         const auto text = in.subspan(start, pos - start);
         const auto [end, error] =
             std::from_chars(std::to_address(text.begin()), std::to_address(text.end()), out.number);
-        // Out of range keeps the parse valid: Hyperion's numbers matter only where they are small.
+        // An out-of-range number is valid JSON, and only small ones matter here.
         return end == std::to_address(text.end()) && (error == std::errc{} || error == std::errc::result_out_of_range);
     }
 
-    /// A string at its opening quote, unescaped into @p out; raw control characters fail it, as JSON demands.
+    /// A string at its opening quote, unescaped into @p out; raw control characters fail it.
     [[nodiscard]] auto ParseString(std::string &out) -> bool {
         ++pos; // opening quote
         while (true) {
@@ -1197,7 +1199,7 @@ class JsonParser {
         }
     }
 
-    /// One value into @p out. An array or object is only opened: unless empty it goes onto @p open for its members.
+    /// One value into @p out; a non-empty array or object only goes onto @p open for its members.
     [[nodiscard]] auto ParseValue(JsonValue &out, std::vector<JsonValue *> &open) -> bool {
         SkipSpace();
         switch (Peek()) {
@@ -1250,10 +1252,10 @@ class JsonParser {
 }
 
 // --- Hyperion's answers ---
-/// Whether the serverinfo list @p key ("priorities", "activeEffects") has an entry at @p priority that @p match
-/// accepts; nullopt when the answer is not a serverinfo answer.
+/// Whether list @p key of a serverinfo answer has an entry at @p priority that @p match accepts; nullopt when
+/// @p response is no such answer.
 template <typename Match>
-[[nodiscard]] auto ServerInfoLists(std::string_view response, std::string_view key, int priority, Match match)
+[[nodiscard]] auto HasServerInfoEntry(std::string_view response, std::string_view key, int priority, Match match)
     -> std::optional<bool> {
     JsonValue reply;
     if (!JsonParser{response}.Parse(reply)) {
@@ -1272,19 +1274,20 @@ template <typename Match>
 }
 
 /// Whether a serverinfo answer shows the effect @p name as the input at @p priority.
-[[nodiscard]] auto EffectListed(std::string_view response, int priority, std::string_view name) -> std::optional<bool> {
-    return ServerInfoLists(response, "priorities", priority, [name](const JsonValue &entry) -> bool {
+[[nodiscard]] auto IsEffectListed(std::string_view response, int priority, std::string_view name)
+    -> std::optional<bool> {
+    return HasServerInfoEntry(response, "priorities", priority, [name](const JsonValue &entry) -> bool {
         return entry.FindText("componentId") == "EFFECT" && entry.FindText("owner") == name;
     });
 }
 
-/// Whether a serverinfo answer shows an effect script still running at @p priority, stopped or not: Hyperion lists
-/// it until the script has ended, and so until its last frame is in.
-[[nodiscard]] auto EffectRunning(std::string_view response, int priority) -> std::optional<bool> {
-    return ServerInfoLists(response, "activeEffects", priority, [](const JsonValue &) -> bool { return true; });
+/// Whether a serverinfo answer shows an effect script at @p priority; a stopped one stays listed until its last frame
+/// is in.
+[[nodiscard]] auto IsEffectRunning(std::string_view response, int priority) -> std::optional<bool> {
+    return HasServerInfoEntry(response, "activeEffects", priority, [](const JsonValue &) -> bool { return true; });
 }
 
-/// Hyperion's verdict on a JSON-RPC command: empty when it succeeded, else its error (or why the answer is unusable).
+/// Error of a JSON-RPC command, or why its answer is unusable; empty when it succeeded.
 [[nodiscard]] auto JsonCommandError(std::string_view response) -> std::string {
     JsonValue reply;
     if (!JsonParser{response}.Parse(reply)) {
@@ -1298,7 +1301,7 @@ template <typename Match>
     return error.empty() ? std::string{"request failed"} : std::string{error};
 }
 
-/// The effect names in a serverinfo answer, sorted; nullopt when the answer is not one.
+/// The sorted effect names in a serverinfo answer; nullopt when it is none.
 [[nodiscard]] auto ParseEffectNames(std::string_view response) -> std::optional<std::vector<std::string>> {
     JsonValue reply;
     if (!JsonParser{response}.Parse(reply)) {
@@ -1309,7 +1312,7 @@ template <typename Match>
         return std::nullopt;
     }
     std::vector<std::string> names;
-    // No "effects" at all: a Hyperion built without its effect engine.
+    // A Hyperion built without its effect engine sends no "effects".
     if (const JsonValue *effects = info->Find("effects");
         effects != nullptr && effects->kind == JsonValue::Kind::Array) {
         for (const JsonValue &effect : effects->items) {
@@ -1325,26 +1328,6 @@ template <typename Match>
 
 } // namespace
 
-auto cHyperionClient::JsonDisconnect() -> void {
-    if (jsonSock >= 0) {
-        close(jsonSock);
-        jsonSock = -1;
-    }
-}
-
-[[nodiscard]] auto cHyperionClient::JsonPeerClosed() -> bool {
-    if (jsonSock < 0) {
-        return false;
-    }
-    // Nothing is due on an idle kept connection: readable means closed, reset, or out of step -- over in each case.
-    pollfd entry{.fd = jsonSock, .events = POLLIN, .revents = 0};
-    if (poll(&entry, 1, 0) <= 0) {
-        return false;
-    }
-    JsonDisconnect();
-    return true;
-}
-
 [[nodiscard]] auto cHyperionClient::JsonRequest(std::string_view body, std::string &response, std::string &failure,
                                                 const std::atomic<bool> &abort) -> bool {
     const auto address = ParseHyperionServer(server);
@@ -1358,7 +1341,7 @@ auto cHyperionClient::JsonDisconnect() -> void {
                     "application/json\r\nContent-Length: {}\r\n\r\n{}",
                     bracket ? "[" : "", address->host, bracket ? "]" : "", HYPERION_JSON_PORT, body.size(), body);
     const uint64_t deadlineMs = cTimeMs::Now() + HYPERION_JSON_TIMEOUT_MS;
-    // A kept connection Hyperion closed meanwhile fails before any answer byte: one more try on a new one.
+    // Only a kept connection that failed before any answer byte gets a second try.
     for (int attempt = 0; attempt < 2; ++attempt) {
         const bool kept = jsonSock >= 0;
         if (!kept) {
@@ -1384,7 +1367,7 @@ auto cHyperionClient::JsonDisconnect() -> void {
 }
 
 auto cHyperionClient::ListEffects() -> void {
-    effectsListed = true; // tried on this server; an opening effect menu asks again
+    effectsListed = true; // also after a failure; the effect menu asks again
     std::string response;
     std::string failure;
     if (!JsonRequest(R"({"command":"serverinfo"})", response, failure, stopping)) {
@@ -1398,7 +1381,7 @@ auto cHyperionClient::ListEffects() -> void {
     }
     jsonFailure.clear();
     const size_t count = names->size();
-    if (vaapiConfig.SetHyperionEffects(std::move(*names))) { // asked again every time the menu opens
+    if (vaapiConfig.SetHyperionEffects(std::move(*names))) {
         dsyslog("vaapivideo/hyperion: server offers %zu effects", count);
     }
 }
@@ -1415,9 +1398,9 @@ auto cHyperionClient::ReportJsonFailure(std::string_view failure) -> void {
 }
 
 auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
-    // Lost, it stays appliedEffect until cleared: a stop still clears it, should Hyperion run it after all.
+    // A lost effect stays in appliedEffect, so a stop still clears it.
     if (appliedEffect == name && !effectLost) {
-        // Hyperion closing the kept connection means it went away, and the effect with it: start it again.
+        // A closed kept connection means that Hyperion went away, and the effect with it.
         if (jsonSock < 0 || JsonPeerClosed()) {
             isyslog("vaapivideo/hyperion: lost the connection -- starting effect '%s' again", name.c_str());
             effectLost = true;
@@ -1434,7 +1417,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
             ReportJsonFailure(failure);
             return;
         }
-        if (const auto listed = EffectListed(response, HYPERION_PRIORITY, name); listed && !*listed) {
+        if (const auto listed = IsEffectListed(response, HYPERION_PRIORITY, name); listed && !*listed) {
             dsyslog("vaapivideo/hyperion: effect '%s' is not on -- starting it again", name.c_str());
             effectLost = true;
             ++effectStarts;
@@ -1478,7 +1461,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
     if (appliedEffect.empty()) {
         return true;
     }
-    // Clearing an empty priority succeeds too, so this also covers an effect gone with a Hyperion restart.
+    // Clearing an empty priority succeeds too, which covers an effect gone with a Hyperion restart.
     const std::string clear = std::format(R"({{"command":"clear","priority":{}}})", HYPERION_PRIORITY);
     std::string response;
     if (!JsonRequest(clear, response, failure, abort)) {
@@ -1487,9 +1470,8 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
     if (const std::string error = JsonCommandError(response); !error.empty()) {
         esyslog("vaapivideo/hyperion: server refused to stop effect '%s': %s", appliedEffect.c_str(), error.c_str());
     } else {
-        // A frame the script sends before Hyperion's housekeeping drops the cleared priority revives it, frozen on
-        // that frame (fade.py sends one after the stop, random.py fades on for 750 ms). So wait for the script to
-        // end, then clear again.
+        // A frame the script sends before Hyperion drops the cleared priority revives it, frozen on that frame
+        // (fade.py, random.py): wait for the script's end, then clear again.
         bool scriptRuns = true;
         const uint64_t giveUpMs = cTimeMs::Now() + HYPERION_EFFECT_END_TIMEOUT_MS;
         while (scriptRuns && cTimeMs::Now() < giveUpMs) {
@@ -1497,7 +1479,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
             if (!JsonRequest(R"({"command":"serverinfo"})", response, failure, abort)) {
                 return false;
             }
-            scriptRuns = EffectRunning(response, HYPERION_PRIORITY).value_or(false);
+            scriptRuns = IsEffectRunning(response, HYPERION_PRIORITY).value_or(false);
         }
         if (!JsonRequest(clear, response, failure, abort)) {
             return false;
@@ -1513,6 +1495,18 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
 // ============================================================================
 // === TEST PATTERNS AND STATUS ===
 // ============================================================================
+
+auto cHyperionClient::PublishStatus(HyperionActivity activity, std::string_view problem) -> void {
+    if (activity != HyperionActivity::Failing) {
+        problem = {};
+    }
+    if (activity == published.activity && problem == published.problem) {
+        return;
+    }
+    published.activity = activity;
+    published.problem = problem;
+    vaapiConfig.SetHyperionStatus(published);
+}
 
 namespace {
 
@@ -1548,22 +1542,10 @@ auto PaintTestPattern(const HyperionTestPicture &picture, std::span<uint8_t> rgb
 
 } // namespace
 
-auto cHyperionClient::PublishStatus(HyperionActivity activity, std::string_view problem) -> void {
-    if (activity != HyperionActivity::Failing) {
-        problem = {};
-    }
-    if (activity == published.activity && problem == published.problem) {
-        return;
-    }
-    published.activity = activity;
-    published.problem = problem;
-    vaapiConfig.SetHyperionStatus(published);
-}
-
 auto cHyperionClient::RunTest(uint32_t code, uint64_t now) -> void {
     PreparePackets();
     if (code != testShown) {
-        PaintTestPattern(HyperionTestPictureOfCode(code),
+        PaintTestPattern(HyperionTestPictureOf(code),
                          std::span{imagePacket}.subspan(imagePixelOffset, HYPERION_RGB_BYTES));
         testShown = code;
         imageSerial = 0; // imagePacket no longer holds the picture on screen
@@ -1578,7 +1560,6 @@ auto cHyperionClient::RunTest(uint32_t code, uint64_t now) -> void {
             return;
         }
     }
-    // A new phase at once; an unchanged one repeated like a still picture.
     if ((imageUnsent || now - lastSendMs >= HYPERION_KEEPALIVE_MS) && SendImage()) {
         imageUnsent = false;
     }
@@ -1590,8 +1571,7 @@ auto cHyperionClient::RunTest(uint32_t code, uint64_t now) -> void {
 
 namespace {
 
-/// Y'CbCr -> R'G'B' gains for 8-bit limited range in 16.16 fixed point, derived from a matrix's luma weights. Integer
-/// math converts a picture several times faster than float, at most one step apart.
+/// Y'CbCr to R'G'B' gains for 8-bit limited range in 16.16 fixed point, several times faster than float.
 struct YuvToRgb {
     int32_t cbB; ///< Cb into B
     int32_t cbG; ///< Cb out of G
@@ -1601,10 +1581,10 @@ struct YuvToRgb {
 };
 
 /// The gains of the matrix with luma weights @p kr and @p kb.
-[[nodiscard]] constexpr auto MakeYuvToRgb(double kr, double kb) noexcept -> YuvToRgb {
+[[nodiscard]] constexpr auto BuildYuvToRgb(double kr, double kb) noexcept -> YuvToRgb {
     const double kg = 1.0 - kr - kb;
     constexpr double kChromaGain = 255.0 / 224.0;
-    // Truncated, as std::lround is constexpr only from C++23: an output byte moves by one step at most.
+    // Truncated, as std::lround is constexpr only from C++23; that is one output step at most.
     constexpr auto toFixed = [](double gain) -> int32_t { return static_cast<int32_t>(gain * 65536.0); };
     return {.cbB = toFixed(2.0 * (1.0 - kb) * kChromaGain),
             .cbG = toFixed(2.0 * kb * (1.0 - kb) / kg * kChromaGain),
@@ -1613,10 +1593,10 @@ struct YuvToRgb {
             .y = toFixed(255.0 / 219.0)};
 }
 
-constexpr YuvToRgb HYPERION_BT2020_TO_RGB = MakeYuvToRgb(0.2627, 0.0593); ///< HDR passthrough surfaces
-constexpr YuvToRgb HYPERION_BT709_TO_RGB = MakeYuvToRgb(0.2126, 0.0722);  ///< SDR surfaces
+constexpr YuvToRgb HYPERION_BT2020_TO_RGB = BuildYuvToRgb(0.2627, 0.0593); ///< HDR passthrough surfaces
+constexpr YuvToRgb HYPERION_BT709_TO_RGB = BuildYuvToRgb(0.2126, 0.0722);  ///< SDR surfaces
 
-/// Per-channel transfer of SDR and HLG pictures: none, as HLG is made to be watched on SDR screens.
+/// Per-channel transfer of SDR and HLG pictures: none, as HLG is made for SDR screens too.
 constexpr std::array<uint8_t, 256> HYPERION_IDENTITY_LUT = []() -> std::array<uint8_t, 256> {
     std::array<uint8_t, 256> lut{};
     for (size_t i = 0; i < lut.size(); ++i) {
@@ -1625,8 +1605,7 @@ constexpr std::array<uint8_t, 256> HYPERION_IDENTITY_LUT = []() -> std::array<ui
     return lut;
 }();
 
-/// Average the downloaded NV12 picture down to @p rgb (unpadded RGB24 rows) and apply @p lut per channel. Each pixel
-/// averages its square of luma samples and the chroma pairs under it in the coded values, as an area scaler does.
+/// Average the coded values of @p nv12 down to @p rgb (unpadded RGB24 rows) and apply @p lut per channel.
 auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<uint8_t, 256> &lut,
                   std::span<uint8_t> rgb) -> void {
     constexpr int kBox = HYPERION_SUPERSAMPLE;
@@ -1670,9 +1649,8 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     }
 }
 
-/// Per-channel transfer of PQ pictures to SDR: absolute levels against BT.2408's 203 cd/m^2 reference, linear up to
-/// 75 % of it, then a soft roll-off so highlights keep detail; BT.1886 gamma out. BT.2020 primaries pass as BT.709,
-/// leaving HDR colors slightly undersaturated.
+/// Per-channel transfer of PQ pictures to SDR: linear up to 75 % of BT.2408's 203 cd/m^2 reference, then a soft
+/// roll-off that keeps highlight detail; BT.1886 gamma out. BT.2020 primaries pass as BT.709, slightly undersaturated.
 [[nodiscard]] auto PqToSdrLut() -> const std::array<uint8_t, 256> & {
     static const std::array<uint8_t, 256> lut = []() -> std::array<uint8_t, 256> {
         // SMPTE ST 2084 constants.
@@ -1683,7 +1661,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
         constexpr double kC3 = 2392.0 / 4096.0 * 32.0;
         constexpr double kPeakNits = 10000.0;
         constexpr double kSdrWhiteNits = 203.0;
-        constexpr double kKnee = 0.75; // linear level, relative to the reference, where the roll-off starts
+        constexpr double kKnee = 0.75; // start of the roll-off, relative to the reference
 
         std::array<uint8_t, 256> table{};
         for (size_t i = 0; i < table.size(); ++i) {
@@ -1706,15 +1684,15 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
         ReportCaptureFailure("capture", "not a VAAPI surface");
         return false;
     }
-    // A refused setup is retried now and then, not every frame: a driver may refuse only for a while.
-    if (!scaledFrame && !InitScaler()) [[unlikely]] {
+    // A driver may refuse the setup only for a while, so it is retried now and then.
+    if (!scaledFrame && !InitializeScaler()) [[unlikely]] {
         ReleaseScaler();
         captureRetryDueMs = cTimeMs::Now() + HYPERION_SCALER_RETRY_MS;
         return false;
     }
     PreparePackets();
 
-    // Scale only, same color standard in and out: matrix and range stay the stream's, for ConvertToRgb().
+    // The same color standard in and out keeps the stream's matrix and range for ConvertToRgb().
     const bool hdr = hdrKind != StreamHdrKind::Sdr;
     const VAProcColorStandardType standard = hdr ? VAProcColorStandardBT2020 : VAProcColorStandardBT709;
     const VARectangle region{
@@ -1731,8 +1709,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     const auto target = static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(scaledFrame->data[3]));
 
     {
-        // One VADisplay must not be driven from two threads at once (cVaapiDisplay::GetVaDriverMutex()). The small
-        // blit holds the lock for a fraction of the display's own PRIME export.
+        // One VADisplay must not be driven from two threads at once (see cVaapiDisplay::GetVaDriverMutex()).
         const cMutexLock vaLock(&display->GetVaDriverMutex());
         VABufferID buffer = VA_INVALID_ID;
         VAStatus status = vaCreateBuffer(vaDisplay, vaContext, VAProcPipelineParameterBufferType, sizeof(params), 1,
@@ -1765,7 +1742,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     return true;
 }
 
-[[nodiscard]] auto cHyperionClient::InitScaler() -> bool {
+[[nodiscard]] auto cHyperionClient::InitializeScaler() -> bool {
     framesRef.reset(av_hwframe_ctx_alloc(hwDevice.get()));
     downloadFrame.reset(av_frame_alloc());
     std::unique_ptr<AVFrame, FreeAVFrame> surface{av_frame_alloc()};
@@ -1789,8 +1766,8 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
         return false;
     }
 
-    // The same sequence as FFmpeg's VPP filters (frames pool, config, context on its surface): a VPP context made
-    // any other way on FFmpeg's VADisplay has broken later contexts on iHD (see ProbeGpuCaps()).
+    // The sequence of FFmpeg's VPP filters (frames pool, config, context on its surface): a VPP context made otherwise
+    // on the shared VADisplay breaks later contexts on iHD (see ProbeGpuCaps()).
     const cMutexLock vaLock(&display->GetVaDriverMutex());
     if (const int ret = av_hwframe_ctx_init(framesRef.get()); ret < 0) [[unlikely]] {
         ReportCaptureFailure("surface pool", AvErr(ret).data());
@@ -1825,7 +1802,7 @@ auto cHyperionClient::ReleaseScaler() -> void {
     if (!framesRef) {
         return;
     }
-    // Under the driver lock like their creation: the pool destroys its surface with the last reference.
+    // The pool destroys its surface with the last reference, which needs the driver lock too.
     const cMutexLock vaLock(&display->GetVaDriverMutex());
     if (vaContext != VA_INVALID_ID) {
         if (const VAStatus status = vaDestroyContext(vaDisplay, vaContext); status != VA_STATUS_SUCCESS) {

@@ -1,30 +1,97 @@
 # Coding Rules
 
-README.md = architecture/build; `src/common.h` = RAII deleters + `AvErr()`.
-Build `make DEV_WARNINGS=1` (strict `-Werror`; plain `make` is the lenient packaging build) · lint `make lint` (clang-tidy) · format `make indent`.
+Architecture and build: README.md. A/V sync: AVSYNC.md. RAII deleters, `AvErr()`, `YesNo()`:
+`src/common.h`. Check every change:
 
-## Hard rules
-- Trailing return type everywhere (incl. `-> void`, deleted ops); `[[nodiscard]]` on every value-returning fn.
-- `noexcept` on dtors, moves, trivial const getters.
-- Include guards `#ifndef/#define/#endif`, never `#pragma once`.
-- `std::format` not `snprintf`+`std::string`; `std::span` not `ptr+size`; `std::`-qualify C funcs.
-- RAII-own every resource (no naked `new`/`delete`); direct `av_*_free`/C frees only in deleters, dtors, or cleanup/transfer paths. Check every C-API return.
-- No exceptions (VDR is exception-free). `NOLINT` only at C-API boundaries; name the check, give a reason.
-- Threads: VDR primitives only (`cThread`, `cMutex`, `cMutexLock`, `cCondVar`, `cCondWait::SleepMs`, `cTimeMs`), never `std::thread`/`std::mutex`. `Running()` is not thread-safe -- gate on `stopping`/`hasExited` atomics (acquire/release).
+```sh
+make DEV_WARNINGS=1   # strict build; plain make is for packaging
+make lint             # clang-tidy
+make indent           # clang-format
+make docs             # fails on any undocumented item, enum values too
+```
 
-## Conventions
-- Constants: file/namespace scope is `UPPERCASE` (headers `inline constexpr`; `.cpp` `constexpr` in the anonymous namespace); function-local `constexpr` is `kCamelCase`.
-  Name = defining-module prefix (`DECODER_`, `DEVICE_`, ...; spec tables keep `EDID_`/`CEA_`/`PES_`..., VDR mirrors `VDR_` + VDR's name) + unit suffix (`_MS`, `_90K`, `_BYTES`, ...); `_MIN`/`_MAX`/`_DEFAULT` right before the unit; sizes `_CAPACITY`, budgets `_LIMIT`. Full rules: AVSYNC.md "Constants".
-- File-local helpers (free fns, types): anonymous namespace, co-located with use (multiple per file ok); no new file-scope `static`. Exported symbols stay global (`c`-prefix; no project namespace).
-  Order inside a block: constants, types, state, then functions by name; a helper another one needs sits right before its first user.
-- Logging `"vaapivideo/<basename>: <msg>"`, never hot paths. Errors: FFmpeg `AvErr(ret).data()`, DRM/VAAPI `%m`/`strerror(errno)`.
-  Levels: `esyslog` something failed or is misconfigured; `isyslog` once-per-event operator facts (attach, display/mode, codec opened, user action, a fallback that changes behaviour); `dsyslog` developer detail, expected or self-healing conditions, duplicates of an `isyslog` line; `tsyslog` per-frame A/V narration (AVSYNC.md "Tracing").
-  Shape: `<event> -- <details>`. Event: verb first (`opened`, `switching`), a state names its subject (`VPP`), a VDR call stays `Name(args)`; a variant goes in parentheses (`sync drop (soft-behind)`). Details: `key=value` pairs, then `, ` and cause or consequence in words; `; ` between groups.
-  Failures: `api(arg) failed: cause`, `failed to <step>: cause`, `cannot <x> -- reason`; consequence after ` -- `.
-  Values: units glued (`500ms`, `48000Hz`), modes `1920x1080@50.000Hz`, audio `48000Hz 2ch S16_LE`, flags `yes`/`no` (`YesNo()`), lists `a,b,c`, lowercase keys; user-supplied names/paths and values with spaces in `'...'`; lowercase start, no trailing `.`/`...`.
-- Members: trailing `///<`, brace-init; alphabetical within groups, but lifetime/lock order wins where it matters (e.g. a thread member declared last). Section rulers `// === LABEL ===`; a `.cpp` uses its header's labels in the header's order, functions by name within each (ctor, dtor first).
-- `[[likely]]`/`[[unlikely]]` on hot/error paths; prefer early returns.
-- Lambdas for tiny local glue; a named fn (anon-ns free or member) when reused, mutating, locking, calling a C API, or >~15 lines. Snapshot an atomic into a `const` before a lambda (avoid re-reads).
+## C++
+- Trailing return types everywhere, also `-> void` and on deleted operators.
+- `[[nodiscard]]` on every function that returns a value; `noexcept` on destructors, moves and
+  trivial const getters.
+- `#ifndef` include guards, no `#pragma once`.
+- `std::format`, not `snprintf` into a `std::string`; `std::span`, not pointer and size; `std::` for
+  C functions.
+- RAII owns every resource. Plain `new`/`delete` only for objects VDR owns or takes over;
+  `av_*_free()` and C frees only in deleters, destructors and cleanup or transfer paths.
+- Check the result of every C API call. No exceptions; VDR has none.
+- Return early. `[[likely]]`/`[[unlikely]]` on hot and error paths.
+- Lambdas only for tiny local glue; a named function once it is reused, changes state, locks, calls
+  a C API or exceeds ~15 lines. Copy an atomic into a `const` before a lambda, to read it once.
+- `NOLINT` only where a C API or VDR forces it, with the check's name and the reason.
 
-## Lifecycle (match existing patterns)
-- `Clear()` resets buffers, keeps resources. `Shutdown()` releases everything + logs stats, idempotent via `stopping.exchange(true)`. `~Dtor() noexcept` calls `Shutdown()` if not already done.
+## Threads and lifecycle
+- VDR primitives only (`cThread`, `cMutex`, `cMutexLock`, `cCondVar`, `cCondWait::SleepMs()`,
+  `cTimeMs`), never `std::thread` or `std::mutex`.
+- `Running()` is not thread-safe: test the atomics `stopping`/`hasExited` (acquire/release).
+- `...Locked()` expects its mutex held.
+- `Clear()` resets buffers and keeps resources. `Shutdown()` releases everything and logs the
+  statistics, once (`stopping.exchange(true)`). The destructor calls it if nobody has.
+
+## Names
+- Compact, whole words, the same word for the same thing in every file. Up to ~22 characters,
+  constants ~32; longer only to mirror a setup.conf key or an FFmpeg/DRM type.
+- The only short forms: `prev`, `Gen` (generation), `Deint`, `Ext`, `ctx`, `ret`, `err`,
+  `num`/`den`, `src`/`dst`, `prop`, `caps`, `pos`, `avg`. DRM properties and spec fields keep their
+  names.
+- Functions start with a verb, questions with `Is`, `Has`, `Can` or `Wants`.
+- The unit comes last (`Ms`, `90k`, `MilliHz`, `Bytes`). `...RefreshMilliHz` is the display's rate,
+  `...RateMilliHz` the content's.
+- Constants: `kCamelCase` inside a function, else `UPPERCASE`, module first and unit last
+  (`DECODER_SYNC_CORRECTION_MAX_MS`); `inline constexpr` in a header, `constexpr` in a `.cpp`'s
+  anonymous namespace. Prefixes, suffixes and order: AVSYNC.md "Constants".
+
+## File layout
+- Includes: own header, project headers, then `// C++ Standard Library`, `// POSIX`, `// ALSA`,
+  `// DRM/KMS`, `// FFmpeg`, `// VAAPI`, `// VDR`.
+- **Groups first, sort only inside a group.** A topic has the same label for public methods, private
+  methods and data, in every file. Order in a class:
+  1. public: special members, NESTED TYPES, LIFECYCLE, topics, overrides
+  2. private: INTERNAL TYPES, the topics in the same order
+  3. data: SYNCHRONIZATION, THREAD CONTROL, the topics again; in a small class just STATE
+- A `.cpp` repeats its header's labels in the same order.
+- Functions go by name, constructor and destructor first. Members go by name, brace-initialized,
+  unless lifetime or lock order matters (a thread comes last).
+- File-local code: anonymous namespace next to its use, one per section, no file-scope `static`.
+  Order: constants, types, state, functions by name; a helper another one needs stands right before
+  its first user. Exported symbols are global (`c` prefix, no project namespace).
+- Rulers: `// === LABEL ===` outside the anonymous namespace, a note on the line below;
+  `// --- Label ---` inside plain structs and constant blocks.
+- Settings follow the setup page everywhere (config, `SetupParse()`, `Store()`, README.md): Audio,
+  Video, Display mode, Zoom, Ambient light, General. SVDRP commands go by name.
+
+## Logging
+`"vaapivideo/<file>: <event> -- <details>"`, lowercase start and keys, no final `.` or `...`:
+
+```
+opened '/video/a.mkv' -- video=h264 audio=aac duration=60000ms
+sync drop (soft-behind) -- pts=8100000 raw=-62ms
+avcodec_send_packet failed: Invalid argument -- flushing
+cannot seek -- live stream
+```
+
+- `esyslog`: something failed or is misconfigured.
+- `isyslog`: operator facts, once per event (attach, display mode, codec, user action, a fallback
+  that changes behaviour).
+- `dsyslog`: developer detail, expected or self-healing conditions, repeats of an `isyslog` line.
+- `tsyslog`: per-frame A/V narration, the only level for hot paths (AVSYNC.md "Tracing").
+- Event: verb first; a state starts with its subject (`VPP`), a VDR call stays `Name(args)`, a
+  variant goes in parentheses.
+- Details: `key=value`, then `, ` and the cause or consequence in words; `; ` between groups.
+- Failures: as above, or `failed to <step>: cause`. Causes: `AvErr(ret).data()`, `vaErrorStr()`,
+  `snd_strerror()`, `%m` or `strerror(errno)` for DRM and POSIX.
+- Values: `500ms`, `48000Hz 2ch S16_LE`, `1920x1080@50.000Hz`, `yes`/`no`, `a,b,c`; `'...'` around
+  names and paths from the user and values with spaces.
+
+## Comments and Markdown
+- Compact: why, not what. Each reason once, where it belongs. Identifiers in full, so that a search
+  finds them.
+- `///` documents, `//` notes. On its own line: full sentences, wrapped at 120 columns. Trailing: a
+  fragment without final period, unless it has several sentences. The shared comment of a `///@{`
+  group stands above it.
+- Markdown wraps at 100 columns, table rows too; a long cell becomes a list.

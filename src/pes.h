@@ -4,8 +4,7 @@
  * @file pes.h
  * @brief PES packet parsing (ISO 13818-1 sec.2.4.3.6).
  *
- * Codec detection lives in stream.h -- it operates on elementary-stream bytes,
- * not on the PES container.
+ * Codec detection works on elementary-stream bytes and lives in stream.h.
  */
 
 #ifndef VDR_VAAPIVIDEO_PES_H
@@ -13,6 +12,7 @@
 
 #include "common.h"
 
+// C++ Standard Library
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -21,18 +21,16 @@
 // === PES PACKET ===
 // ============================================================================
 
-/// private_stream_1 (ISO 13818-1): DVB carries AC-3/E-AC-3/DTS in it (AAC uses 0xC0--0xDF). The device also keys the
-/// dolby track switch and DVD substream detection on it.
+/// private_stream_1 (ISO 13818-1): carries AC-3, E-AC-3 and DTS in DVB (AAC uses 0xC0--0xDF) and the DVD substreams.
 inline constexpr uint8_t PES_STREAM_ID_PRIVATE = 0xBD;
 
-/// DVD private_stream_1 audio payloads start with a substream header (id, frame count, first access-unit
-/// pointer) the decoder must not see. DVB has none.
+/// Substream header (id, frame count, first access-unit pointer) ahead of DVD audio in private_stream_1, which the
+/// decoder must not see. DVB has none.
 inline constexpr size_t PES_DVD_SUBSTREAM_HEADER_BYTES = 4;
 
-/// The codec a DVD audio substream id names: AC-3 0x80-0x87, DTS 0x88-0x8F, LPCM 0xA0-0xA7. On DVD the id is
-/// the detection, not the frames: LPCM has no sync word, and a 2 KB pack mostly holds one header of the AC-3 or
-/// DTS frames it splits, which frame detection cannot corroborate (5.1 AC-3 at 448 kbit/s, 1792-byte frames,
-/// never gives two decisive packs in a row, so a re-detection would never confirm).
+/// The codec of a DVD audio substream id: AC-3 0x80-0x87, DTS 0x88-0x8F, LPCM 0xA0-0xA7. Frame detection cannot replace
+/// it: LPCM has no sync word, and a 2 KB pack mostly holds one header of the AC-3 or DTS frames it splits, too few to
+/// confirm a codec.
 [[nodiscard]] constexpr auto DvdSubstreamCodec(uint8_t id) noexcept -> AVCodecID {
     switch (id & 0xF8) {
         case 0x80:
@@ -46,13 +44,13 @@ inline constexpr size_t PES_DVD_SUBSTREAM_HEADER_BYTES = 4;
     }
 }
 
-/// Non-owning view into the input buffer passed to ParsePes(); lifetime is bounded by that buffer.
+/// Non-owning view into the buffer passed to ParsePes().
 struct PesPacket {
     int64_t dts{AV_NOPTS_VALUE}; ///< Decode timestamp, 90 kHz; AV_NOPTS_VALUE if absent or corrupt
-    bool isAudio{};              ///< stream_id 0xC0--0xDF or private_stream_1 (0xBD, DVB AC-3/DTS)
+    bool isAudio{};              ///< stream_id 0xC0--0xDF or private_stream_1
     bool isVideo{};              ///< stream_id 0xE0--0xEF
-    const uint8_t *payload{};    ///< Points into the original input span; null if packet has no payload
-    size_t payloadSize{};        ///< ES payload byte count (0 when payload is null)
+    const uint8_t *payload{};    ///< Null if the packet has no payload
+    size_t payloadSize{};        ///< Payload byte count
     int64_t pts{AV_NOPTS_VALUE}; ///< Presentation timestamp, 90 kHz; AV_NOPTS_VALUE if absent or corrupt
 };
 
@@ -60,8 +58,8 @@ struct PesPacket {
 // === PES PARSING ===
 // ============================================================================
 
-/// Parse one PES packet from @p data. On any error (truncated input, bad start code, unsupported
-/// stream_id) the payload stays null and pts/dts AV_NOPTS_VALUE. Never reads past @p data.end().
+/// Parses one PES packet without reading past @p data. On an error (truncated input, bad start code, unsupported
+/// stream_id) the payload stays null and pts/dts AV_NOPTS_VALUE.
 [[nodiscard]] auto ParsePes(std::span<const uint8_t> data) noexcept -> PesPacket;
 
 #endif // VDR_VAAPIVIDEO_PES_H
