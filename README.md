@@ -641,9 +641,15 @@ against the playlist's directory. A URL goes to libavformat first, which plays H
 only what it refuses is read as a plain playlist (an internet radio's `.m3u`), its relative rows
 resolved against that URL.
 
+When an HTTP server hangs up, as many do during a long pause, the player connects again and goes on
+from the same spot, provided that the server supports byte ranges.
+
 An entry that cannot be opened or decoded is skipped, and one that breaks off (a lost connection)
 ends there; the log names each with its cause. The cause also shows on screen when nothing could be
 played or the last entry broke off.
+
+A URL can hold a user name and password. The log, other plugins and the default title therefore get
+only its protocol, host and file name, such as `http://example.com/.../film.mkv`.
 
 The player keeps resume bookmarks for the five most recently stopped files in `setup.conf`:
 
@@ -1059,7 +1065,7 @@ struct MediaplayerServiceV1 {
     char     label[256];
     char     returnPlugin[64];
     uint32_t singleFile;
-    char     source[4096];       /* out: what was started */
+    char     source[4096];       /* out: what was started, a URL shortened */
     uint32_t startEntry;
     int32_t  startPositionMs;
     /* out: errors, see "Errors" */
@@ -1079,7 +1085,7 @@ struct MediaplayerServiceV1 {
     int32_t  durationMs;         /* 0 = unknown (live stream, picture) */
     uint32_t entry;              /* its number, 1 = first */
     uint32_t entryCount;         /* number of entries in the playlist */
-    char     entryUri[4096];     /* its path or URL */
+    char     entryUri[4096];     /* its path or shortened URL */
     uint32_t kind;               /* 0 = none open, 1 = video, 2 = audio, 3 = picture */
     int32_t  positionMs;
     char     title[256];         /* "Artist - Title" for a tagged song */
@@ -1151,7 +1157,9 @@ struct MediaplayerServiceV1 {
 #### Following a playback
 
 The reply to Play already holds the new `session` number. Keep it: it tells your playback from
-others in every later state and [event](#mediaplayer-events).
+others in every later state and [event](#mediaplayer-events). Do not compare `source` or `entryUri`
+with your URL: as it may contain a password, they leave out its user name, folders and query
+(`http://example.com/.../film.mkv`). Local paths are complete.
 
 | `state` | Name        | Meaning                                      |
 |---------|-------------|----------------------------------------------|

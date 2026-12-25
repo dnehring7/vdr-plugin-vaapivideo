@@ -864,10 +864,10 @@ auto CanDecodeStill(AVCodecID codec) -> bool { return FindStillDecoder(codec) !=
 
 auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stop,
                           const std::atomic<bool> *interrupt) -> std::shared_ptr<const StillImage> {
-    const std::string path{uri};
+    const std::string path = RedactUri(uri);
     StillLoadAbort abort{.interrupt = interrupt, .stop = stop};
-    const auto slash = uri.find_last_of('/');
-    const std::string_view label = slash == std::string_view::npos ? uri : uri.substr(slash + 1);
+    const auto slash = path.find_last_of('/');
+    const std::string label = slash == std::string::npos ? path : path.substr(slash + 1);
     if (const TileGrid grid = FindTileGrid(formatCtx); grid.layout != nullptr) {
         const auto frame = ComposeTileGrid(formatCtx, grid, path, abort);
         if (!frame || InterruptStillLoad(&abort) != 0) {
@@ -948,7 +948,7 @@ auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stop, const
             *openError = openRet;
         }
         if (openRet != AVERROR_EXIT) {
-            esyslog("vaapivideo/image: failed to open '%s': %s", path.c_str(), AvErr(openRet).data());
+            esyslog("vaapivideo/image: failed to open '%s': %s", RedactUri(uri).c_str(), AvErr(openRet).data());
         }
         return nullptr;
     }

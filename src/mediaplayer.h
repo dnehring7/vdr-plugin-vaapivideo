@@ -212,7 +212,7 @@ struct MediaplayerServiceV1 {
     std::array<char, 256> label{};       ///< Title to show for a single file or URL; "" = the file name
     std::array<char, 64> returnPlugin{}; ///< Plugin whose menu the viewer goes back to; "" = the file browser
     uint32_t singleFile{0};              ///< 1 = a local song or picture without its folder
-    std::array<char, 4096> source{};     ///< File, folder, URL or playlist to start; out: what was started
+    std::array<char, 4096> source{};     ///< File, folder, URL or playlist to start; out: RedactUri() of it
     uint32_t startEntry{0};              ///< PlaybackRequest::startEntry
     int32_t startPositionMs{0};          ///< PlaybackRequest::startPositionMs
 
@@ -236,7 +236,7 @@ struct MediaplayerServiceV1 {
     int32_t durationMs{0};             ///< Length; 0 when unknown (live stream, picture)
     uint32_t entry{0};                 ///< Its number (1-based); 0 when Idle
     uint32_t entryCount{0};            ///< Playlist length; 0 when Idle
-    std::array<char, 4096> entryUri{}; ///< Its path or URL; "" when Idle
+    std::array<char, 4096> entryUri{}; ///< RedactUri() of its path or URL; "" when Idle
     uint32_t kind{0};                  ///< A MediaplayerKind; None until it is open
     int32_t positionMs{0};             ///< Position; 0 for a picture
     std::array<char, 256> title{};     ///< "Artist - Title" from tags, else its label

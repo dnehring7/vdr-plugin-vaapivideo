@@ -17,8 +17,10 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <format>
 #include <numeric>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -117,6 +119,26 @@ inline constexpr const char *PLUGIN_VERSION = "1.13.0";  ///< Reported to VDR; M
 /// Case-insensitive ASCII comparison; does not case-fold UTF-8.
 [[nodiscard]] inline auto IsEqualIgnoringCase(std::string_view a, std::string_view b) noexcept -> bool {
     return std::ranges::equal(a, b, [](char l, char r) noexcept -> bool { return AsciiToLower(l) == AsciiToLower(r); });
+}
+
+/// @p uri for logs, titles and other plugins. A URL keeps only protocol, host and file name, as its user info, path and
+/// query may hold credentials (Xtream: "/movie/<user>/<password>/1.mkv"); a local path stays whole.
+[[nodiscard]] inline auto RedactUri(std::string_view uri) -> std::string {
+    const size_t scheme = uri.find("://");
+    if (scheme == std::string_view::npos || uri.starts_with('/')) {
+        return std::string{uri};
+    }
+    const size_t hostStart = scheme + 3;
+    const std::string_view address = uri.substr(hostStart, uri.find_first_of("?#", hostStart) - hostStart);
+    const size_t slash = address.find('/');
+    std::string_view host = address.substr(0, slash);
+    host.remove_prefix(host.find_last_of('@') + 1); // npos + 1 = 0: no user info
+    std::string redacted = std::format("{}{}", uri.substr(0, hostStart), host);
+    if (slash != std::string_view::npos) {
+        const size_t name = address.find_last_of('/');
+        redacted += std::format("{}{}", name == slash ? "" : "/...", address.substr(name));
+    }
+    return redacted;
 }
 
 // ============================================================================

@@ -510,7 +510,7 @@ struct FreeFile {
     }
     for (PlaylistEntry &row : rows) {
         if (row.title.empty()) {
-            row.title = Basename(row.uri);
+            row.title = Basename(RedactUri(row.uri));
         }
     }
     isyslog("vaapivideo/mediaplayer: loaded playlist '%s' -- entries=%zu", canonical.c_str(), rows.size());
@@ -767,7 +767,7 @@ auto RecordEndLocked(RemoteState &remote, MediaplayerServiceV1 ended) -> void {
     MediaplayerServiceV1 ended;
     ended.session = remote.staged->session;
     ended.endReason = static_cast<uint32_t>(reason);
-    CopyServiceText(ended.source, remote.staged->originUri);
+    CopyServiceText(ended.source, RedactUri(remote.staged->originUri));
     RecordEndLocked(remote, ended);
     remote.staged.reset();
     return true;
@@ -801,9 +801,9 @@ auto RecordEndLocked(RemoteState &remote, MediaplayerServiceV1 ended) -> void {
     out.entryCount = static_cast<uint32_t>(staged.entries.size());
     out.session = staged.session;
     out.state = static_cast<uint32_t>(MediaplayerState::Opening);
-    CopyServiceText(out.source, staged.originUri);
+    CopyServiceText(out.source, RedactUri(staged.originUri));
     CopyServiceText(out.title, entry.title);
-    CopyServiceText(out.entryUri, entry.uri);
+    CopyServiceText(out.entryUri, RedactUri(entry.uri));
     return out;
 }
 
@@ -847,7 +847,7 @@ auto RecordEndLocked(RemoteState &remote, MediaplayerServiceV1 ended) -> void {
             playback.entries = ListFolderOfKind(uri);
         }
         if (playback.entries.empty()) {
-            playback.entries.push_back({.title = Basename(uri), .uri = uri});
+            playback.entries.push_back({.title = Basename(RedactUri(uri)), .uri = uri});
         }
         // By spelling: two links to one file are two rows.
         const auto selected = std::ranges::find(playback.entries, uri, &PlaylistEntry::uri);
@@ -900,7 +900,7 @@ auto RecordEndLocked(RemoteState &remote, MediaplayerServiceV1 ended) -> void {
     playback.originUri = StripFileScheme(request.uri);
     playback.returnPlugin = request.returnPlugin;
     if (MediaplayerFault fault = ResolvePlayback(request, playback); fault.code != MediaplayerError::None) {
-        esyslog("vaapivideo/mediaplayer: cannot play '%s' -- %s", request.uri.c_str(), fault.text.c_str());
+        esyslog("vaapivideo/mediaplayer: cannot play '%s' -- %s", RedactUri(request.uri).c_str(), fault.text.c_str());
         return fault;
     }
     RemoteState &remote = Remote();
@@ -1352,12 +1352,16 @@ extern "C" auto InterruptOnStop(void *opaque) -> int {
     }
     raw->interrupt_callback.callback = InterruptOnStop;
     raw->interrupt_callback.opaque = this;
-    // Keys and shutdown interrupt; the timeout ends a transfer that stalls while nobody presses one.
+    // Keys and shutdown interrupt; the timeout ends a transfer that stalls while nobody presses one. A server may hang
+    // up during a long pause: FFmpeg then resumes a file it can seek in where it broke off. One try without delay, as
+    // some demuxers repeat a failed read and more would freeze the picture for minutes when the server is gone.
     AVDictionary *options = nullptr;
-    if (const int ret = av_dict_set_int(&options, "rw_timeout", NETWORK_IO_TIMEOUT_US, 0); ret < 0) [[unlikely]] {
+    if (av_dict_set_int(&options, "reconnect", 1, 0) < 0 ||
+        av_dict_set_int(&options, "reconnect_delay_max", 0, 0) < 0 ||
+        av_dict_set_int(&options, "rw_timeout", NETWORK_IO_TIMEOUT_US, 0) < 0) [[unlikely]] {
         av_dict_free(&options);
         avformat_free_context(raw);
-        return AvFault(ret);
+        return AvFault(AVERROR(ENOMEM));
     }
     const int openRet = avformat_open_input(&raw, uriString.c_str(), nullptr, &options); // frees raw on failure
     av_dict_free(&options);
@@ -1418,7 +1422,7 @@ extern "C" auto InterruptOnStop(void *opaque) -> int {
         Close();
         return {.code = MediaplayerError::Unplayable, .text = "no decodable audio stream"};
     }
-    isyslog("vaapivideo/mediaplayer: opened '%s' -- video=%s%s audio=%s cover=%s duration=%dms", uriString.c_str(),
+    isyslog("vaapivideo/mediaplayer: opened '%s' -- video=%s%s audio=%s cover=%s duration=%dms", RedactUri(uri).c_str(),
             videoStreamIndex >= 0 ? avcodec_get_name(videoInfo.codecId) : "none", Stereo3dLabel(videoInfo.stereo3d),
             audioStreamIndex >= 0 ? avcodec_get_name(audioInfo.codecId) : "none", YesNo(coverStreamIndex >= 0),
             GetDurationMs());
@@ -2819,10 +2823,11 @@ auto cVaapiPlayer::DrainTailAtEof() -> void {
     }
     for (PlaylistEntry &row : rows) {
         if (row.title.empty()) {
-            row.title = rows.size() == 1 ? list.title : Basename(row.uri); // a station's list: one untitled stream
+            row.title =
+                rows.size() == 1 ? list.title : Basename(RedactUri(row.uri)); // a station's list: one untitled stream
         }
     }
-    isyslog("vaapivideo/mediaplayer: loaded playlist '%s' -- entries=%zu", list.uri.c_str(), rows.size());
+    isyslog("vaapivideo/mediaplayer: loaded playlist '%s' -- entries=%zu", RedactUri(list.uri).c_str(), rows.size());
     const cMutexLock lock(&entryInfoMutex);
     const auto at = playlist.erase(playlist.begin() + static_cast<std::ptrdiff_t>(index));
     playlist.insert(at, std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
@@ -2980,8 +2985,8 @@ auto cVaapiPlayer::DrainTailAtEof() -> void {
         if (stopping.load(std::memory_order_acquire) || ioInterrupt.load(std::memory_order_acquire)) {
             continue; // a key during that fetch
         }
-        esyslog("vaapivideo/mediaplayer: cannot play '%s' -- %s%s", playlist.at(index).uri.c_str(), fault.text.c_str(),
-                playlist.size() > 1 ? ", skipped" : "");
+        esyslog("vaapivideo/mediaplayer: cannot play '%s' -- %s%s", RedactUri(playlist.at(index).uri).c_str(),
+                fault.text.c_str(), playlist.size() > 1 ? ", skipped" : "");
         SetFault(std::move(fault));
         if (step < 0 && index == 0) {
             step = +1;                // nothing before the first entry
@@ -3112,7 +3117,7 @@ namespace {
     std::vector<std::pair<std::string, std::string>> rows;
     if (index < playlist.size()) {
         rows.emplace_back(tr("Title"), kind == MediaKind::Audio ? GetTitle() : playlist.at(index).title);
-        rows.emplace_back("URI", playlist.at(index).uri);
+        rows.emplace_back("URI", RedactUri(playlist.at(index).uri));
         rows.emplace_back();
     }
     if (kind == MediaKind::Picture) {
@@ -3752,7 +3757,7 @@ cVaapiControl::cVaapiControl(const char *returnTo, uint32_t number, cVaapiPlayer
         }
         const auto [entry, count] = player->GetPlaylistPosition();
         dsyslog("vaapivideo/mediaplayer: launched playback of '%s' -- session=%u entry=%zu/%zu",
-                player->GetOriginUri().c_str(), session, entry, count);
+                RedactUri(player->GetOriginUri()).c_str(), session, entry, count);
     }
 }
 
@@ -3936,7 +3941,7 @@ cVaapiControl::~cVaapiControl() noexcept {
     out.endReason = static_cast<uint32_t>(wasStopped ? end : player->GetEnd());
     out.entryError = static_cast<uint32_t>(fault.code);
     CopyServiceText(out.message, fault.text);
-    CopyServiceText(out.source, player->GetOriginUri());
+    CopyServiceText(out.source, RedactUri(player->GetOriginUri()));
     return out;
 }
 
@@ -3953,9 +3958,9 @@ cVaapiControl::~cVaapiControl() noexcept {
     const MediaplayerFault fault = player->GetFault();
     out.entryError = static_cast<uint32_t>(fault.code);
     CopyServiceText(out.message, fault.text);
-    CopyServiceText(out.source, player->GetOriginUri());
+    CopyServiceText(out.source, RedactUri(player->GetOriginUri()));
     CopyServiceText(out.title, player->GetTitle());
-    CopyServiceText(out.entryUri, player->GetCurrentEntryUri());
+    CopyServiceText(out.entryUri, RedactUri(player->GetCurrentEntryUri()));
     if (!player->IsEntryOpen()) {
         out.state = static_cast<uint32_t>(MediaplayerState::Opening);
         return out;
