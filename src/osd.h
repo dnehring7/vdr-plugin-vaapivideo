@@ -133,6 +133,8 @@ class cVaapiOsd : public cOsd {
     /// Accepts every color depth; only cOsd's structural checks can reject.
     [[nodiscard]] auto CanHandleAreas(const tArea *areas, int areaCount) -> eOsdError override;
     auto Flush() -> void override; ///< Write what changed into the dumb buffer, then stage it for display
+    /// cOsd drops its old areas, but the dumb buffer keeps their pixels.
+    [[nodiscard]] auto SetAreas(const tArea *areas, int areaCount) -> eOsdError override;
 
   protected:
     // ========================================================================
@@ -163,6 +165,7 @@ class cVaapiOsd : public cOsd {
     // ========================================================================
     // === STATE ===
     // ========================================================================
+    bool clearPending_{};      ///< Old areas left stale pixels; owner thread only
     int drmFd_;                ///< Borrowed; DetachHardware() frees the buffers before closing it
     uint32_t framebufferId_{}; ///< KMS framebuffer id; 0 = not allocated
     uint32_t gemHandle_{};     ///< GEM handle; 0 = not allocated

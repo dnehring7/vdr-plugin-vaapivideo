@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 // POSIX
 #include <sys/mman.h>
@@ -314,6 +315,11 @@ auto cVaapiOsd::Flush() -> void {
         return;
     }
 
+    // Not in SetAreas(): the old areas stay until the new ones are drawn.
+    if (std::exchange(clearPending_, false)) {
+        std::memset(pixels_, 0, mappedSize_);
+    }
+
     // VDR requires LOCK_PIXMAPS around the whole RenderPixmaps() loop (osd.h): a pixmap changed between calls would be
     // skipped or rendered twice.
     bool rendered = false;
@@ -393,6 +399,22 @@ auto cVaapiOsd::Flush() -> void {
     if (anyDirty && Active()) {
         provider->UpdateOsd(*this);
     }
+}
+
+[[nodiscard]] auto cVaapiOsd::SetAreas(const tArea *areas, const int areaCount) -> eOsdError {
+    // Clearing for a repeated subtitle page would flicker. True color pixmaps may lie outside their area.
+    bool stale = IsTrueColor();
+    for (int i = 0; const cBitmap *bitmap = GetBitmap(i); ++i) {
+        const cRect oldArea(bitmap->X0(), bitmap->Y0(), bitmap->Width(), bitmap->Height());
+        stale = stale || i >= areaCount ||
+                !cRect(areas[i].x1, areas[i].y1, areas[i].Width(), areas[i].Height()).Contains(oldArea);
+    }
+
+    const eOsdError result = cOsd::SetAreas(areas, areaCount);
+    if (stale && result == oeOk) {
+        clearPending_ = true;
+    }
+    return result;
 }
 
 // ============================================================================
