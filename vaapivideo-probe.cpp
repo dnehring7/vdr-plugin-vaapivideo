@@ -14,10 +14,11 @@
  *   and depth of every mode follow. Root also gets the DisplayPort receiver's registers (DPCD) and, from debugfs, the
  *   depth the link runs at now.
  *
- * Usage:   ./vaapivideo-probe [-c connector] [DRM node]   (default: the card with that connector, else the one the
- *          plugin picks; a render node: VAAPI only)
- * Build:   make probe (make lint covers it too); standalone:
- *          g++ -std=c++20 vaapivideo-probe.cpp -o vaapivideo-probe $(pkg-config --cflags --libs libdrm libva-drm)
+ * Usage: `./vaapivideo-probe [-c connector] [DRM node]`. Default: the card with that connector, else the one the plugin
+ * picks. A render node: VAAPI only.
+ *
+ * Build: `make probe` (`make lint` covers it too), or standalone:
+ * `g++ -std=c++20 vaapivideo-probe.cpp -o vaapivideo-probe $(pkg-config --cflags --libs libdrm libva-drm)`
  */
 
 // C++ Standard Library
@@ -73,13 +74,13 @@ namespace {
 // ============================================================================
 
 /// Deleter for drmModePropertyBlobRes (drmModeFreePropertyBlob)
-struct DrmBlobDeleter {
+struct FreeDrmBlob {
     /// Frees the blob and its data.
     auto operator()(drmModePropertyBlobRes *blob) const noexcept -> void { drmModeFreePropertyBlob(blob); }
 };
 
 /// Deleter for drmDevice (drmFreeDevice). The probe stays free of src/common.h, which pulls in FFmpeg and VDR.
-struct DrmDeviceDeleter {
+struct FreeDrmDevice {
     /// drmFreeDevice() takes the pointer's address.
     auto operator()(drmDevice *device) const noexcept -> void { drmFreeDevice(&device); }
 };
@@ -174,7 +175,7 @@ struct DecodeSupport {
 }
 
 /// True if the driver offers full hardware decode (the VLD entrypoint) for @p profile.
-[[nodiscard]] auto SupportsVldEntrypoint(VADisplay display, VAProfile profile) -> bool {
+[[nodiscard]] auto HasVldDecode(VADisplay display, VAProfile profile) -> bool {
     const int maxEntrypoints = vaMaxNumEntrypoints(display);
     if (maxEntrypoints <= 0) {
         return false;
@@ -222,7 +223,7 @@ struct DecodeSupport {
         if (row.profile != prev) {
             prev = row.profile;
             hasProfile = std::ranges::find(profiles, row.profile) != profiles.end();
-            hasVld = hasProfile && SupportsVldEntrypoint(display, row.profile);
+            hasVld = hasProfile && HasVldDecode(display, row.profile);
             formats = 0;
             limits.clear();
             std::array<VAConfigAttrib, 3> attributes{{{.type = VAConfigAttribRTFormat, .value = 0},
@@ -357,20 +358,20 @@ struct HdrToneMapCaps {
 
 /// Print the conversion paths the plugin can take. @p converted: the P010 to NV12 job ran, which 10-bit video on an SDR
 /// output needs; @p widened: the NV12 to P010 job ran, which 10-bit output of 8-bit video needs.
-auto PrintColorConversions(const DecodeSupport &dec, bool hasP010, bool hasNV12, bool converted, bool widened,
+auto PrintColorConversions(const DecodeSupport &support, bool hasP010, bool hasNV12, bool converted, bool widened,
                            const HdrToneMapCaps &toneMap) -> void {
     std::printf("\n--- Color Conversion Paths (GPU prerequisites) ---\n");
 
-    PrintCapability("BT.601 -> BT.709   (MPEG-2 SD)", dec.mpeg2 && hasNV12);
-    PrintCapability("BT.709 passthrough  (8-bit HD)", dec.eightBit && hasNV12);
-    PrintCapability("BT.2020/P010      (HDR decode)", dec.tenBit && hasP010);
-    PrintCapability("P010 -> NV12       (10->8 bit)", dec.tenBit && converted);
-    PrintCapability("NV12 -> P010       (8->10 bit)", dec.eightBit && widened);
+    PrintCapability("BT.601 -> BT.709   (MPEG-2 SD)", support.mpeg2 && hasNV12);
+    PrintCapability("BT.709 passthrough  (8-bit HD)", support.eightBit && hasNV12);
+    PrintCapability("BT.2020/P010      (HDR decode)", support.tenBit && hasP010);
+    PrintCapability("P010 -> NV12       (10->8 bit)", support.tenBit && converted);
+    PrintCapability("NV12 -> P010       (8->10 bit)", support.eightBit && widened);
     // HLG is SDR-compatible by design: no tone map.
-    PrintCapability("HLG -> SDR    (no TM required)", dec.tenBit && converted);
-    PrintCapability("PQ/HDR10 -> SDR     (tone map)", dec.tenBit && converted && toneMap.toSdr);
+    PrintCapability("HLG -> SDR    (no TM required)", support.tenBit && converted);
+    PrintCapability("PQ/HDR10 -> SDR     (tone map)", support.tenBit && converted && toneMap.toSdr);
     // For PQ-only sinks; both sides are P010.
-    PrintCapability("HLG -> HDR10    (H2H tone map)", dec.tenBit && hasP010 && toneMap.toHdr10);
+    PrintCapability("HLG -> HDR10    (H2H tone map)", support.tenBit && hasP010 && toneMap.toHdr10);
 }
 
 /// Print the deinterlacers the VPP advertises.
@@ -701,7 +702,7 @@ auto ProbeGpuHardware(int fd, const char *driverName) -> void {
     std::string cardDir;
     // Without DRM_DEVICE_GET_PCI_REVISION, revision_id stays 0xff.
     if (drmGetDevice2(fd, DRM_DEVICE_GET_PCI_REVISION, &rawDevice) == 0 && rawDevice != nullptr) {
-        std::unique_ptr<::drmDevice, DrmDeviceDeleter> device{rawDevice};
+        std::unique_ptr<::drmDevice, FreeDrmDevice> device{rawDevice};
         cardDir = ResolveSysfsCardDir(*device);
         if (device->bustype == DRM_BUS_PCI) {
             // C unions keyed by bustype, which was checked above.
@@ -745,12 +746,12 @@ auto ProbeGpuHardware(int fd, const char *driverName) -> void {
     if (!cardDir.empty()) {
         const std::array<std::string, 2> minPaths{cardDir + "/gt_RPn_freq_mhz", cardDir + "/gt/gt0/rps_RPn_freq_mhz"};
         const std::array<std::string, 2> maxPaths{cardDir + "/gt_RP0_freq_mhz", cardDir + "/gt/gt0/rps_RP0_freq_mhz"};
-        if (const auto freqMin = ReadSysfsUint(minPaths), freqMax = ReadSysfsUint(maxPaths); freqMin && freqMax) {
-            std::printf("  GPU clock:   %llu - %llu MHz\n", static_cast<unsigned long long>(*freqMin),
-                        static_cast<unsigned long long>(*freqMax));
-        } else if (const auto amdClock = ReadAmdgpuSclkRange(cardDir); amdClock) {
-            std::printf("  GPU clock:   %llu - %llu MHz\n", static_cast<unsigned long long>(amdClock->first),
-                        static_cast<unsigned long long>(amdClock->second));
+        if (const auto minMhz = ReadSysfsUint(minPaths), maxMhz = ReadSysfsUint(maxPaths); minMhz && maxMhz) {
+            std::printf("  GPU clock:   %llu - %llu MHz\n", static_cast<unsigned long long>(*minMhz),
+                        static_cast<unsigned long long>(*maxMhz));
+        } else if (const auto amdMhz = ReadAmdgpuSclkRange(cardDir); amdMhz) {
+            std::printf("  GPU clock:   %llu - %llu MHz\n", static_cast<unsigned long long>(amdMhz->first),
+                        static_cast<unsigned long long>(amdMhz->second));
         }
     }
 }
@@ -1047,6 +1048,11 @@ struct PropEntry {
     return nullptr;
 }
 
+/// True if the driver offers value @p name for the enum @p prop; false without that property.
+[[nodiscard]] auto HasPropValue(const PropEntry *prop, std::string_view name) -> bool {
+    return prop != nullptr && std::ranges::find(prop->enumNames, name) != prop->enumNames.end();
+}
+
 /// All properties of a DRM object; empty when it has none or they cannot be read.
 [[nodiscard]] auto LoadObjectProps(int fd, uint32_t objectId, uint32_t objectType) -> std::vector<PropEntry> {
     std::vector<PropEntry> out;
@@ -1076,11 +1082,6 @@ struct PropEntry {
     }
     drmModeFreeObjectProperties(props);
     return out;
-}
-
-/// True if the driver offers value @p name for the enum @p prop; false without that property.
-[[nodiscard]] auto OffersValue(const PropEntry *prop, std::string_view name) -> bool {
-    return prop != nullptr && std::ranges::find(prop->enumNames, name) != prop->enumNames.end();
 }
 
 /// The driver's name for the current value of @p prop, or the number when it is not an enum.
@@ -1180,6 +1181,12 @@ struct SinkHdrCaps {
     bool yuv422{};                       ///< Takes YCbCr 4:2:2
     bool yuv444{};                       ///< Takes YCbCr 4:4:4
 };
+
+/// The sink takes 10 bpc RGB: DC_30bit in its HDMI VSDB or, without one (DisplayPort), an EDID 1.4 depth of 10 bpc or
+/// more. As DisplayCaps::sinkDeepColor30.
+[[nodiscard]] auto CanTake10Bpc(const SinkHdrCaps &caps) -> bool {
+    return caps.hdmiVsdb ? caps.dc30 : caps.edidDepthBpc >= 10;
+}
 
 /// "30 36 bit" for the deep color depths set, "none" without one.
 [[nodiscard]] auto DeepColorDepths(bool bit30, bool bit36, bool bit48) -> std::string {
@@ -1402,7 +1409,7 @@ auto ParseEdidBaseBlock(std::span<const uint8_t> base, SinkHdrCaps &caps) -> voi
     if (edidProp == nullptr || edidProp->value == 0) {
         return false;
     }
-    const std::unique_ptr<drmModePropertyBlobRes, DrmBlobDeleter> blob{
+    const std::unique_ptr<drmModePropertyBlobRes, FreeDrmBlob> blob{
         drmModeGetPropertyBlob(fd, static_cast<uint32_t>(edidProp->value))};
     if (!blob || blob->data == nullptr || blob->length < EDID_BLOCK_BYTES) {
         return false;
@@ -1427,12 +1434,6 @@ auto ParseEdidBaseBlock(std::span<const uint8_t> base, SinkHdrCaps &caps) -> voi
     return true;
 }
 
-/// The sink takes 10 bpc RGB: DC_30bit in its HDMI VSDB or, without one (DisplayPort), an EDID 1.4 depth of 10 bpc or
-/// more. As DisplayCaps::sinkDeepColor30.
-[[nodiscard]] auto SinkTakes10Bpc(const SinkHdrCaps &caps) -> bool {
-    return caps.hdmiVsdb ? caps.dc30 : caps.edidDepthBpc >= 10;
-}
-
 /// Highest TMDS clock any HDMI block declares; 0 = none (no limit known). As DisplayCaps::sinkMaxTmdsKhz.
 [[nodiscard]] auto SinkTmdsLimitKhz(const SinkHdrCaps &caps) -> uint32_t {
     return std::max(caps.hdmiTmdsKhz, caps.forumTmdsKhz);
@@ -1454,7 +1455,7 @@ auto PrintLinkDepthByMode(const drmModeConnector &c, const SinkHdrCaps &sink, co
     const char *flat = nullptr;
     if (maxBpc->range && maxBpc->range->second < 10) {
         flat = "\"max bpc\" ends below 10";
-    } else if (!SinkTakes10Bpc(sink) && !sink.dc30Yuv420) {
+    } else if (!CanTake10Bpc(sink) && !sink.dc30Yuv420) {
         flat = "the sink declares no 30-bit deep color";
     }
     if (flat != nullptr) {
@@ -1465,7 +1466,7 @@ auto PrintLinkDepthByMode(const drmModeConnector &c, const SinkHdrCaps &sink, co
         std::printf("    Link depth by mode:       10 bpc RGB up to the pixel clock the DisplayPort link carries\n");
         return;
     }
-    const bool canAsk420 = OffersValue(colorFormat, "YUV 4:2:0");
+    const bool canAsk420 = HasPropValue(colorFormat, "YUV 4:2:0");
     bool missed420 = false;
     std::vector<ResolutionDepths> rows;
     for (const auto &mode : std::span{c.modes, static_cast<size_t>(std::max(c.count_modes, 0))}) {
@@ -1489,7 +1490,7 @@ auto PrintLinkDepthByMode(const drmModeConnector &c, const SinkHdrCaps &sink, co
         }
         const uint64_t deepClockKhz = (static_cast<uint64_t>(mode.clock) * 10U) / 8U;
         const bool only420 = IsYuv420Mode(sink.yuv420OnlyVics, mode);
-        const bool deep = !only420 && SinkTakes10Bpc(sink) && (limitKhz == 0 || deepClockKhz <= limitKhz);
+        const bool deep = !only420 && CanTake10Bpc(sink) && (limitKhz == 0 || deepClockKhz <= limitKhz);
         const bool fits420 =
             !deep && sink.dc30Yuv420 && deepClockKhz / 2U <= limitKhz && IsYuv420Mode(sink.yuv420Vics, mode);
         const bool deep420 = fits420 && (canAsk420 || only420);
@@ -1741,9 +1742,9 @@ auto PrintMode(const char *label, const drmModeModeInfo &mode) -> void {
 auto PrintConnectorMode(int fd, const drmModeConnector *c, const KernelLinks &links) -> void {
     uint32_t crtcId = 0;
     if (c->encoder_id != 0) {
-        if (drmModeEncoder *enc = drmModeGetEncoder(fd, c->encoder_id); enc != nullptr) {
-            crtcId = enc->crtc_id;
-            drmModeFreeEncoder(enc);
+        if (drmModeEncoder *encoder = drmModeGetEncoder(fd, c->encoder_id); encoder != nullptr) {
+            crtcId = encoder->crtc_id;
+            drmModeFreeEncoder(encoder);
         }
     }
     if (crtcId == 0) {
@@ -1846,7 +1847,7 @@ auto PrintDpReceiver(int fd, const drmModeConnector &c) -> void {
         if (const auto *p = FindProp(props, "Colorspace"); p != nullptr) {
             // The driver takes either BT.2020 value for either pixel format.
             std::printf("    Colorspace (current)      %s (BT.2020 offered: %s)\n", PropValueLabel(*p).c_str(),
-                        YesNo(OffersValue(p, "BT2020_YCC") || OffersValue(p, "BT2020_RGB")));
+                        YesNo(HasPropValue(p, "BT2020_YCC") || HasPropValue(p, "BT2020_RGB")));
         }
         const PropEntry *const colorFormat = FindProp(props, "color format");
         if (colorFormat != nullptr) {
@@ -1945,7 +1946,7 @@ struct PlaneSummary {
     }
     if (const auto *p = FindProp(props, "COLOR_ENCODING"); p != nullptr) {
         s.colorEncoding = PropValueLabel(*p);
-        s.hasBt2020 = OffersValue(p, "ITU-R BT.2020 YCbCr");
+        s.hasBt2020 = HasPropValue(p, "ITU-R BT.2020 YCbCr");
     }
 
     // Prefer IN_FORMATS (modifier-aware) to the raw format list.
@@ -2194,7 +2195,7 @@ struct Arguments {
     if (drmGetDevice2(drmFd, 0, &rawDevice) != 0 || !rawDevice) {
         return {};
     }
-    std::unique_ptr<::drmDevice, DrmDeviceDeleter> device{rawDevice};
+    std::unique_ptr<::drmDevice, FreeDrmDevice> device{rawDevice};
 
     if (!(device->available_nodes & (1 << DRM_NODE_RENDER)) || !device->nodes[DRM_NODE_RENDER]) {
         return {};

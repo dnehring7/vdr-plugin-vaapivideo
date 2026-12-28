@@ -36,13 +36,20 @@ make docs             # fails on any undocumented item, enum values too
 ## Names
 - Compact, whole words, the same word for the same thing in every file. Up to ~22 characters,
   constants ~32; longer only to mirror a setup.conf key or an FFmpeg/DRM type.
-- The only short forms: `prev`, `Gen` (generation), `Deint`, `Ext`, `ctx`, `ret`, `err`,
-  `num`/`den`, `src`/`dst`, `prop`, `caps`, `pos`, `avg`. DRM properties and spec fields keep their
-  names.
-- Functions start with a verb, questions with `Is`, `Has`, `Can` or `Wants`.
-- The unit comes last (`Ms`, `90k`, `MilliHz`, `Bytes`). `...RefreshMilliHz` is the display's rate,
-  `...RateMilliHz` the content's.
-- Constants: `kCamelCase` inside a function, else `UPPERCASE`, module first and unit last
+- The only short forms: `prev`, `Gen` (generation), `Deint`, `Ext`, `ctx`, `ctl` (ALSA), `ret`,
+  `err`, `ec`, `fd`, `fb`, `num`/`den`, `src`/`dst`, `prop`, `caps`, `config`, `params`, `info`,
+  `spec`, `pos`, `avg`. DRM properties and spec fields keep their names.
+- Classes start with `c`, interfaces with `I`; structs and enums have no prefix. A deleter is
+  `Free<Type>`.
+- Functions start with a verb, questions with `Is`, `Has`, `Can` or `Wants`. Only a pure mapping is
+  named after its result (`HdrModeName()`, `ModeRefreshMilliHz()`).
+- Booleans: an adjective or participle without `is` (`clearing`), a noun with it (`isAudio`). Work
+  staged for later is `...Pending`, a "logged once" flag `...Logged`.
+- A `cTimeMs` member is a `...Timer`, a counter that a log line resets `...sSinceLog`, a constructor
+  parameter that would hide its member `<member>Arg`.
+- The unit comes last (`Ms`, `90k`, `MilliHz`, `Bytes`), but `...Pts` and `...Dts` are always 90 kHz
+  and carry none. `...RefreshMilliHz` is the display's rate, `...RateMilliHz` the content's.
+- Constants: `kCamelCase` inside a function or class, else `UPPERCASE`, module first and unit last
   (`DECODER_SYNC_CORRECTION_MAX_MS`); `inline constexpr` in a header, `constexpr` in a `.cpp`'s
   anonymous namespace. Prefixes, suffixes and order: AVSYNC.md "Constants".
 
@@ -50,20 +57,23 @@ make docs             # fails on any undocumented item, enum values too
 - Includes: own header, project headers, then `// C++ Standard Library`, `// POSIX`, `// ALSA`,
   `// DRM/KMS`, `// FFmpeg`, `// VAAPI`, `// VDR`.
 - **Groups first, sort only inside a group.** A topic has the same label for public methods, private
-  methods and data, in every file. Order in a class:
-  1. public: special members, NESTED TYPES, LIFECYCLE, topics, overrides
+  methods and data, in every file. Order in a header: CONSTANTS, TYPES, topics, classes. Order in a
+  class:
+  1. public: special members, NESTED TYPES, LIFECYCLE, topics, STREAM-START TRACE, overrides
   2. private: INTERNAL TYPES, the topics in the same order
   3. data: SYNCHRONIZATION, THREAD CONTROL, the topics again; in a small class just STATE
+- A plain struct has its data first, then operators and functions.
 - A `.cpp` repeats its header's labels in the same order.
-- Functions go by name, constructor and destructor first. Members go by name, brace-initialized,
-  unless lifetime or lock order matters (a thread comes last).
+- Functions go by name, constructor and destructor first. Members go by name, brace-initialized.
+  Exceptions: lifetime and lock order (a thread comes last), service structs (ABI), and the rows of
+  a table, which start with their key.
 - File-local code: anonymous namespace next to its use, one per section, no file-scope `static`.
   Order: constants, types, state, functions by name; a helper another one needs stands right before
-  its first user. Exported symbols are global (`c` prefix, no project namespace).
+  its first user. Exported symbols are global, without a project namespace.
 - Rulers: `// === LABEL ===` outside the anonymous namespace, a note on the line below;
   `// --- Label ---` inside plain structs and constant blocks.
 - Settings follow the setup page everywhere (config, `SetupParse()`, `Store()`, README.md): Audio,
-  Video, Display mode, Zoom, Ambient light, General. SVDRP commands go by name.
+  Video, Display mode, Zoom, Picture in picture, Ambient light, General. SVDRP commands go by name.
 
 ## Logging
 `"vaapivideo/<file>: <event> -- <details>"`, lowercase start and keys, no final `.` or `...`:
@@ -94,4 +104,6 @@ cannot seek -- live stream
 - `///` documents, `//` notes. On its own line: full sentences, wrapped at 120 columns. Trailing: a
   fragment without final period, unless it has several sentences. The shared comment of a `///@{`
   group stands above it.
+- `make docs` does not report what Doxygen garbles: it joins indented lines, so columns become a
+  list, and it turns `--` into a dash, so an option stands in backticks.
 - Markdown wraps at 100 columns, table rows too; a long cell becomes a list.

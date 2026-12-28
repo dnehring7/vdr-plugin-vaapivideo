@@ -30,9 +30,9 @@
 
 /// Fallback aspect ratio for a zero display or mode height.
 inline constexpr double CONFIG_DISPLAY_ASPECT_DEFAULT = 16.0 / 9.0;
-inline constexpr uint32_t CONFIG_DISPLAY_HEIGHT_DEFAULT = 1080;   ///< Output height without --resolution (px)
-inline constexpr uint32_t CONFIG_DISPLAY_REFRESH_DEFAULT_HZ = 50; ///< Output refresh without --resolution (Hz)
-inline constexpr uint32_t CONFIG_DISPLAY_WIDTH_DEFAULT = 1920;    ///< Output width without --resolution (px)
+inline constexpr uint32_t CONFIG_DISPLAY_HEIGHT_DEFAULT = 1080;   ///< Output height without `--resolution` (px)
+inline constexpr uint32_t CONFIG_DISPLAY_REFRESH_DEFAULT_HZ = 50; ///< Output refresh without `--resolution` (Hz)
+inline constexpr uint32_t CONFIG_DISPLAY_WIDTH_DEFAULT = 1920;    ///< Output width without `--resolution` (px)
 /// DVB PTS clock in ticks per ms: VDR's PTSTICKS / 1000, literal to keep config.h free of vdr/remux.h and checked by a
 /// static_assert in audio.cpp.
 inline constexpr int64_t PTS_TICKS_PER_MS = 90;
@@ -41,17 +41,17 @@ inline constexpr int64_t PTS_TICKS_PER_MS = 90;
 // === DISPLAY CONFIGURATION ===
 // ============================================================================
 
-/// Default output mode from --resolution. Not synchronized: written only before any thread reads it.
+/// Default output mode from `--resolution`. Not synchronized: written only before any thread reads it.
 struct DisplayConfig {
-    uint32_t outputHeight{CONFIG_DISPLAY_HEIGHT_DEFAULT};    ///< Output height (px)
-    uint32_t outputWidth{CONFIG_DISPLAY_WIDTH_DEFAULT};      ///< Output width (px)
-    uint32_t refreshRate{CONFIG_DISPLAY_REFRESH_DEFAULT_HZ}; ///< Output refresh rate (Hz)
+    uint32_t outputHeight{CONFIG_DISPLAY_HEIGHT_DEFAULT};  ///< Output height (px)
+    uint32_t outputWidth{CONFIG_DISPLAY_WIDTH_DEFAULT};    ///< Output width (px)
+    uint32_t refreshHz{CONFIG_DISPLAY_REFRESH_DEFAULT_HZ}; ///< Output refresh rate (Hz)
 
     /// Width/height ratio; CONFIG_DISPLAY_ASPECT_DEFAULT for a zero height.
     [[nodiscard]] auto GetAspectRatio() const noexcept -> double;
-    [[nodiscard]] auto GetHeight() const noexcept -> uint32_t { return outputHeight; }     ///< Height (px)
-    [[nodiscard]] auto GetRefreshRate() const noexcept -> uint32_t { return refreshRate; } ///< Refresh rate (Hz)
-    [[nodiscard]] auto GetWidth() const noexcept -> uint32_t { return outputWidth; }       ///< Width (px)
+    [[nodiscard]] auto GetHeight() const noexcept -> uint32_t { return outputHeight; } ///< Height (px)
+    [[nodiscard]] auto GetRefreshHz() const noexcept -> uint32_t { return refreshHz; } ///< Refresh rate (Hz)
+    [[nodiscard]] auto GetWidth() const noexcept -> uint32_t { return outputWidth; }   ///< Width (px)
 
     /// Parse and apply "WIDTHxHEIGHT@RATE"; false, and logged, on any error.
     [[nodiscard]] auto ParseResolution(const char *resolutionString) -> bool;
@@ -73,9 +73,9 @@ enum class PassthroughMode : uint8_t {
 inline constexpr int CONFIG_PASSTHROUGH_MODE_COUNT = static_cast<int>(PassthroughMode::Off) + 1;
 
 /// Lowercase label for a PassthroughMode. The *ModeName() functions are the one source for log lines (English) and,
-/// through TrLabel(), for the setup menu and OSD. Every word is trNOOP()-marked for xgettext except the bare "auto",
-/// which VDR's catalog translates well. "on" and "off" are the plugin's own, as VDR leaves them English in Italian and
-/// Spanish, and its feminine French forms mismatch "Zoom" and "Passthrough".
+/// through TranslateLabel(), for the setup menu and OSD. Every word is trNOOP()-marked for xgettext except the bare
+/// "auto", which VDR's catalog translates well. "on" and "off" are the plugin's own, as VDR leaves them English in
+/// Italian and Spanish, and its feminine French forms mismatch "Zoom" and "Passthrough".
 [[nodiscard]] constexpr auto PassthroughModeName(PassthroughMode mode) noexcept -> const char * {
     switch (mode) {
         case PassthroughMode::Auto:
@@ -443,6 +443,40 @@ inline constexpr int CONFIG_ZOOM_LEVEL_MAX = 499;  ///< Largest zoom-in factor i
 inline constexpr int CONFIG_ZOOM_PRESET_COUNT = 5; ///< Editable zoom levels, besides the Off stop of the cycle
 
 // ============================================================================
+// === PICTURE IN PICTURE ===
+// ============================================================================
+
+/// Corner of the picture-in-picture window, clockwise. Stored by number in setup.conf: do not renumber.
+enum class PipPosition : uint8_t {
+    TopLeft = 0,     ///< Top left corner
+    TopRight = 1,    ///< Top right corner (default): the bottom ones would cover subtitles
+    BottomRight = 2, ///< Bottom right corner
+    BottomLeft = 3,  ///< Bottom left corner
+};
+
+/// Derived from the last enumerator.
+inline constexpr int CONFIG_PIP_POSITION_COUNT = static_cast<int>(PipPosition::BottomLeft) + 1;
+
+inline constexpr int CONFIG_PIP_SIZE_MIN = 15;     ///< Smallest window size in percent
+inline constexpr int CONFIG_PIP_SIZE_MAX = 50;     ///< Largest window size in percent
+inline constexpr int CONFIG_PIP_SIZE_DEFAULT = 25; ///< Default window size in percent of the screen's width and height
+
+/// Lowercase label for a PipPosition; see PassthroughModeName().
+[[nodiscard]] constexpr auto PipPositionName(PipPosition position) noexcept -> const char * {
+    switch (position) {
+        case PipPosition::TopLeft:
+            return trNOOP("top left");
+        case PipPosition::TopRight:
+            return trNOOP("top right");
+        case PipPosition::BottomRight:
+            return trNOOP("bottom right");
+        case PipPosition::BottomLeft:
+            return trNOOP("bottom left");
+    }
+    return "?"; // unreachable; for -Wreturn-type
+}
+
+// ============================================================================
 // === AMBIENT LIGHT ===
 // ============================================================================
 
@@ -535,10 +569,11 @@ enum class QuickAction : uint8_t {
     Mediaplayer = 2, ///< Opens the file browser
     Passthrough = 3, ///< Toggles audio passthrough
     Ambient = 4,     ///< Opens the ambient light menu
+    Pip = 5,         ///< Opens the picture-in-picture menu
 };
 
 /// Derived from the last enumerator.
-inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::Ambient) + 1;
+inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::Pip) + 1;
 
 /// Lowercase label for a QuickAction; see PassthroughModeName().
 [[nodiscard]] constexpr auto QuickActionName(QuickAction action) noexcept -> const char * {
@@ -553,12 +588,14 @@ inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::A
             return trNOOP("audio passthrough");
         case QuickAction::Ambient:
             return trNOOP("ambient light");
+        case QuickAction::Pip:
+            return trNOOP("picture in picture");
     }
     return "?"; // unreachable; for -Wreturn-type
 }
 
 // ============================================================================
-// === MEDIA BOOKMARKS ===
+// === BOOKMARKS ===
 // ============================================================================
 
 inline constexpr int CONFIG_BOOKMARK_CAPACITY = 5; ///< Resume bookmarks kept (setup.conf Bookmark1..N)
@@ -622,14 +659,18 @@ struct VaapiConfig {
     /// fill a 16:9 screen from 2.39:1 scope (+34.4%) and 2.00:1 (+12.5%).
     std::array<std::atomic<int>, CONFIG_ZOOM_PRESET_COUNT> zoomLevel{344, 125, 0, 0, 0};
 
+    // --- Picture in picture ---
+    std::atomic<PipPosition> pipPosition{PipPosition::TopRight}; ///< Corner a window opens in
+    std::atomic<int> pipSize{CONFIG_PIP_SIZE_DEFAULT};           ///< Window size in percent, re-read per picture
+
     // --- Ambient light ---
     // Everything but the atomics only through the Get/Set functions, which lock.
     AmbientSetting ambient;                   ///< Pick on the remote; never stored
     std::atomic<uint32_t> ambientGen{0};      ///< Bumped when SetAmbient() changes the pick, so the client acts at once
     std::atomic<bool> hyperion{false};        ///< Send the video on screen to Hyperion (hyperion.h)
     std::vector<std::string> hyperionEffects; ///< Hyperion's effect names as last read, sorted
-    std::atomic<uint32_t> hyperionEffectsGen{0};    ///< Bumped by SetHyperionEffects(), so an open menu redraws
-    std::atomic<bool> hyperionEffectsWanted{false}; ///< Read the names again, for an effect menu or SVDRP AMBI
+    std::atomic<uint32_t> hyperionEffectsGen{0};     ///< Bumped by SetHyperionEffects(), so an open menu redraws
+    std::atomic<bool> hyperionEffectsPending{false}; ///< Read the names again, for an effect menu or SVDRP AMBI
     /// Hyperion server "host[:port]"; empty for CONFIG_HYPERION_SERVER_DEFAULT, as a static initializer must not
     /// allocate.
     std::string hyperionServer;
@@ -648,7 +689,7 @@ struct VaapiConfig {
     /// Most recent first; an empty uri is an unused slot. For access see MediaBookmark.
     std::array<MediaBookmark, CONFIG_BOOKMARK_CAPACITY> bookmarks;
     DisplayConfig display; ///< Default output mode; written only before threads start
-    /// Diagnostic tracing (-t / --trace, SVDRP TRACE), never stored. Hot paths ask IsTraceEnabled().
+    /// Diagnostic tracing (`-t / --trace`, SVDRP TRACE), never stored. Hot paths ask IsTraceEnabled().
     std::atomic<bool> trace{false};
 
     // --- Access and setup.conf ---

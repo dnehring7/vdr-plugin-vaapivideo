@@ -30,6 +30,10 @@ DISTRIBUTE_GROUP_DOC   = YES
 # not contain "e.g. ", "i.e. " or "cf. ", which would end it.
 JAVADOC_AUTOBRIEF      = YES
 
+# Doxygen does not read VDR's headers: without this, code behind `#if APIVERSNUM >= 30014` is
+# neither documented nor checked.
+PREDEFINED             = APIVERSNUM=30014
+
 # @R appears in "-r WxH@R" in README.md -- not a Doxygen command
 ALIASES                = "R=R"
 

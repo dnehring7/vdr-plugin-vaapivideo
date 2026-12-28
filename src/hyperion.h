@@ -37,6 +37,14 @@ class cVaapiDisplay;
 // === TEST PATTERNS ===
 // ============================================================================
 
+/// Edge bands are 1/N of the picture deep, more than Hyperion's LED areas (5-8 % by default).
+inline constexpr int HYPERION_TEST_BAND_DIVISOR = 5;
+/// The Position block is 1/N of the width long at the top and bottom: one or two of 30 to 60 LEDs.
+inline constexpr int HYPERION_TEST_MARKER_COLUMNS = 32;
+inline constexpr int HYPERION_TEST_MARKER_ROWS = 18; ///< 1/N of the height at the sides: the same length on 16:9
+/// Steps of the Position block in one round.
+inline constexpr int HYPERION_TEST_MARKER_STEPS = 2 * (HYPERION_TEST_MARKER_COLUMNS + HYPERION_TEST_MARKER_ROWS);
+
 /// Test patterns, shown on the screen and the LEDs at once.
 enum class HyperionTestPattern : uint8_t {
     Colors,   ///< Red, green, blue and white in turn: the LEDs' color order
@@ -44,6 +52,8 @@ enum class HyperionTestPattern : uint8_t {
     Position, ///< A white block runs clockwise along the edge: start, direction and count of the LEDs
     Delay,    ///< Black and white in turn: the LEDs' delay against the screen
 };
+
+inline constexpr int HYPERION_TEST_PATTERN_COUNT = 4; ///< Number of HyperionTestPattern values, for Up/Down
 
 /// Colors (0xRRGGBB) of one pattern phase; the top and bottom bands take the corners.
 struct HyperionTestPicture {
@@ -63,15 +73,6 @@ struct HyperionTestRect {
     int right;  ///< Column right of it
     int top;    ///< First row
 };
-
-/// Edge bands are 1/N of the picture deep, more than Hyperion's LED areas (5-8 % by default).
-inline constexpr int HYPERION_TEST_BAND_DIVISOR = 5;
-/// The Position block is 1/N of the width long at the top and bottom: one or two of 30 to 60 LEDs.
-inline constexpr int HYPERION_TEST_MARKER_COLUMNS = 32;
-inline constexpr int HYPERION_TEST_MARKER_ROWS = 18; ///< 1/N of the height at the sides: the same length on 16:9
-/// Steps of the Position block in one round.
-inline constexpr int HYPERION_TEST_MARKER_STEPS = 2 * (HYPERION_TEST_MARKER_COLUMNS + HYPERION_TEST_MARKER_ROWS);
-inline constexpr int HYPERION_TEST_PATTERN_COUNT = 4; ///< Number of HyperionTestPattern values, for Up/Down
 
 /// vaapiConfig.hyperionTest for @p phase of @p pattern; never 0, which stands for no test.
 [[nodiscard]] constexpr auto HyperionTestCode(HyperionTestPattern pattern, unsigned phase) noexcept -> uint32_t {
@@ -189,8 +190,9 @@ inline constexpr int HYPERION_TEST_PATTERN_COUNT = 4; ///< Number of HyperionTes
 /// video image replaces a forgotten effect. A test pattern (vaapiConfig.hyperionTest) overrides both.
 class cHyperionClient : public cThread {
   public:
-    cHyperionClient(cVaapiDisplay *display, AVBufferRef *hwDevice); ///< @p display must outlive it; refs @p hwDevice
-    ~cHyperionClient() noexcept override;                           ///< Calls Shutdown() unless done
+    cHyperionClient(cVaapiDisplay *displayArg,
+                    AVBufferRef *hwDeviceArg); ///< @p displayArg must outlive it; refs @p hwDeviceArg
+    ~cHyperionClient() noexcept override;      ///< Calls Shutdown() unless done
     ///@{
     cHyperionClient(const cHyperionClient &) = delete; ///< Owns a thread, a connection, VA state: no copies, no moves
     cHyperionClient(cHyperionClient &&) noexcept = delete;
@@ -219,7 +221,7 @@ class cHyperionClient : public cThread {
     /// Close the connection, which ends the priority in Hyperion. @p reason is logged; @p failed delays the retry.
     auto Disconnect(std::string_view reason, bool failed = false) -> void;
     /// Send @p packet and wait for its reply within HYPERION_IO_TIMEOUT_MS; false with the reason in @p failure.
-    [[nodiscard]] auto Exchange(std::span<const uint8_t> packet, std::string &failure) -> bool;
+    [[nodiscard]] auto ExchangePacket(std::span<const uint8_t> packet, std::string &failure) -> bool;
     auto PreparePackets() -> void; ///< Build registerPacket and imagePacket on first use
     /// Consume the received replies; with @p wait, also wait until @p deadlineMs for the request's answer, the one
     /// carrying HYPERION_PRIORITY. False with the reason in @p failure.
@@ -230,28 +232,32 @@ class cHyperionClient : public cThread {
     // === EFFECTS ===
     // ========================================================================
     // Over the JSON-RPC connection.
-    auto JsonDisconnect() -> void; ///< Close the JSON-RPC connection
-    /// True when Hyperion closed the kept JSON-RPC connection, which is then closed here too.
-    [[nodiscard]] auto JsonPeerClosed() -> bool;
+    auto DisconnectJson() -> void; ///< Close the JSON-RPC connection
     /// Run JSON-RPC @p body within HYPERION_JSON_TIMEOUT_MS; true with the answer in @p response. A kept connection
     /// that Hyperion closed is reopened once; waits watch @p abort.
-    [[nodiscard]] auto JsonRequest(std::string_view body, std::string &response, std::string &failure,
-                                   const std::atomic<bool> &abort) -> bool;
+    [[nodiscard]] auto ExchangeJson(std::string_view body, std::string &response, std::string &failure,
+                                    const std::atomic<bool> &abort) -> bool;
+    /// True when Hyperion closed the kept JSON-RPC connection, which is then closed here too.
+    [[nodiscard]] auto IsJsonPeerClosed() -> bool;
     auto ListEffects() -> void; ///< Read Hyperion's effect names into vaapiConfig
     /// Log @p failure once until it changes, and delay the next request by HYPERION_RECONNECT_MS.
     auto ReportJsonFailure(std::string_view failure) -> void;
-    auto RunEffect(const std::string &name, uint64_t now) -> void; ///< Start effect @p name, or check it still runs
+    auto RunEffect(const std::string &name, uint64_t nowMs) -> void; ///< Start effect @p name, or check it still runs
     /// Stop appliedEffect, if any; false with the reason in @p failure. Socket waits watch @p abort, the
     /// HYPERION_EFFECT_SETTLE_MS pauses do not.
     [[nodiscard]] auto StopEffect(const std::atomic<bool> &abort, std::string &failure) -> bool;
 
     // ========================================================================
-    // === TEST PATTERNS AND STATUS ===
+    // === TEST PATTERNS ===
+    // ========================================================================
+    /// Send test pattern step @p code (HyperionTestCode()) when new, else repeat it like a still picture.
+    auto RunTest(uint32_t code, uint64_t nowMs) -> void;
+
+    // ========================================================================
+    // === STATUS ===
     // ========================================================================
     /// Store a changed @p activity in vaapiConfig; @p problem counts only with HyperionActivity::Failing.
     auto PublishStatus(HyperionActivity activity, std::string_view problem = {}) -> void;
-    /// Send test pattern step @p code (HyperionTestCode()) when new, else repeat it like a still picture.
-    auto RunTest(uint32_t code, uint64_t now) -> void;
 
     // ========================================================================
     // === CAPTURE ===
@@ -281,13 +287,13 @@ class cHyperionClient : public cThread {
     uint64_t imagesSent{};               ///< Pictures sent and answered (Shutdown() log)
     bool imageUnsent{};                  ///< imagePacket holds a picture not sent yet
     uint64_t lastSendMs{};               ///< Time of the latest image sent; 0 = none on this connection
-    bool needsRegister{};                ///< Register before the next image (new connection, or Hyperion asked)
     std::vector<uint8_t> registerPacket; ///< Framed Register request, built with imagePacket
+    bool registerPending{};              ///< Register before the next image (new connection, or Hyperion asked)
     uint64_t repeatsSent{};              ///< Keepalive repeats answered (Shutdown() log)
+    std::vector<uint8_t> replyBuffer;    ///< Reply bytes not yet consumed
     uint64_t retryDueMs{};               ///< No connect attempt before this cTimeMs::Now()
-    std::vector<uint8_t> rxBuffer;       ///< Reply bytes not yet consumed
     std::string server;                  ///< Copy of vaapiConfig's Hyperion server
-    int sock{-1};                        ///< TCP connection to Hyperion; -1 = none
+    int socketFd{-1};                    ///< TCP connection to Hyperion; -1 = none
 
     // ========================================================================
     // === EFFECTS ===
@@ -300,15 +306,19 @@ class cHyperionClient : public cThread {
     int effectStarts{};           ///< Starts that did not stay on; HYPERION_EFFECT_START_LIMIT ends the retries
     uint64_t effectVerifyDueMs{}; ///< When to check that appliedEffect runs; 0 = checked
     std::string jsonFailure;      ///< Last logged JSON-RPC failure: retries log it once
+    int jsonFd{-1};               ///< Kept HTTP connection to Hyperion's web server; -1 = none
     uint64_t jsonRetryDueMs{};    ///< No JSON-RPC request before this cTimeMs::Now()
-    int jsonSock{-1};             ///< Kept HTTP connection to Hyperion's web server; -1 = none
 
     // ========================================================================
-    // === TEST PATTERNS AND STATUS ===
+    // === TEST PATTERNS ===
+    // ========================================================================
+    uint32_t testShown{}; ///< HyperionTestCode() in imagePacket; 0 = none
+
+    // ========================================================================
+    // === STATUS ===
     // ========================================================================
     std::string effectProblem; ///< Why the picked effect does not run; cleared when it starts
     HyperionStatus published;  ///< The status last stored in vaapiConfig
-    uint32_t testShown{};      ///< HyperionTestCode() in imagePacket; 0 = none
     std::string videoProblem;  ///< Why pictures do not reach Hyperion; cleared once one does
 
     // ========================================================================
@@ -317,13 +327,13 @@ class cHyperionClient : public cThread {
     bool captureFailing{};        ///< A capture failure is logged; reset by a success
     uint64_t captureRetryDueMs{}; ///< No capture, nor surface reference, before this cTimeMs::Now()
     cVaapiDisplay *display;       ///< Borrowed; outlives this object
-    std::unique_ptr<AVFrame, FreeAVFrame> downloadFrame;     ///< scaledFrame copied to system memory
-    std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef; ///< Pool of the VPP output surface
-    std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDevice;  ///< Own reference of the VAAPI device
-    std::unique_ptr<AVFrame, FreeAVFrame> scaledFrame;       ///< VPP output: the small NV12 surface
-    VAConfigID vaConfig{VA_INVALID_ID};                      ///< VideoProc config of vaContext
-    VAContextID vaContext{VA_INVALID_ID};                    ///< VPP context rendering into scaledFrame
-    VADisplay vaDisplay{};                                   ///< The device's VADisplay (from framesRef)
+    std::unique_ptr<AVFrame, FreeAVFrame> downloadFrame;       ///< scaledFrame copied to system memory
+    std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef;   ///< Pool of the VPP output surface
+    std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDeviceRef; ///< Own reference of the VAAPI device
+    std::unique_ptr<AVFrame, FreeAVFrame> scaledFrame;         ///< VPP output: the small NV12 surface
+    VAConfigID vaConfig{VA_INVALID_ID};                        ///< VideoProc config of vaContext
+    VAContextID vaContext{VA_INVALID_ID};                      ///< VPP context rendering into scaledFrame
+    VADisplay vaDisplay{};                                     ///< The device's VADisplay (from framesRef)
 };
 
 #endif // VDR_VAAPIVIDEO_HYPERION_H

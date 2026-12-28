@@ -21,7 +21,7 @@
 #include <span>
 
 // ============================================================================
-// === STREAM DATA MODEL ===
+// === TYPES ===
 // ============================================================================
 
 /// Audio elementary stream descriptor; designated initializers depend on the field order.
@@ -70,10 +70,10 @@ struct VideoStreamInfo {
     bool streamInterlaced{false}; ///< Interlaced according to the sequence or container; forces deinterlacing
 
     // --- VUI color ---
-    AVColorSpace colorSpace{AVCOL_SPC_UNSPECIFIED};                ///< VUI matrix coefficients
-    AVColorPrimaries primaries{AVCOL_PRI_UNSPECIFIED};             ///< VUI color primaries
-    AVColorRange range{AVCOL_RANGE_UNSPECIFIED};                   ///< VUI color range (Limited / Full)
-    AVColorTransferCharacteristic transfer{AVCOL_TRC_UNSPECIFIED}; ///< VUI transfer function
+    AVColorPrimaries colorPrimaries{AVCOL_PRI_UNSPECIFIED};             ///< VUI color primaries
+    AVColorRange colorRange{AVCOL_RANGE_UNSPECIFIED};                   ///< VUI color range (Limited / Full)
+    AVColorSpace colorspace{AVCOL_SPC_UNSPECIFIED};                     ///< VUI matrix coefficients
+    AVColorTransferCharacteristic colorTransfer{AVCOL_TRC_UNSPECIFIED}; ///< VUI transfer function
 
     // --- HDR ---
     // Container HDR static metadata: VP9 and AV1 carry it here, not in the bitstream, and without it
@@ -137,7 +137,7 @@ static_assert(std::ranges::all_of(STREAM_VIDEO_BACKEND_TABLE,
               "STREAM_VIDEO_BACKEND_TABLE has a row with a null GpuCaps flag pointer");
 
 /// Codecs with an IEC61937 wrapper (AC-4 and MPEG-H once FFmpeg's spdif muxer has one). DTS covers DTS-HD, which FFmpeg
-/// tells apart only by profile. AudioSinkCaps::Supports() tells what the sink takes.
+/// tells apart only by profile. AudioSinkCaps::CanDecode() tells what the sink takes.
 inline constexpr std::array<AVCodecID, 6> STREAM_AUDIO_PASSTHROUGH_TABLE{{
     AV_CODEC_ID_AC3,
     AV_CODEC_ID_EAC3,
@@ -150,8 +150,20 @@ inline constexpr std::array<AVCodecID, 6> STREAM_AUDIO_PASSTHROUGH_TABLE{{
 /// True iff @p codec is in STREAM_AUDIO_PASSTHROUGH_TABLE; the sink is not asked.
 [[nodiscard]] auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool;
 
+/// AVCodecContext::get_format callback for VAAPI surfaces; without it FFmpeg may silently decode in software.
+[[nodiscard]] auto SelectVaapiPixelFormat(AVCodecContext *ctx, const AVPixelFormat *formats) -> AVPixelFormat;
+
 /// The GpuCaps member that gates hardware decode of @p info, read as caps.*(result); nullptr = software decode.
 [[nodiscard]] auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::*;
+
+/// SelectVideoDecoder() result.
+struct VideoDecoderChoice {
+    const AVCodec *codec{}; ///< Null when FFmpeg has no decoder at all
+    bool hardware{};        ///< @c codec runs on the GPU: open it with a hw_device_ctx and SelectVaapiPixelFormat()
+};
+
+/// The FFmpeg decoder for @p info, on the GPU where @p caps and FFmpeg both allow it.
+[[nodiscard]] auto SelectVideoDecoder(const VideoStreamInfo &info, const GpuCaps &caps) noexcept -> VideoDecoderChoice;
 
 // ============================================================================
 // === CODEC DETECTION ===
@@ -178,16 +190,17 @@ struct AudioDetection {
 // === SPS PEEK ===
 // ============================================================================
 
-/// Minimal in-band parameter set peek:
-///   H.264  (NAL type 7):  profile / level / bit depth
-///   HEVC   (NAL type 33): profile / level / bit depth / coded size
-///   MPEG-2 (sequence_header + sequence_extension): coded size / progressive_sequence / 4:2:2 chroma
+/// Minimal in-band parameter set peek.
+///  - H.264 (NAL type 7): profile, level, bit depth
+///  - HEVC (NAL type 33): profile, level, bit depth, coded size
+///  - MPEG-2 (sequence_header + sequence_extension): coded size, progressive_sequence, 4:2:2 chroma
+///
 /// VUI color is not parsed. On an error or another codec hasSps stays false; callers then wait for an access unit with
 /// parameter sets instead of guessing 8 bit.
 [[nodiscard]] auto ProbeVideoSps(AVCodecID codec, std::span<const uint8_t> accessUnit) noexcept -> VideoStreamInfo;
 
 // ============================================================================
-// === MEDIAPLAYER SEAM ===
+// === MEDIA SOURCE ===
 // ============================================================================
 
 /// Kind of a packet from IMediaSource::ReadPacket(), as AVPacket::stream_index is private to the implementation.
@@ -229,7 +242,6 @@ class IMediaSource {
     // ========================================================================
     /// Audio stream descriptor, valid after the implementation's Open(); an audio track switch replaces it.
     [[nodiscard]] virtual auto GetAudioInfo() const noexcept -> const AudioStreamInfo & = 0;
-
     /// Video stream descriptor, valid and stable after the implementation's Open().
     [[nodiscard]] virtual auto GetVideoInfo() const noexcept -> const VideoStreamInfo & = 0;
 };

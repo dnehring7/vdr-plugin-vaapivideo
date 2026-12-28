@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.12.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-24 23:42+0100\n"
+"POT-Creation-Date: 2026-12-26 01:03+0100\n"
 "PO-Revision-Date: 2026-12-24 15:12+0100\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Finnish <vdr@linuxtv.org>\n"
@@ -101,6 +101,15 @@ msgstr "Zoomaus (0,1 %:n askelin)"
 msgid "Zoom level %d"
 msgstr "Zoomaustaso %d"
 
+msgid "Picture in picture"
+msgstr "Kuva kuvassa"
+
+msgid "Size (% of the screen)"
+msgstr "Koko (% näytöstä)"
+
+msgid "Position"
+msgstr "Kohta"
+
 msgid "Ambient light"
 msgstr "Tunnelmavalaistus"
 
@@ -121,6 +130,9 @@ msgstr "Pikatoiminto"
 
 msgid "Off"
 msgstr "Pois päältä"
+
+msgid "off"
+msgstr "pois päältä"
 
 msgid "VAAPI device not ready"
 msgstr "VAAPI-laite ei ole valmis"
@@ -151,6 +163,21 @@ msgstr "Testikuva"
 
 msgid "Hyperion lists no effects"
 msgstr "Hyperion ei tarjoa tehosteita"
+
+msgid "Swap with the main picture"
+msgstr "Vaihda pääkuvan kanssa"
+
+msgid "Next channel"
+msgstr "Seuraava kanava"
+
+msgid "Previous channel"
+msgstr "Edellinen kanava"
+
+msgid "Next corner"
+msgstr "Seuraava kulma"
+
+msgid "Switch to this channel"
+msgstr "Vaihda tälle kanavalle"
 
 msgid "Mediaplayer"
 msgstr "Mediasoitin"
@@ -202,9 +229,6 @@ msgstr "Toistoa ei voi aloittaa"
 msgid "Delete failed: %s"
 msgstr "Poisto epäonnistui: %s"
 
-msgid "Position"
-msgstr "Kohta"
-
 msgid "File"
 msgstr "Tiedosto"
 
@@ -228,14 +252,17 @@ msgstr "Jatka kohdasta %s"
 msgid "Delete %s?"
 msgstr "Poistetaanko %s?"
 
+msgid "the tuner is needed elsewhere"
+msgstr "viritintä tarvitaan muualla"
+
+msgid "no picture"
+msgstr "ei kuvaa"
+
 msgid "Hardware-accelerated video playback with VAAPI"
 msgstr "Laitteistokiihdytetty videontoisto VAAPI:lla"
 
 msgid "on"
 msgstr "päällä"
-
-msgid "off"
-msgstr "pois päältä"
 
 msgid "stereo"
 msgstr "stereo"
@@ -285,6 +312,18 @@ msgstr "ohjelmisto: bilineaarinen (nopea)"
 msgid "unlimited"
 msgstr "ei rajoitusta"
 
+msgid "top left"
+msgstr "ylhäällä vasemmalla"
+
+msgid "top right"
+msgstr "ylhäällä oikealla"
+
+msgid "bottom right"
+msgstr "alhaalla oikealla"
+
+msgid "bottom left"
+msgstr "alhaalla vasemmalla"
+
 msgid "inactive"
 msgstr "ei käytössä"
 
@@ -314,3 +353,21 @@ msgstr "äänen läpivienti"
 
 msgid "ambient light"
 msgstr "tunnelmavalaistus"
+
+msgid "picture in picture"
+msgstr "kuva kuvassa"
+
+msgid "No such channel"
+msgstr "Kanavaa ei ole"
+
+msgid "No tuner is free for this channel"
+msgstr "Tälle kanavalle ei ole vapaata viritintä"
+
+msgid "This channel has no video"
+msgstr "Tällä kanavalla ei ole kuvaa"
+
+msgid "Picture in picture is off"
+msgstr "Kuva kuvassa ei ole käytössä"
+
+msgid "Not possible during a replay"
+msgstr "Ei mahdollista toiston aikana"

@@ -144,9 +144,9 @@ constexpr int HYPERION_VPP_WIDTH = HYPERION_IMAGE_WIDTH * HYPERION_SUPERSAMPLE;
 // ============================================================================
 
 // av_buffer_ref() dereferences its argument: a missing device is left for Initialize() to report.
-cHyperionClient::cHyperionClient(cVaapiDisplay *displayPtr, AVBufferRef *hwDeviceRef)
-    : cThread("vaapivideo/hyperion"), display(displayPtr),
-      hwDevice(hwDeviceRef != nullptr ? av_buffer_ref(hwDeviceRef) : nullptr) {}
+cHyperionClient::cHyperionClient(cVaapiDisplay *displayArg, AVBufferRef *hwDeviceArg)
+    : cThread("vaapivideo/hyperion"), display(displayArg),
+      hwDeviceRef(hwDeviceArg != nullptr ? av_buffer_ref(hwDeviceArg) : nullptr) {}
 
 cHyperionClient::~cHyperionClient() noexcept {
     if (!stopping.load(std::memory_order_acquire)) {
@@ -159,7 +159,7 @@ cHyperionClient::~cHyperionClient() noexcept {
 // ============================================================================
 
 [[nodiscard]] auto cHyperionClient::Initialize() -> bool {
-    if (!display || !hwDevice) [[unlikely]] {
+    if (!display || !hwDeviceRef) [[unlikely]] {
         esyslog("vaapivideo/hyperion: cannot start -- no display or VAAPI device");
         return false;
     }
@@ -179,10 +179,10 @@ auto cHyperionClient::Shutdown() -> void {
     }
     wakeup.Signal();
     // No Cancel(): it may kill the thread inside a VA call that still uses what is released below.
-    const cTimeMs slowStop(static_cast<int>(HYPERION_SLOW_STOP_MS));
+    const cTimeMs timeout(static_cast<int>(HYPERION_SLOW_STOP_MS));
     bool slowLogged = false;
     while (!hasExited.load(std::memory_order_acquire)) {
-        if (!slowLogged && slowStop.TimedOut()) {
+        if (!slowLogged && timeout.TimedOut()) {
             isyslog("vaapivideo/hyperion: waiting for the sender thread -- a DNS lookup, a VA call or an effect stop");
             slowLogged = true;
         }
@@ -201,7 +201,7 @@ auto cHyperionClient::Shutdown() -> void {
             esyslog("vaapivideo/hyperion: failed to stop effect '%s': %s", appliedEffect.c_str(), failure.c_str());
         }
     }
-    JsonDisconnect();
+    DisconnectJson();
     ReleaseScaler();
     vaapiConfig.SetHyperionStatus({});
     if (imagesSent != 0 || repeatsSent != 0) {
@@ -229,7 +229,7 @@ auto cHyperionClient::Action() -> void {
                 appliedEffect.clear();
             }
             Disconnect("server changed");
-            JsonDisconnect();
+            DisconnectJson();
             server = vaapiConfig.GetHyperionServer();
             retryDueMs = 0;
             jsonRetryDueMs = 0;
@@ -247,12 +247,12 @@ auto cHyperionClient::Action() -> void {
             effectStarts = 0;
         }
         const bool enabled = vaapiConfig.hyperion.load(std::memory_order_relaxed);
-        const uint64_t now = cTimeMs::Now();
+        const uint64_t nowMs = cTimeMs::Now();
         const uint32_t test = vaapiConfig.hyperionTest.load(std::memory_order_acquire);
 
         // A failed stop is retried after jsonRetryDueMs.
         if (!appliedEffect.empty() && (!enabled || test != 0 || ambient.mode != AmbientMode::Effect) &&
-            now >= jsonRetryDueMs) {
+            nowMs >= jsonRetryDueMs) {
             if (std::string failure; !StopEffect(stopping, failure)) {
                 ReportJsonFailure(failure);
             }
@@ -260,7 +260,7 @@ auto cHyperionClient::Action() -> void {
         if (!enabled) {
             Disconnect("switched off");
             if (appliedEffect.empty()) {
-                JsonDisconnect();
+                DisconnectJson();
             }
             imageSerial = 0; // stale by the time it is switched on again
             retryDueMs = 0;
@@ -271,8 +271,8 @@ auto cHyperionClient::Action() -> void {
         if (test != 0) {
             // The test replaces an effect that could not be stopped: start it again afterwards.
             effectLost = effectLost || !appliedEffect.empty();
-            RunTest(test, now);
-            PublishStatus(sock < 0 && !videoProblem.empty() ? HyperionActivity::Failing : HyperionActivity::Test,
+            RunTest(test, nowMs);
+            PublishStatus(socketFd < 0 && !videoProblem.empty() ? HyperionActivity::Failing : HyperionActivity::Test,
                           videoProblem);
             wakeup.Wait(HYPERION_TEST_POLL_MS);
             continue;
@@ -281,30 +281,30 @@ auto cHyperionClient::Action() -> void {
             // Disconnecting takes the test picture out of Hyperion.
             testShown = 0;
             Disconnect("test pattern ended");
-            effectStartDueMs = now + HYPERION_EFFECT_SETTLE_MS;
+            effectStartDueMs = nowMs + HYPERION_EFFECT_SETTLE_MS;
             imageSerial = 0;
             imageUnsent = false;
         }
-        if (now >= jsonRetryDueMs && (vaapiConfig.hyperionEffectsWanted.exchange(false, std::memory_order_acq_rel) ||
-                                      (!effectsListed && (sock >= 0 || ambient.mode == AmbientMode::Effect)))) {
+        if (nowMs >= jsonRetryDueMs && (vaapiConfig.hyperionEffectsPending.exchange(false, std::memory_order_acq_rel) ||
+                                        (!effectsListed && (socketFd >= 0 || ambient.mode == AmbientMode::Effect)))) {
             ListEffects();
         }
 
         if (ambient.mode != AmbientMode::Video) {
             // Closing the FlatBuffers connection frees the priority for the effect.
-            if (sock >= 0) {
+            if (socketFd >= 0) {
                 Disconnect("ambient light set to an effect or off");
-                effectStartDueMs = now + HYPERION_EFFECT_SETTLE_MS;
+                effectStartDueMs = nowMs + HYPERION_EFFECT_SETTLE_MS;
             }
             imageSerial = 0;
             if (ambient.mode == AmbientMode::Effect) {
-                RunEffect(ambient.effect, now);
+                RunEffect(ambient.effect, nowMs);
                 const bool effectOn = appliedEffect == ambient.effect && !effectLost;
                 PublishStatus(effectOn || effectProblem.empty() ? HyperionActivity::Effect : HyperionActivity::Failing,
                               effectProblem);
             } else {
                 if (appliedEffect.empty()) {
-                    JsonDisconnect();
+                    DisconnectJson();
                 }
                 PublishStatus(HyperionActivity::Off);
             }
@@ -312,13 +312,13 @@ auto cHyperionClient::Action() -> void {
             continue;
         }
         if (appliedEffect.empty()) {
-            JsonDisconnect(); // kept only while an effect runs
+            DisconnectJson(); // kept only while an effect runs
         }
 
-        if (sock >= 0 || now >= retryDueMs) {
+        if (socketFd >= 0 || nowMs >= retryDueMs) {
             // Hold the shown surface only for the capture: a slow server must not keep it from the filter's pool.
             bool current = false; // the picture on screen is the one in imagePacket
-            if (now >= captureRetryDueMs) {
+            if (nowMs >= captureRetryDueMs) {
                 const cVaapiDisplay::ShownSurface shown = display->RefShownSurface(imageSerial);
                 if (shown.frame && Capture(*shown.frame, shown.hdrKind)) {
                     imageSerial = shown.serial;
@@ -327,16 +327,16 @@ auto cHyperionClient::Action() -> void {
                 current = shown.serial != 0 && shown.serial == imageSerial;
             }
             if (current) {
-                lastPictureMs = now;
+                lastPictureMs = nowMs;
             }
 
-            if (!current && (sock < 0 || now - lastPictureMs >= HYPERION_RELEASE_MS)) {
+            if (!current && (socketFd < 0 || nowMs - lastPictureMs >= HYPERION_RELEASE_MS)) {
                 Disconnect("no picture to send");
                 imageSerial = 0;
                 videoProblem.clear(); // nothing to send, so nothing fails
-            } else if (sock < 0 && !Connect()) {
+            } else if (socketFd < 0 && !Connect()) {
                 retryDueMs = cTimeMs::Now() + HYPERION_RECONNECT_MS;
-            } else if (imageUnsent || now - lastSendMs >= HYPERION_KEEPALIVE_MS) {
+            } else if (imageUnsent || nowMs - lastSendMs >= HYPERION_KEEPALIVE_MS) {
                 // A pause, a still or a short gap repeats the last picture, without GPU work.
                 const bool repeat = !imageUnsent;
                 if (SendImage()) {
@@ -345,15 +345,15 @@ auto cHyperionClient::Action() -> void {
                 }
             }
         }
-        if (sock >= 0) {
+        if (socketFd >= 0) {
             PublishStatus(HyperionActivity::Video);
         } else {
             PublishStatus(videoProblem.empty() ? HyperionActivity::NoVideo : HyperionActivity::Failing, videoProblem);
         }
         // Paced from the tick's start, so the work does not stretch the interval. Wait(0) would block for good.
-        const uint64_t spent = cTimeMs::Now() - now;
+        const uint64_t spentMs = cTimeMs::Now() - nowMs;
         constexpr auto kInterval = static_cast<uint64_t>(HYPERION_FRAME_INTERVAL_MS);
-        wakeup.Wait(spent < kInterval ? static_cast<int>(kInterval - spent) : 1);
+        wakeup.Wait(spentMs < kInterval ? static_cast<int>(kInterval - spentMs) : 1);
     }
     hasExited.store(true, std::memory_order_release); // the display and the VA state are not used after this
 }
@@ -385,11 +385,11 @@ struct FreeAddrInfo {
 [[nodiscard]] auto WaitForSocket(int fd, short events, uint64_t deadlineMs, const std::atomic<bool> &stopping) -> int {
     pollfd entry{.fd = fd, .events = events, .revents = 0};
     while (!stopping.load(std::memory_order_acquire)) {
-        const uint64_t now = cTimeMs::Now();
-        if (now >= deadlineMs) {
+        const uint64_t nowMs = cTimeMs::Now();
+        if (nowMs >= deadlineMs) {
             return ETIMEDOUT;
         }
-        const int ret = poll(&entry, 1, static_cast<int>(std::min(deadlineMs - now, HYPERION_STOP_POLL_MS)));
+        const int ret = poll(&entry, 1, static_cast<int>(std::min(deadlineMs - nowMs, HYPERION_STOP_POLL_MS)));
         if (ret > 0) {
             return 0;
         }
@@ -655,8 +655,8 @@ struct HyperionReply {
 
 [[nodiscard]] auto cHyperionClient::Connect() -> bool {
     std::string failure;
-    sock = OpenTcp(server, {}, stopping, failure);
-    if (sock < 0) {
+    socketFd = OpenTcp(server, {}, stopping, failure);
+    if (socketFd < 0) {
         videoProblem = std::format("cannot connect to {}: {}", server, failure);
         if (failure != connectFailure && !stopping.load(std::memory_order_acquire)) {
             esyslog("vaapivideo/hyperion: failed to connect to '%s': %s -- retrying every %llus", server.c_str(),
@@ -666,15 +666,15 @@ struct HyperionReply {
         return false;
     }
     connectFailure.clear();
-    needsRegister = true;
+    registerPending = true;
     lastSendMs = 0;
-    rxBuffer.clear();
+    replyBuffer.clear();
     isyslog("vaapivideo/hyperion: connected to '%s'", server.c_str());
     return true;
 }
 
 auto cHyperionClient::Disconnect(std::string_view reason, bool failed) -> void {
-    if (sock < 0) {
+    if (socketFd < 0) {
         return;
     }
     if (stopping.load(std::memory_order_acquire)) { // it also interrupts a transfer, which is no failure
@@ -690,14 +690,14 @@ auto cHyperionClient::Disconnect(std::string_view reason, bool failed) -> void {
         videoProblem = std::format("{}: {}", server, reason);
         retryDueMs = cTimeMs::Now() + HYPERION_RECONNECT_MS;
     }
-    close(sock);
-    sock = -1;
+    close(socketFd);
+    socketFd = -1;
 }
 
-[[nodiscard]] auto cHyperionClient::Exchange(std::span<const uint8_t> packet, std::string &failure) -> bool {
+[[nodiscard]] auto cHyperionClient::ExchangePacket(std::span<const uint8_t> packet, std::string &failure) -> bool {
     // One deadline for both, or trickled replies could stretch it forever.
     const uint64_t deadlineMs = cTimeMs::Now() + HYPERION_IO_TIMEOUT_MS;
-    if (const int error = SendAll(sock, packet, deadlineMs, stopping); error != 0) {
+    if (const int error = SendAll(socketFd, packet, deadlineMs, stopping); error != 0) {
         failure = error == ETIMEDOUT ? "send timed out" : std::strerror(error);
         return false;
     }
@@ -715,17 +715,17 @@ auto cHyperionClient::PreparePackets() -> void {
     std::array<uint8_t, 256> chunk{};
     bool consumed = false;
     for (;;) {
-        while (rxBuffer.size() >= 4) {
-            const uint32_t length = ReadBe32(rxBuffer.data());
+        while (replyBuffer.size() >= 4) {
+            const uint32_t length = ReadBe32(replyBuffer.data());
             if (length == 0 || length > HYPERION_REPLY_MAX_BYTES) [[unlikely]] {
                 failure = "malformed reply";
                 return false;
             }
-            if (rxBuffer.size() - 4 < length) {
+            if (replyBuffer.size() - 4 < length) {
                 break;
             }
-            const auto reply = ParseReply(std::span{rxBuffer}.subspan(4, length));
-            rxBuffer.erase(rxBuffer.begin(), rxBuffer.begin() + 4 + static_cast<ptrdiff_t>(length));
+            const auto reply = ParseReply(std::span{replyBuffer}.subspan(4, length));
+            replyBuffer.erase(replyBuffer.begin(), replyBuffer.begin() + 4 + static_cast<ptrdiff_t>(length));
             if (!reply) [[unlikely]] {
                 failure = "malformed reply";
                 return false;
@@ -737,7 +737,7 @@ auto cHyperionClient::PreparePackets() -> void {
             // A -1 comes unasked when Hyperion lost the priority (cleared in its UI, instance restarted); counted as an
             // answer, it would shift every later one.
             if (reply->registered < 0) {
-                needsRegister = true;
+                registerPending = true;
             } else if (reply->registered == HYPERION_PRIORITY) {
                 consumed = true;
             }
@@ -747,9 +747,9 @@ auto cHyperionClient::PreparePackets() -> void {
         }
         int error = DeadlineError(deadlineMs, stopping);
         if (error == 0) {
-            const ssize_t got = recv(sock, chunk.data(), chunk.size(), 0);
+            const ssize_t got = recv(socketFd, chunk.data(), chunk.size(), 0);
             if (got > 0) {
-                rxBuffer.insert(rxBuffer.end(), chunk.begin(), chunk.begin() + got);
+                replyBuffer.insert(replyBuffer.end(), chunk.begin(), chunk.begin() + got);
                 continue;
             }
             if (got == 0) {
@@ -761,7 +761,7 @@ auto cHyperionClient::PreparePackets() -> void {
                 if (!wait) {
                     return true;
                 }
-                error = WaitForSocket(sock, POLLIN, deadlineMs, stopping);
+                error = WaitForSocket(socketFd, POLLIN, deadlineMs, stopping);
             } else if (error == EINTR) {
                 error = 0;
             }
@@ -785,14 +785,14 @@ auto cHyperionClient::PreparePackets() -> void {
         Disconnect(failure, /*failed=*/true);
         return false;
     }
-    if (needsRegister) {
-        needsRegister = false;
-        if (!Exchange(registerPacket, failure)) {
+    if (registerPending) {
+        registerPending = false;
+        if (!ExchangePacket(registerPacket, failure)) {
             Disconnect(failure, /*failed=*/true);
             return false;
         }
     }
-    if (!Exchange(imagePacket, failure)) {
+    if (!ExchangePacket(imagePacket, failure)) {
         Disconnect(failure, /*failed=*/true);
         return false;
     }
@@ -805,24 +805,11 @@ auto cHyperionClient::PreparePackets() -> void {
 // === EFFECTS ===
 // ============================================================================
 
-auto cHyperionClient::JsonDisconnect() -> void {
-    if (jsonSock >= 0) {
-        close(jsonSock);
-        jsonSock = -1;
+auto cHyperionClient::DisconnectJson() -> void {
+    if (jsonFd >= 0) {
+        close(jsonFd);
+        jsonFd = -1;
     }
-}
-
-[[nodiscard]] auto cHyperionClient::JsonPeerClosed() -> bool {
-    if (jsonSock < 0) {
-        return false;
-    }
-    // Nothing is due on an idle connection: readable means closed, reset or out of step.
-    pollfd entry{.fd = jsonSock, .events = POLLIN, .revents = 0};
-    if (poll(&entry, 1, 0) <= 0) {
-        return false;
-    }
-    JsonDisconnect();
-    return true;
 }
 
 namespace {
@@ -889,7 +876,7 @@ namespace {
 
 /// Send HTTP @p request and read the answer's @p body by @p deadlineMs. @p answered: an answer byte came (none on a
 /// kept connection the server closed); @p keep: the connection takes another request.
-[[nodiscard]] auto HttpExchange(int fd, std::string_view request, uint64_t deadlineMs, const std::atomic<bool> &abort,
+[[nodiscard]] auto ExchangeHttp(int fd, std::string_view request, uint64_t deadlineMs, const std::atomic<bool> &abort,
                                 std::string &body, std::string &failure, bool &answered, bool &keep) -> bool {
     if (const int error = SendAll(fd, std::span{request}, deadlineMs, abort); error != 0) {
         failure = error == ETIMEDOUT ? "send timed out" : std::strerror(error);
@@ -979,9 +966,9 @@ struct JsonValue {
 };
 
 /// Strict RFC 8259 parser, without recursion, so that hostile nesting cannot overflow the thread's stack.
-class JsonParser {
+class cJsonParser {
   public:
-    explicit JsonParser(std::string_view text) : in(text) {} ///< @p text must outlive the parser
+    explicit cJsonParser(std::string_view text) : in(text) {} ///< @p text must outlive the parser
 
     /// Parse the whole text into @p root.
     [[nodiscard]] auto Parse(JsonValue &root) -> bool {
@@ -1230,12 +1217,13 @@ class JsonParser {
         }
     }
 
+    // --- State ---
     std::span<const char> in; ///< The whole text
     size_t pos{};             ///< Next character to read
 };
 
 /// @p text as a JSON string literal.
-[[nodiscard]] auto JsonQuote(std::string_view text) -> std::string {
+[[nodiscard]] auto QuoteJson(std::string_view text) -> std::string {
     std::string out{'"'};
     for (const char c : text) {
         if (c == '"' || c == '\\') {
@@ -1258,7 +1246,7 @@ template <typename Match>
 [[nodiscard]] auto HasServerInfoEntry(std::string_view response, std::string_view key, int priority, Match match)
     -> std::optional<bool> {
     JsonValue reply;
-    if (!JsonParser{response}.Parse(reply)) {
+    if (!cJsonParser{response}.Parse(reply)) {
         return std::nullopt;
     }
     const JsonValue *info = reply.Find("info");
@@ -1290,7 +1278,7 @@ template <typename Match>
 /// Error of a JSON-RPC command, or why its answer is unusable; empty when it succeeded.
 [[nodiscard]] auto JsonCommandError(std::string_view response) -> std::string {
     JsonValue reply;
-    if (!JsonParser{response}.Parse(reply)) {
+    if (!cJsonParser{response}.Parse(reply)) {
         return "malformed answer";
     }
     if (const JsonValue *success = reply.Find("success");
@@ -1304,7 +1292,7 @@ template <typename Match>
 /// The sorted effect names in a serverinfo answer; nullopt when it is none.
 [[nodiscard]] auto ParseEffectNames(std::string_view response) -> std::optional<std::vector<std::string>> {
     JsonValue reply;
-    if (!JsonParser{response}.Parse(reply)) {
+    if (!cJsonParser{response}.Parse(reply)) {
         return std::nullopt;
     }
     const JsonValue *info = reply.Find("info");
@@ -1328,8 +1316,8 @@ template <typename Match>
 
 } // namespace
 
-[[nodiscard]] auto cHyperionClient::JsonRequest(std::string_view body, std::string &response, std::string &failure,
-                                                const std::atomic<bool> &abort) -> bool {
+[[nodiscard]] auto cHyperionClient::ExchangeJson(std::string_view body, std::string &response, std::string &failure,
+                                                 const std::atomic<bool> &abort) -> bool {
     const auto address = ParseHyperionServer(server);
     if (!address) {
         failure = "malformed address";
@@ -1343,22 +1331,22 @@ template <typename Match>
     const uint64_t deadlineMs = cTimeMs::Now() + HYPERION_JSON_TIMEOUT_MS;
     // Only a kept connection that failed before any answer byte gets a second try.
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const bool kept = jsonSock >= 0;
+        const bool kept = jsonFd >= 0;
         if (!kept) {
-            jsonSock = OpenTcp(server, HYPERION_JSON_PORT, abort, failure);
-            if (jsonSock < 0) {
+            jsonFd = OpenTcp(server, HYPERION_JSON_PORT, abort, failure);
+            if (jsonFd < 0) {
                 return false;
             }
         }
         bool answered = false;
         bool keep = true;
-        if (HttpExchange(jsonSock, request, deadlineMs, abort, response, failure, answered, keep)) {
+        if (ExchangeHttp(jsonFd, request, deadlineMs, abort, response, failure, answered, keep)) {
             if (!keep) {
-                JsonDisconnect();
+                DisconnectJson();
             }
             return true;
         }
-        JsonDisconnect();
+        DisconnectJson();
         if (!kept || answered || abort.load(std::memory_order_acquire)) {
             return false;
         }
@@ -1366,11 +1354,24 @@ template <typename Match>
     return false;
 }
 
+[[nodiscard]] auto cHyperionClient::IsJsonPeerClosed() -> bool {
+    if (jsonFd < 0) {
+        return false;
+    }
+    // Nothing is due on an idle connection: readable means closed, reset or out of step.
+    pollfd entry{.fd = jsonFd, .events = POLLIN, .revents = 0};
+    if (poll(&entry, 1, 0) <= 0) {
+        return false;
+    }
+    DisconnectJson();
+    return true;
+}
+
 auto cHyperionClient::ListEffects() -> void {
     effectsListed = true; // also after a failure; the effect menu asks again
     std::string response;
     std::string failure;
-    if (!JsonRequest(R"({"command":"serverinfo"})", response, failure, stopping)) {
+    if (!ExchangeJson(R"({"command":"serverinfo"})", response, failure, stopping)) {
         ReportJsonFailure(failure);
         return;
     }
@@ -1394,25 +1395,25 @@ auto cHyperionClient::ReportJsonFailure(std::string_view failure) -> void {
     }
     effectProblem = std::format("JSON-RPC on port {}: {}", HYPERION_JSON_PORT, failure);
     jsonRetryDueMs = cTimeMs::Now() + HYPERION_RECONNECT_MS;
-    JsonDisconnect();
+    DisconnectJson();
 }
 
-auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
+auto cHyperionClient::RunEffect(const std::string &name, uint64_t nowMs) -> void {
     // A lost effect stays in appliedEffect, so a stop still clears it.
     if (appliedEffect == name && !effectLost) {
         // A closed kept connection means that Hyperion went away, and the effect with it.
-        if (jsonSock < 0 || JsonPeerClosed()) {
+        if (jsonFd < 0 || IsJsonPeerClosed()) {
             isyslog("vaapivideo/hyperion: lost the connection -- starting effect '%s' again", name.c_str());
             effectLost = true;
             return;
         }
-        if (effectVerifyDueMs == 0 || now < effectVerifyDueMs) {
+        if (effectVerifyDueMs == 0 || nowMs < effectVerifyDueMs) {
             return;
         }
         effectVerifyDueMs = 0;
         std::string response;
         std::string failure;
-        if (!JsonRequest(R"({"command":"serverinfo"})", response, failure, stopping)) {
+        if (!ExchangeJson(R"({"command":"serverinfo"})", response, failure, stopping)) {
             effectLost = true; // start it again once Hyperion answers
             ReportJsonFailure(failure);
             return;
@@ -1426,7 +1427,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
         }
         return;
     }
-    if (name == effectRefused || now < jsonRetryDueMs || now < effectStartDueMs) {
+    if (name == effectRefused || nowMs < jsonRetryDueMs || nowMs < effectStartDueMs) {
         return;
     }
     if (effectStarts >= HYPERION_EFFECT_START_LIMIT) {
@@ -1436,10 +1437,10 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
         return;
     }
     const std::string body = std::format(R"({{"command":"effect","effect":{{"name":{}}},"priority":{},"origin":{}}})",
-                                         JsonQuote(name), HYPERION_PRIORITY, JsonQuote(HYPERION_JSON_ORIGIN));
+                                         QuoteJson(name), HYPERION_PRIORITY, QuoteJson(HYPERION_JSON_ORIGIN));
     std::string response;
     std::string failure;
-    if (!JsonRequest(body, response, failure, stopping)) {
+    if (!ExchangeJson(body, response, failure, stopping)) {
         ReportJsonFailure(failure);
         return;
     }
@@ -1464,7 +1465,7 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
     // Clearing an empty priority succeeds too, which covers an effect gone with a Hyperion restart.
     const std::string clear = std::format(R"({{"command":"clear","priority":{}}})", HYPERION_PRIORITY);
     std::string response;
-    if (!JsonRequest(clear, response, failure, abort)) {
+    if (!ExchangeJson(clear, response, failure, abort)) {
         return false;
     }
     if (const std::string error = JsonCommandError(response); !error.empty()) {
@@ -1476,12 +1477,12 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
         const uint64_t giveUpMs = cTimeMs::Now() + HYPERION_EFFECT_END_TIMEOUT_MS;
         while (scriptRuns && cTimeMs::Now() < giveUpMs) {
             cCondWait::SleepMs(static_cast<int>(HYPERION_EFFECT_SETTLE_MS));
-            if (!JsonRequest(R"({"command":"serverinfo"})", response, failure, abort)) {
+            if (!ExchangeJson(R"({"command":"serverinfo"})", response, failure, abort)) {
                 return false;
             }
             scriptRuns = IsEffectRunning(response, HYPERION_PRIORITY).value_or(false);
         }
-        if (!JsonRequest(clear, response, failure, abort)) {
+        if (!ExchangeJson(clear, response, failure, abort)) {
             return false;
         }
         isyslog("vaapivideo/hyperion: stopped effect '%s'", appliedEffect.c_str());
@@ -1493,20 +1494,8 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t now) -> void {
 }
 
 // ============================================================================
-// === TEST PATTERNS AND STATUS ===
+// === TEST PATTERNS ===
 // ============================================================================
-
-auto cHyperionClient::PublishStatus(HyperionActivity activity, std::string_view problem) -> void {
-    if (activity != HyperionActivity::Failing) {
-        problem = {};
-    }
-    if (activity == published.activity && problem == published.problem) {
-        return;
-    }
-    published.activity = activity;
-    published.problem = problem;
-    vaapiConfig.SetHyperionStatus(published);
-}
 
 namespace {
 
@@ -1520,17 +1509,17 @@ auto PaintTestPattern(const HyperionTestPicture &picture, std::span<uint8_t> rgb
             : HyperionTestRect{};
     auto out = rgb.begin();
     for (int row = 0; row < HYPERION_IMAGE_HEIGHT; ++row) {
-        for (int col = 0; col < HYPERION_IMAGE_WIDTH; ++col) {
+        for (int column = 0; column < HYPERION_IMAGE_WIDTH; ++column) {
             uint32_t color = picture.center;
-            if (row >= marker.top && row < marker.bottom && col >= marker.left && col < marker.right) {
+            if (row >= marker.top && row < marker.bottom && column >= marker.left && column < marker.right) {
                 color = picture.marker;
             } else if (row < kBandY) {
                 color = picture.top;
             } else if (row >= HYPERION_IMAGE_HEIGHT - kBandY) {
                 color = picture.bottom;
-            } else if (col < kBandX) {
+            } else if (column < kBandX) {
                 color = picture.left;
-            } else if (col >= HYPERION_IMAGE_WIDTH - kBandX) {
+            } else if (column >= HYPERION_IMAGE_WIDTH - kBandX) {
                 color = picture.right;
             }
             *out++ = static_cast<uint8_t>(color >> 16U);
@@ -1542,7 +1531,7 @@ auto PaintTestPattern(const HyperionTestPicture &picture, std::span<uint8_t> rgb
 
 } // namespace
 
-auto cHyperionClient::RunTest(uint32_t code, uint64_t now) -> void {
+auto cHyperionClient::RunTest(uint32_t code, uint64_t nowMs) -> void {
     PreparePackets();
     if (code != testShown) {
         PaintTestPattern(HyperionTestPictureOf(code),
@@ -1551,8 +1540,8 @@ auto cHyperionClient::RunTest(uint32_t code, uint64_t now) -> void {
         imageSerial = 0; // imagePacket no longer holds the picture on screen
         imageUnsent = true;
     }
-    if (sock < 0) {
-        if (now < retryDueMs) {
+    if (socketFd < 0) {
+        if (nowMs < retryDueMs) {
             return;
         }
         if (!Connect()) {
@@ -1560,9 +1549,25 @@ auto cHyperionClient::RunTest(uint32_t code, uint64_t now) -> void {
             return;
         }
     }
-    if ((imageUnsent || now - lastSendMs >= HYPERION_KEEPALIVE_MS) && SendImage()) {
+    if ((imageUnsent || nowMs - lastSendMs >= HYPERION_KEEPALIVE_MS) && SendImage()) {
         imageUnsent = false;
     }
+}
+
+// ============================================================================
+// === STATUS ===
+// ============================================================================
+
+auto cHyperionClient::PublishStatus(HyperionActivity activity, std::string_view problem) -> void {
+    if (activity != HyperionActivity::Failing) {
+        problem = {};
+    }
+    if (activity == published.activity && problem == published.problem) {
+        return;
+    }
+    published.activity = activity;
+    published.problem = problem;
+    vaapiConfig.SetHyperionStatus(published);
 }
 
 // ============================================================================
@@ -1620,11 +1625,11 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     };
     auto out = rgb.begin();
     for (int row = 0; row < HYPERION_IMAGE_HEIGHT; ++row) {
-        for (int col = 0; col < HYPERION_IMAGE_WIDTH; ++col) {
+        for (int column = 0; column < HYPERION_IMAGE_WIDTH; ++column) {
             int32_t luma = 0;
             for (int line = row * kBox; line < (row + 1) * kBox; ++line) {
                 const uint8_t *samples = nv12.data[0] + (static_cast<ptrdiff_t>(line) * nv12.linesize[0]) +
-                                         (static_cast<ptrdiff_t>(col) * kBox);
+                                         (static_cast<ptrdiff_t>(column) * kBox);
                 for (int i = 0; i < kBox; ++i) {
                     luma += samples[i];
                 }
@@ -1633,7 +1638,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
             int32_t cr = 0;
             for (int line = row * kChromaBox; line < (row + 1) * kChromaBox; ++line) {
                 const uint8_t *pairs = nv12.data[1] + (static_cast<ptrdiff_t>(line) * nv12.linesize[1]) +
-                                       (static_cast<ptrdiff_t>(col) * kChromaBox * 2);
+                                       (static_cast<ptrdiff_t>(column) * kChromaBox * 2);
                 for (int i = 0; i < kChromaBox * 2; i += 2) {
                     cb += pairs[i];
                     cr += pairs[i + 1];
@@ -1743,7 +1748,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
 }
 
 [[nodiscard]] auto cHyperionClient::InitializeScaler() -> bool {
-    framesRef.reset(av_hwframe_ctx_alloc(hwDevice.get()));
+    framesRef.reset(av_hwframe_ctx_alloc(hwDeviceRef.get()));
     downloadFrame.reset(av_frame_alloc());
     std::unique_ptr<AVFrame, FreeAVFrame> surface{av_frame_alloc()};
     if (!framesRef || !downloadFrame || !surface) [[unlikely]] {

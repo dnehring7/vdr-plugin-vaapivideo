@@ -89,6 +89,10 @@ struct StillImage {
 [[nodiscard]] auto RenderStillCanvas(const StillImage *image, const StillCanvasSpec &spec)
     -> std::unique_ptr<AVFrame, FreeAVFrame>;
 
+// ============================================================================
+// === ONE-SHOT FILTER ===
+// ============================================================================
+
 /// Feed @p in through @p chain and pull one frame in @p outFormat; nullptr on failure. YUV and HDR sources must pass
 /// @p srcColorspace and @p srcColorRange even if the frame carries them, as zscale reads them from the link.
 [[nodiscard]] auto RunOneShotFilter(AVFrame *in, std::string_view chain, AVPixelFormat outFormat,

@@ -61,7 +61,7 @@ static_assert(AUDIO_QUEUE_HIGHWATER_MEDIAPLAYER < AUDIO_QUEUE_CAPACITY,
               "the active gate must trip before the backstop");
 
 // ============================================================================
-// === STRUCTURES ===
+// === TYPES ===
 // ============================================================================
 
 /// AudioStreamInfo (stream.h), the stream descriptor of the PES and mediaplayer paths.
@@ -107,7 +107,7 @@ class cAudioProcessor : public cThread {
     /// ApplyStreamParams() for the mediaplayer; copies the extradata, so the caller may free its buffer on return.
     [[nodiscard]] auto OpenCodecWithInfo(const AudioStreamInfo &info) -> bool;
     /// PassthroughMode changed: the worker reopens the output before its next packet, not only at the next codec open.
-    auto RefreshPassthrough() noexcept -> void { passthroughDirty.store(true, std::memory_order_release); }
+    auto RefreshPassthrough() noexcept -> void { passthroughPending.store(true, std::memory_order_release); }
     /// True once after AUDIO_CASCADE_RECOVERY_LIMIT cascades without a decoded frame: the opened codec is wrong, and
     /// only the PES feed can detect it anew.
     [[nodiscard]] auto TakeCodecRedetect() noexcept -> bool {
@@ -123,7 +123,7 @@ class cAudioProcessor : public cThread {
     [[nodiscard]] auto EnqueuePacket(const AVPacket *packet) -> bool;
     /// Approximate queue depth, lock-free for the present thread and status paths; IsQueueFull() is exact.
     [[nodiscard]] auto GetQueueSizeRelaxed() const noexcept -> size_t {
-        return approxQueueSize.load(std::memory_order_relaxed);
+        return publishedQueueSize.load(std::memory_order_relaxed);
     }
     /// True when a packet was queued since the last Clear(), so a clock is on its way. Lock-free (present thread).
     [[nodiscard]] auto HasQueuedSinceClear() const noexcept -> bool {
@@ -185,7 +185,7 @@ class cAudioProcessor : public cThread {
     auto AdoptStreamParams(const AudioStreamParams &params) -> void;
     /// Reconfigures ALSA and decoder if the stream or the passthrough decision changed. False = no working pipeline.
     [[nodiscard]] auto ApplyStreamParams(const AudioStreamParams &params) -> bool;
-    /// True when the spdif muxer can frame the codec. AudioSinkCaps::Supports() must mirror this set for Auto mode.
+    /// True when the spdif muxer can frame the codec. AudioSinkCaps::CanDecode() must mirror this set for Auto mode.
     [[nodiscard]] static auto IsCodecWrappable(AVCodecID codecId) -> bool;
     /// True when the sink's ELD lists the codec for IEC61937.
     [[nodiscard]] auto IsSupportedBySink(AVCodecID codecId) const -> bool;
@@ -205,7 +205,7 @@ class cAudioProcessor : public cThread {
     auto ResetPlaybackClock() -> void;
 
     // ========================================================================
-    // === SINK CAPABILITIES ===
+    // === AUDIO SINK CAPABILITIES ===
     // ========================================================================
     auto ProbeSinkCaps() -> void; ///< Reads the sink's ELD into sinkCaps; a valid one is cached per device name
 
@@ -218,7 +218,7 @@ class cAudioProcessor : public cThread {
     auto FillIec958CtlId(snd_ctl_elem_id_t *id) const noexcept -> void; ///< Writes the resolved element id into @p id
     /// Finds the sink's "IEC958 Playback Default" element, whose addressing is driver-specific, and keeps its id in the
     /// alsaIec958Ctl members.
-    auto ResolveIec958Control(snd_ctl_t *ctl, int deviceId) -> void;
+    auto ResolveIec958Ctl(snd_ctl_t *ctl, int deviceId) -> void;
     /// Sets the non-audio bit for passthrough, clears it for PCM; the wrong state is noise at the receiver.
     auto SetIec958NonAudio(bool enable) const -> void { (void)AccessIec958NonAudio(enable); }
 
@@ -294,7 +294,7 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     /// Writes PCM or a burst and publishes the clock for it. A write of another era than @p expectedGen is skipped
     /// (true): it would revive a stale playbackPts after a Clear() or codec swap.
-    [[nodiscard]] auto WritePcmToAlsa(std::span<const uint8_t> data, int64_t startPts90k, unsigned frames,
+    [[nodiscard]] auto WritePcmToAlsa(std::span<const uint8_t> data, int64_t startPts, unsigned frames,
                                       uint32_t expectedGen) -> bool;
     /// Raw ALSA write loop: volume scaling, frame alignment and four-tier error recovery.
     [[nodiscard]] auto WriteToAlsa(std::span<const uint8_t> data) -> bool;
@@ -355,7 +355,7 @@ class cAudioProcessor : public cThread {
     StreamStartTrace startTrace; ///< First write and DAC running
 
     // ========================================================================
-    // === SINK CAPABILITIES ===
+    // === AUDIO SINK CAPABILITIES ===
     // ========================================================================
     std::string lastSinkReport; ///< Last logged probe verdict: an unchanged one is not repeated
     AudioSinkCaps sinkCaps;     ///< What the sink's ELD advertises; the defaults without one
@@ -388,15 +388,15 @@ class cAudioProcessor : public cThread {
     std::atomic<bool> alsaPassthroughActive{false}; ///< The device is open for IEC61937 passthrough
     std::atomic<unsigned> alsaSampleRate{0};        ///< Negotiated sample rate (Hz)
     std::string lastBufferReport;                   ///< Last logged buffer geometry: an unchanged one is not repeated
-    cTimeMs lastReopenAttempt;                      ///< Limits device reopens to one per 1000 ms
+    cTimeMs reopenTimer;                            ///< Limits device reopens to one per 1000 ms
 
     // --- Channel layout and reconfiguration ---
     std::atomic<bool> channelChangePending{false}; ///< The stream needs another channel count: Action() reopens
     /// Packed permutation from swr's channel order to the device's, lock-free for EmitConvertedPcm(): nibble 0 is the
     /// channel count (0 = no reorder), nibble n the swr index that feeds device slot n - 1.
     std::atomic<uint64_t> channelReorder{0};
-    std::atomic<int> inputChannels{2};         ///< Decoder input channels: the producer's hint, then the decoded layout
-    std::atomic<bool> passthroughDirty{false}; ///< RefreshPassthrough() asks for ReevaluatePassthrough()
+    std::atomic<int> inputChannels{2}; ///< Decoder input channels: the producer's hint, then the decoded layout
+    std::atomic<bool> passthroughPending{false}; ///< RefreshPassthrough() asks for ReevaluatePassthrough()
     /// Widest PCM layout the device is known to take: lowered when a wider open fails, so SelectOutputChannels()
     /// converges instead of reopening in a loop. Reset by CloseDevice().
     std::atomic<unsigned> pcmChannelCeiling{8};
@@ -406,23 +406,23 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === PACKET QUEUE ===
     // ========================================================================
-    std::atomic<size_t> approxQueueSize{0}; ///< packetQueue.size() for GetQueueSizeRelaxed()
-    cTimeMs lastQueueWarn;                  ///< Limits the "queue full" log to one line per 500 ms
     /// Action() popped a packet that has not reached ALSA yet, so an empty queue is not the end for the EOS drain.
     std::atomic<bool> packetInFlight{false};
     std::queue<AVPacket *> packetQueue;        ///< Compressed packets awaiting decode
+    std::atomic<size_t> publishedQueueSize{0}; ///< packetQueue.size() for GetQueueSizeRelaxed()
     std::atomic<bool> queuedSinceClear{false}; ///< A packet was queued since the last Clear() (queueMutex writes)
+    cTimeMs queueFullLogTimer;                 ///< Limits the "queue full" log to one line per 500 ms
     size_t queueLimitScale{1};                 ///< Packets per AC-3-sized queue slot: 38 for TrueHD (queueMutex)
 
     // ========================================================================
     // === PCM DECODE ===
     // ========================================================================
-    std::atomic<int> cascadeRecoveryCount{0};                    ///< Recovery cascades since the last decoded frame
-    int decodeErrorCount{};                                      ///< Consecutive avcodec_send_packet failures
-    std::unique_ptr<AVCodecContext, FreeAVCodecContext> decoder; ///< FFmpeg decoder context
-    int decoderGracePackets{0};          ///< Send errors left unlogged after a (re)init or flush
-    cTimeMs lastDecodeErrorLog;          ///< Limits the decode-error log to one line per AUDIO_DECODER_ERROR_LOG_MS
-    std::atomic<bool> needsFlush{false}; ///< Clear() or a switch to PCM: DecodeToPcm() flushes the codec first
+    std::atomic<int> cascadeRecoveryCount{0};                     ///< Recovery cascades since the last decoded frame
+    std::unique_ptr<AVCodecContext, FreeAVCodecContext> codecCtx; ///< FFmpeg decoder context
+    int decodeErrorCount{};                                       ///< Consecutive avcodec_send_packet failures
+    cTimeMs decodeErrorLogTimer;           ///< Limits the decode-error log to one line per AUDIO_DECODER_ERROR_LOG_MS
+    int decoderGracePackets{0};            ///< Send errors left unlogged after a (re)init or flush
+    std::atomic<bool> flushPending{false}; ///< Clear() or a switch to PCM: DecodeToPcm() flushes the codec first
     /// Scratch context of parserCtx, never the decoder's: the MP2 and AC-3 parsers reset ch_layout per frame, and a
     /// decode reading it half-reset loses the frame (EINVAL).
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> parserCodecCtx;
@@ -431,7 +431,7 @@ class cAudioProcessor : public cThread {
     std::vector<uint8_t> parserInput; ///< EnqueueData() input + padding (mutex)
     /// Action() saw an INVALIDDATA cascade: EnqueueData() recreates parserCtx under mutex, which Action() must not wait
     /// for under decoderMutex.
-    std::atomic<bool> parserNeedsReset{false};
+    std::atomic<bool> parserResetPending{false};
 
     // --- Resampler ---
     SwrContext *swrCtx{nullptr};                     ///< Converts to the device format (alsaFormat)
@@ -457,13 +457,13 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     std::atomic<int> alsaErrorCount{0}; ///< Consecutive snd_pcm_writei failures
     unsigned alsaXrunsSinceLog{};       ///< XRUNs since the last report (audio thread only)
-    cTimeMs lastXrunLog;                ///< Limits the xrun report to once per 5 s
     std::atomic<int> volume{255};       ///< 255 = unity, 0 = mute; see SetVolume()
+    cTimeMs xrunLogTimer;               ///< Limits the xrun report to once per 5 s
 
     // ========================================================================
     // === PAUSE AND EOS DRAIN ===
     // ========================================================================
-    bool drainRequested{false}; ///< RequestDrain() is pending (queueMutex)
+    bool drainPending{false}; ///< RequestDrain() is pending (queueMutex)
     /// The EOS drain ran: GetClock() extrapolates past AUDIO_CLOCK_STALE_MS, so the video tail after the last sample
     /// stays paced. Cleared by the next write or clock reset.
     std::atomic<bool> eosClockHold{false};

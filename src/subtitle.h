@@ -10,7 +10,7 @@
  *
  * Locking: Open(), Close(), Convert(), Clear() and Shutdown() come from one thread at a time, the "demux thread" (the
  * player's thread; VDR's main thread before it starts and after it is joined). Only Action() touches the cOsd until
- * Shutdown() has joined it, so OSD access needs no lock; only the cue queue (cueMutex) and hideRequested cross threads.
+ * Shutdown() has joined it, so OSD access needs no lock; only the cue queue (cueMutex) and hidePending cross threads.
  *
  * cVaapiSpuDecoder (dvd plugin): VDR's own DVD subpicture decoder, re-timed against the frame on screen.
  */
@@ -51,8 +51,8 @@ class cVaapiDevice;
 /// player; the public API is demux-thread only (see the file header).
 class cSubtitleConverter final : public cThread {
   public:
-    /// Starts the pacing thread, so the first cue already meets the clock; @p vaapiDevice is borrowed.
-    explicit cSubtitleConverter(cVaapiDevice *vaapiDevice);
+    /// Starts the pacing thread, so the first cue already meets the clock; @p deviceArg is borrowed.
+    explicit cSubtitleConverter(cVaapiDevice *deviceArg);
     ~cSubtitleConverter() noexcept override; ///< Calls Shutdown()
     ///@{
     cSubtitleConverter(const cSubtitleConverter &) = delete; ///< Owns a thread and an OSD: no copies, no moves
@@ -155,8 +155,8 @@ class cSubtitleConverter final : public cThread {
     // ========================================================================
     // === CUE RENDERING ===
     // ========================================================================
-    std::atomic<bool> hideRequested{false}; ///< Close() and Clear() ask Action() to call HideCue()
-    cOsd *osd{};                            ///< Live OSD; Action-thread only, hence unlocked
+    std::atomic<bool> hidePending{false}; ///< Close() and Clear() ask Action() to call HideCue()
+    cOsd *osd{};                          ///< Live OSD; Action-thread only, hence unlocked
     /// Geometry of the live OSD in pixels, valid while osd != nullptr: a cue of the same shape reuses the OSD instead
     /// of reallocating the dumb buffer and KMS framebuffer. osdLeft is 0 for text, which takes the full width.
     /// Action-thread only.
@@ -180,7 +180,7 @@ inline constexpr size_t SUBTITLE_SPU_CLUT_ENTRIES = 16; ///< DVD subpicture colo
 class cVaapiSpuDecoder final : public cDvbSpuDecoder {
   public:
     /// @p owner is borrowed: it owns this decoder.
-    explicit cVaapiSpuDecoder(cVaapiDevice &owner) : device(owner) {}
+    explicit cVaapiSpuDecoder(cVaapiDevice &deviceArg) : device(deviceArg) {}
     ~cVaapiSpuDecoder() noexcept override = default; ///< Nothing of its own to free
     ///@{
     cVaapiSpuDecoder(const cVaapiSpuDecoder &) = delete; ///< Owned by the device, referenced back: no copies, no moves
@@ -201,7 +201,7 @@ class cVaapiSpuDecoder final : public cDvbSpuDecoder {
     /// waiting. Takes ownership of @p buffer (new[]).
     auto processSPU(uint32_t pts, uint8_t *buffer, bool AllowedShow) -> void override;
     /// Kept for the subpictures read from now on, as a queued one must draw with the CLUT of its own read time.
-    auto setPalette(uint32_t *pal) -> void override;
+    auto setPalette(uint32_t *paletteArg) -> void override;
     /// Runs commands up to GetScreenTime(), not up to @p pts, the player's read position (0 on its still-frame tick).
     auto setTime(uint32_t pts) -> int override;
 
@@ -232,12 +232,12 @@ class cVaapiSpuDecoder final : public cDvbSpuDecoder {
     // ========================================================================
     auto Advance() -> int;                                         ///< Installs due subpictures, runs their commands
     [[nodiscard]] auto GetScreenTime() -> std::optional<uint32_t>; ///< How far commands may run; none = not yet
-    auto InstallDueSpus(uint32_t time) -> void; ///< Hands queued subpictures due by @p time to the base
+    auto InstallDueSpus(uint32_t screenPts) -> void; ///< Hands queued subpictures due by @p time to the base
 
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    cTimeMs clockMovedAt{0};            ///< When lastClock last changed
+    cTimeMs clockStallTimer{0};         ///< When lastClock last changed
     std::optional<Clut> clut;           ///< CLUT at the player's read position
     cVaapiDevice &device;               ///< Source of the presentation clock
     bool inBase{false};                 ///< Inside a base-class call, whose setTime()/Empty() are not the player's

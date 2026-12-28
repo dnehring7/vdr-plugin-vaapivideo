@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.12.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-24 23:42+0100\n"
+"POT-Creation-Date: 2026-12-26 01:03+0100\n"
 "PO-Revision-Date: 2026-12-24 15:12+0100\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: French <vdr@linuxtv.org>\n"
@@ -101,6 +101,15 @@ msgstr "Zoom (par pas de 0,1 %)"
 msgid "Zoom level %d"
 msgstr "Niveau de zoom %d"
 
+msgid "Picture in picture"
+msgstr "Image dans l'image"
+
+msgid "Size (% of the screen)"
+msgstr "Taille (% de l'écran)"
+
+msgid "Position"
+msgstr "Position"
+
 msgid "Ambient light"
 msgstr "Éclairage d'ambiance"
 
@@ -121,6 +130,9 @@ msgstr "Action rapide"
 
 msgid "Off"
 msgstr "Désactivé"
+
+msgid "off"
+msgstr "désactivé"
 
 msgid "VAAPI device not ready"
 msgstr "Périphérique VAAPI non prêt"
@@ -151,6 +163,21 @@ msgstr "Mire de test"
 
 msgid "Hyperion lists no effects"
 msgstr "Hyperion ne propose aucun effet"
+
+msgid "Swap with the main picture"
+msgstr "Permuter avec l'image principale"
+
+msgid "Next channel"
+msgstr "Chaîne suivante"
+
+msgid "Previous channel"
+msgstr "Chaîne précédente"
+
+msgid "Next corner"
+msgstr "Coin suivant"
+
+msgid "Switch to this channel"
+msgstr "Passer à cette chaîne"
 
 msgid "Mediaplayer"
 msgstr "Lecteur multimédia"
@@ -202,9 +229,6 @@ msgstr "Impossible de démarrer la lecture"
 msgid "Delete failed: %s"
 msgstr "Échec de la suppression : %s"
 
-msgid "Position"
-msgstr "Position"
-
 msgid "File"
 msgstr "Fichier"
 
@@ -228,14 +252,17 @@ msgstr "Reprendre à %s"
 msgid "Delete %s?"
 msgstr "Supprimer %s ?"
 
+msgid "the tuner is needed elsewhere"
+msgstr "le tuner est requis ailleurs"
+
+msgid "no picture"
+msgstr "pas d'image"
+
 msgid "Hardware-accelerated video playback with VAAPI"
 msgstr "Lecture vidéo accélérée par le matériel avec VAAPI"
 
 msgid "on"
 msgstr "activé"
-
-msgid "off"
-msgstr "désactivé"
 
 msgid "stereo"
 msgstr "stéréo"
@@ -285,6 +312,18 @@ msgstr "logiciel : bilinéaire (rapide)"
 msgid "unlimited"
 msgstr "sans limite"
 
+msgid "top left"
+msgstr "en haut à gauche"
+
+msgid "top right"
+msgstr "en haut à droite"
+
+msgid "bottom right"
+msgstr "en bas à droite"
+
+msgid "bottom left"
+msgstr "en bas à gauche"
+
 msgid "inactive"
 msgstr "inactif"
 
@@ -314,3 +353,21 @@ msgstr "passthrough audio"
 
 msgid "ambient light"
 msgstr "éclairage d'ambiance"
+
+msgid "picture in picture"
+msgstr "image dans l'image"
+
+msgid "No such channel"
+msgstr "Chaîne inexistante"
+
+msgid "No tuner is free for this channel"
+msgstr "Aucun tuner libre pour cette chaîne"
+
+msgid "This channel has no video"
+msgstr "Cette chaîne n'a pas de vidéo"
+
+msgid "Picture in picture is off"
+msgstr "L'image dans l'image est désactivée"
+
+msgid "Not possible during a replay"
+msgstr "Impossible pendant une lecture"

@@ -102,7 +102,7 @@ inline constexpr const char *PLUGIN_VERSION = "1.13.0";  ///< Reported to VDR; M
 // ============================================================================
 
 /// Translate a label: the plugin catalog first, then VDR's, which also covers languages the plugin does not ship.
-[[nodiscard]] inline auto TrLabel(const char *label) -> const char * {
+[[nodiscard]] inline auto TranslateLabel(const char *label) -> const char * {
     const char *translated = tr(label);
     return translated != label ? translated : trVDR(label);
 }
@@ -148,7 +148,7 @@ inline constexpr const char *PLUGIN_VERSION = "1.13.0";  ///< Reported to VDR; M
 /// Log text for a flag.
 [[nodiscard]] constexpr auto YesNo(bool value) noexcept -> const char * { return value ? "yes" : "no"; }
 
-/// Debug log line emitted only while tracing is on (-t / --trace, SVDRP TRACE). Otherwise its arguments stay
+/// Debug log line emitted only while tracing is on (`-t / --trace`, SVDRP TRACE). Otherwise its arguments stay
 /// unevaluated, so the A/V-sync hot paths can carry per-frame narration (see AVSYNC.md "Tracing"); what a user needs
 /// without -t stays on dsyslog/isyslog.
 #define tsyslog(...) void(IsTraceEnabled() && (dsyslog(__VA_ARGS__), true)) // NOLINT(cppcoreguidelines-macro-usage)
@@ -411,7 +411,7 @@ struct AspectRatio {
 /// can only force deinterlacing on. FFmpeg clears AV_FRAME_FLAG_INTERLACED on a progressive-coded I-picture even inside
 /// an interlaced MPEG-2 sequence, exactly the picture the lazy filter build samples. The PES path sets the hint for
 /// MPEG-2 only, as the H.264/HEVC per-frame flag is reliable.
-[[nodiscard]] inline auto ShouldDeinterlace(const AVFrame *frame, bool streamInterlaced) noexcept -> bool {
+[[nodiscard]] inline auto WantsDeinterlace(const AVFrame *frame, bool streamInterlaced) noexcept -> bool {
     if (frame == nullptr) [[unlikely]] {
         return false;
     }

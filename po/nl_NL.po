@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vdr-vaapivideo 1.12.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-24 23:42+0100\n"
+"POT-Creation-Date: 2026-12-26 01:03+0100\n"
 "PO-Revision-Date: 2026-12-24 15:12+0100\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Dutch <vdr@linuxtv.org>\n"
@@ -101,6 +101,15 @@ msgstr "Zoom (in stappen van 0,1%)"
 msgid "Zoom level %d"
 msgstr "Zoomniveau %d"
 
+msgid "Picture in picture"
+msgstr "Beeld in beeld"
+
+msgid "Size (% of the screen)"
+msgstr "Grootte (% van het scherm)"
+
+msgid "Position"
+msgstr "Positie"
+
 msgid "Ambient light"
 msgstr "Omgevingslicht"
 
@@ -121,6 +130,9 @@ msgstr "Snelle actie"
 
 msgid "Off"
 msgstr "Uit"
+
+msgid "off"
+msgstr "uit"
 
 msgid "VAAPI device not ready"
 msgstr "VAAPI-apparaat niet gereed"
@@ -151,6 +163,21 @@ msgstr "Testbeeld"
 
 msgid "Hyperion lists no effects"
 msgstr "Hyperion biedt geen effecten"
+
+msgid "Swap with the main picture"
+msgstr "Wisselen met het hoofdbeeld"
+
+msgid "Next channel"
+msgstr "Volgende zender"
+
+msgid "Previous channel"
+msgstr "Vorige zender"
+
+msgid "Next corner"
+msgstr "Volgende hoek"
+
+msgid "Switch to this channel"
+msgstr "Naar deze zender overschakelen"
 
 msgid "Mediaplayer"
 msgstr "Mediaspeler"
@@ -202,9 +229,6 @@ msgstr "Afspelen kan niet worden gestart"
 msgid "Delete failed: %s"
 msgstr "Verwijderen mislukt: %s"
 
-msgid "Position"
-msgstr "Positie"
-
 msgid "File"
 msgstr "Bestand"
 
@@ -228,14 +252,17 @@ msgstr "Hervatten bij %s"
 msgid "Delete %s?"
 msgstr "%s verwijderen?"
 
+msgid "the tuner is needed elsewhere"
+msgstr "de tuner is elders nodig"
+
+msgid "no picture"
+msgstr "geen beeld"
+
 msgid "Hardware-accelerated video playback with VAAPI"
 msgstr "Hardwareversnelde videoweergave met VAAPI"
 
 msgid "on"
 msgstr "aan"
-
-msgid "off"
-msgstr "uit"
 
 msgid "stereo"
 msgstr "stereo"
@@ -285,6 +312,18 @@ msgstr "software: bilineair (snel)"
 msgid "unlimited"
 msgstr "onbeperkt"
 
+msgid "top left"
+msgstr "linksboven"
+
+msgid "top right"
+msgstr "rechtsboven"
+
+msgid "bottom right"
+msgstr "rechtsonder"
+
+msgid "bottom left"
+msgstr "linksonder"
+
 msgid "inactive"
 msgstr "inactief"
 
@@ -314,3 +353,21 @@ msgstr "audio-passthrough"
 
 msgid "ambient light"
 msgstr "omgevingslicht"
+
+msgid "picture in picture"
+msgstr "beeld in beeld"
+
+msgid "No such channel"
+msgstr "Zender bestaat niet"
+
+msgid "No tuner is free for this channel"
+msgstr "Geen tuner vrij voor deze zender"
+
+msgid "This channel has no video"
+msgstr "Deze zender heeft geen beeld"
+
+msgid "Picture in picture is off"
+msgstr "Beeld in beeld is uit"
+
+msgid "Not possible during a replay"
+msgstr "Niet mogelijk tijdens een weergave"

@@ -31,6 +31,12 @@
 // === FRAME CLASSIFICATION ===
 // ============================================================================
 
+/// Give an untagged frame the matrix and range its resolution implies: SD (<= 576 lines) BT.601 (BT.470BG, DVB
+/// convention), HD/UHD BT.709, limited range. DVB streams routinely omit color_description, and scale_vaapi's
+/// conversion would be driver-dependent (desaturated, washed out). Explicit values win. @p pictureHeight is the shown
+/// height (twice a field's).
+auto ApplyColorDefaults(AVFrame *frame, int pictureHeight) noexcept -> void;
+
 /// Classify the HDR kind from color_primaries, color_trc and bit depth. The codec profile is no gate, as HEVC Main10
 /// can carry BT.709 SDR; SDR ad insertions in an HDR program yield Sdr.
 [[nodiscard]] auto ClassifyHdrKind(const AVFrame *frame) noexcept -> StreamHdrKind;
@@ -46,16 +52,20 @@
 /// sw_format, so the bit depth is known without downloading the surface.
 [[nodiscard]] auto ResolveSwPixelFormat(const AVFrame *frame) noexcept -> AVPixelFormat;
 
+/// Show an HEVC/VVC field picture (FFmpeg returns each field alone, at half height, flagged interlaced) as a
+/// progressive frame: one instant needs no deinterlacer, and halving the SAR makes the fit scale it to full height.
+/// False, frame untouched, for anything else.
+[[nodiscard]] auto ShowFieldAsFrame(AVCodecID codecId, AVFrame *frame) noexcept -> bool;
+
 // ============================================================================
 // === FILTER GRAPH TOKEN ===
 // ============================================================================
 
-/// Keep-alive handle every produced frame holds on the graph that produced it.
+/// Keeps alive what rendered a frame: its filter graph or a cVaapiDisplay::PipCanvas.
 ///
-/// A VPP surface stays tied to the VA context that rendered it, and exporting it (av_hwframe_map() syncs) reaches back
-/// into that context. The AVFrame refcounts only the surface, so freeing a graph while its frames are still queued (up
-/// to ~1.3 s) crashes the display thread on the next export.
-using FilterGraphToken = std::shared_ptr<const AVFilterGraph>;
+/// Exporting a VPP surface (av_hwframe_map() syncs) reaches back into the VA context that rendered it, but the AVFrame
+/// refcounts only the surface: a graph freed while its frames are queued (up to ~1.3 s) crashes the display thread.
+using FilterGraphToken = std::shared_ptr<const void>;
 
 /// Frees a filter graph under the VA driver mutex: the last FilterGraphToken can drop on any thread, and
 /// avfilter_graph_free() calls into the VA driver. Re-entry by a thread that already holds the mutex is safe:
@@ -100,7 +110,7 @@ class cVideoFilterChain {
         int fpsDen{1};                     ///< GetStreamFrameRate().den
         int fpsNum{0};                     ///< GetStreamFrameRate().num; 0 = unknown (assumed 50)
         AVBufferRef *hwDeviceRef{nullptr}; ///< VAAPI device; required, borrowed
-        AVBufferRef *hwFramesCtx{nullptr}; ///< Decoder's frames context; nullptr for SW decode
+        AVBufferRef *hwFramesRef{nullptr}; ///< Decoder's frames context; nullptr for SW decode
         bool streamInterlaced{false};      ///< Sequence/container hint; true forces deinterlacing
         cMutex *vaDriverMutex{nullptr};    ///< For the graph's deleter, FreeFilterGraphLocked
 
@@ -120,6 +130,8 @@ class cVideoFilterChain {
         bool deepOutput{false};     ///< SDR as P010 instead of NV12, so the VPP passes keep their in-between values
         HdrStreamInfo hdrInfo{};    ///< Selects the PQ or HLG transfer function
         bool hdrPassthrough{false}; ///< Emit P010 with BT.2020 color options instead of BT.709
+        /// PQ or HLG: convert the SDR picture to it, in software, as P010. For a window over HDR video.
+        StreamHdrKind sdrToHdr{StreamHdrKind::Sdr};
 
         // --- GPU capabilities ---
         // From GpuCaps.
@@ -194,7 +206,7 @@ class cVideoFilterChain {
     /// deinterlacer or `fps=N`. Reverse trick asks this after each codec drain, since a step's lone frame would
     /// otherwise come out only with the next step. deinterlace_vaapi does not count: at frame rate it delays only
     /// priming frames, which EOF does not release.
-    [[nodiscard]] auto HoldsFrames() const noexcept -> bool { return holdsFrames; }
+    [[nodiscard]] auto HasFrames() const noexcept -> bool { return hasFrames; }
 
   private:
     // ========================================================================
@@ -211,7 +223,7 @@ class cVideoFilterChain {
     AVFilterContext *bufferSrcCtx{};      ///< Owned by graph; valid only while graph is live
     std::shared_ptr<AVFilterGraph> graph; ///< Active graph; null while unbuilt
     bool hasFpsFilter{false};             ///< See HasFpsFilter()
-    bool holdsFrames{false};              ///< See HoldsFrames()
+    bool hasFrames{false};                ///< See HasFrames()
     /// Source args, chain and output size of the last build, so an unchanged compact rebuild is not logged again.
     /// Survives Reset(), as it tracks the log and not the graph.
     std::string lastGraphKey;

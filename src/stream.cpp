@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file stream.cpp
- * @brief Codec detection, minimal SPS peek and backend table lookup.
+ * @brief Codec detection, minimal SPS peek, backend table lookup and decoder choice.
  */
 
 #include "stream.h"
@@ -24,8 +24,12 @@
 #pragma GCC diagnostic ignored "-Wconversion"
 #pragma GCC diagnostic ignored "-Wsign-conversion"
 extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavcodec/codec.h>
 #include <libavcodec/codec_id.h>
 #include <libavcodec/defs.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixfmt.h>
 }
 #pragma GCC diagnostic pop
 
@@ -35,6 +39,15 @@ extern "C" {
 
 auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool {
     return std::ranges::find(STREAM_AUDIO_PASSTHROUGH_TABLE, codec) != STREAM_AUDIO_PASSTHROUGH_TABLE.end();
+}
+
+auto SelectVaapiPixelFormat(AVCodecContext * /*ctx*/, const AVPixelFormat *formats) -> AVPixelFormat {
+    for (const AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
+        if (*format == AV_PIX_FMT_VAAPI) {
+            return AV_PIX_FMT_VAAPI;
+        }
+    }
+    return AV_PIX_FMT_NONE;
 }
 
 auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::* {
@@ -55,6 +68,48 @@ auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps
         return row.flag;
     }
     return nullptr;
+}
+
+namespace {
+
+/// True if @p codec decodes on a VAAPI hw_device_ctx.
+[[nodiscard]] auto HasVaapiHwConfig(const AVCodec *codec) noexcept -> bool {
+    if (codec == nullptr) {
+        return false;
+    }
+    for (int i = 0;; ++i) {
+        const AVCodecHWConfig *hwConfig = avcodec_get_hw_config(codec, i);
+        if (hwConfig == nullptr) {
+            return false;
+        }
+        if ((hwConfig->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
+            hwConfig->device_type == AV_HWDEVICE_TYPE_VAAPI) {
+            return true;
+        }
+    }
+}
+
+/// First registered decoder for @p codecId that passes HasVaapiHwConfig(); nullptr = decode in software.
+[[nodiscard]] auto FindVaapiDecoder(AVCodecID codecId) noexcept -> const AVCodec * {
+    void *iterator = nullptr;
+    while (const AVCodec *codec = av_codec_iterate(&iterator)) {
+        if (av_codec_is_decoder(codec) != 0 && codec->id == codecId && HasVaapiHwConfig(codec)) {
+            return codec;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+auto SelectVideoDecoder(const VideoStreamInfo &info, const GpuCaps &caps) noexcept -> VideoDecoderChoice {
+    if (const auto capFlag = SelectVideoBackendCap(info); capFlag != nullptr && caps.*capFlag) {
+        // Not avcodec_find_decoder(): for AV1 and VP9 most builds return the software-only libdav1d or libvpx.
+        if (const AVCodec *codec = FindVaapiDecoder(info.codecId); codec != nullptr) {
+            return {.codec = codec, .hardware = true};
+        }
+    }
+    return {.codec = avcodec_find_decoder(info.codecId), .hardware = false};
 }
 
 // ============================================================================
@@ -440,10 +495,10 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
 namespace {
 
 /// Bounds-checked bitstream reader. An overrun returns 0 and is sticky: check HasOverrun() before using the values.
-class BitReader {
+class cBitReader {
   public:
     /// Reads @p bytes, which must outlive the reader.
-    explicit BitReader(std::span<const uint8_t> bytes) noexcept : data{bytes} {}
+    explicit cBitReader(std::span<const uint8_t> bytes) noexcept : data{bytes} {}
 
     /// True once a read or skip ran past the end.
     [[nodiscard]] auto HasOverrun() const noexcept -> bool { return overran; }
@@ -620,7 +675,7 @@ class BitReader {
     info.level = static_cast<int>(sps[2]);
 
     const std::vector<uint8_t> rbsp = StripEmulationBytes(sps.subspan(3));
-    BitReader br{std::span<const uint8_t>{rbsp.data(), rbsp.size()}};
+    cBitReader br{std::span<const uint8_t>{rbsp.data(), rbsp.size()}};
 
     (void)br.ReadUe(); // seq_parameter_set_id
     if (br.HasOverrun()) [[unlikely]] {
@@ -655,7 +710,7 @@ class BitReader {
         return info;
     }
     const std::vector<uint8_t> rbsp = StripEmulationBytes(sps);
-    BitReader br{std::span<const uint8_t>{rbsp.data(), rbsp.size()}};
+    cBitReader br{std::span<const uint8_t>{rbsp.data(), rbsp.size()}};
 
     br.Skip(4); // sps_video_parameter_set_id
     const uint32_t maxSubLayersMinus1 = br.ReadBits(3);
@@ -718,7 +773,7 @@ class BitReader {
 }
 
 /// Coded size from the MPEG-2 sequence_header (ISO 13818-2 sec.6.2.2.1); progressive_sequence, the interlace verdict
-/// (see ShouldDeinterlace()), and chroma_format from the following sequence_extension.
+/// (see WantsDeinterlace()), and chroma_format from the following sequence_extension.
 [[nodiscard]] auto ParseMpeg2Sequence(std::span<const uint8_t> data) noexcept -> VideoStreamInfo {
     VideoStreamInfo info;
     info.codecId = AV_CODEC_ID_MPEG2VIDEO;

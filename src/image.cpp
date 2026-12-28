@@ -102,8 +102,8 @@ namespace {
 
 /// Abort flags polled by InterruptStillLoad().
 struct StillLoadAbort {
-    const std::atomic<bool> *interrupt{nullptr}; ///< A pending player command
-    const std::atomic<bool> *stop{nullptr};      ///< Player shutdown
+    const std::atomic<bool> *interruptFlag{nullptr}; ///< A pending player command
+    const std::atomic<bool> *stopFlag{nullptr};      ///< Player shutdown
 };
 
 /// Software decoder for @p codec. AV1 by name: the native decoder only drives a hardware accelerator.
@@ -186,8 +186,8 @@ extern "C" auto InterruptStillLoad(void *opaque) -> int {
     if (abort == nullptr) {
         return 0;
     }
-    const bool stop = abort->stop != nullptr && abort->stop->load(std::memory_order_acquire);
-    const bool interrupt = abort->interrupt != nullptr && abort->interrupt->load(std::memory_order_acquire);
+    const bool stop = abort->stopFlag != nullptr && abort->stopFlag->load(std::memory_order_acquire);
+    const bool interrupt = abort->interruptFlag != nullptr && abort->interruptFlag->load(std::memory_order_acquire);
     return (stop || interrupt) ? 1 : 0;
 }
 
@@ -865,7 +865,7 @@ auto CanDecodeStill(AVCodecID codec) -> bool { return FindStillDecoder(codec) !=
 auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stop,
                           const std::atomic<bool> *interrupt) -> std::shared_ptr<const StillImage> {
     const std::string path = RedactUri(uri);
-    StillLoadAbort abort{.interrupt = interrupt, .stop = stop};
+    StillLoadAbort abort{.interruptFlag = interrupt, .stopFlag = stop};
     const auto slash = path.find_last_of('/');
     const std::string label = slash == std::string::npos ? path : path.substr(slash + 1);
     if (const TileGrid grid = FindTileGrid(formatCtx); grid.layout != nullptr) {
@@ -926,7 +926,7 @@ auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stop, const
                       int *openError) -> std::shared_ptr<const StillImage> {
     const std::string path{uri};
     // Declared before the context it serves, so it outlives the close.
-    StillLoadAbort abort{.interrupt = interrupt, .stop = stop};
+    StillLoadAbort abort{.interruptFlag = interrupt, .stopFlag = stop};
     AVFormatContext *raw = avformat_alloc_context();
     if (raw == nullptr) [[unlikely]] {
         return nullptr;

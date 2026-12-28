@@ -30,6 +30,7 @@
 #pragma GCC diagnostic ignored "-Wconversion"
 #pragma GCC diagnostic ignored "-Wsign-conversion"
 extern "C" {
+#include <libavcodec/codec_id.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
@@ -69,6 +70,15 @@ constexpr uint64_t FILTER_RATE_MATCH_PPM = 2000;
 // ============================================================================
 // === FRAME CLASSIFICATION ===
 // ============================================================================
+
+auto ApplyColorDefaults(AVFrame *frame, int pictureHeight) noexcept -> void {
+    if (frame->colorspace == AVCOL_SPC_UNSPECIFIED) {
+        frame->colorspace = pictureHeight > 576 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG;
+    }
+    if (frame->color_range == AVCOL_RANGE_UNSPECIFIED) {
+        frame->color_range = AVCOL_RANGE_MPEG;
+    }
+}
 
 auto ClassifyHdrKind(const AVFrame *frame) noexcept -> StreamHdrKind {
     if (!frame) [[unlikely]] {
@@ -135,6 +145,18 @@ auto ResolveSwPixelFormat(const AVFrame *frame) noexcept -> AVPixelFormat {
     return HwFramesContextOf(frame->hw_frames_ctx)->sw_format;
 }
 
+auto ShowFieldAsFrame(AVCodecID codecId, AVFrame *frame) noexcept -> bool {
+    if ((codecId != AV_CODEC_ID_HEVC && codecId != AV_CODEC_ID_VVC) || (frame->flags & AV_FRAME_FLAG_INTERLACED) == 0) {
+        return false;
+    }
+    frame->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
+    const AVRational sar = frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0
+                               ? frame->sample_aspect_ratio
+                               : AVRational{.num = 1, .den = 1};
+    frame->sample_aspect_ratio = av_mul_q(sar, AVRational{.num = 1, .den = 2});
+    return true;
+}
+
 // ============================================================================
 // === FILTER GRAPH TOKEN ===
 // ============================================================================
@@ -186,23 +208,24 @@ constexpr const char *FILTER_SW_SHARPEN_MILD = "unsharp=3:3:1/4:3:3:0";
 constexpr const char *FILTER_SW_SHARPEN_MEDIUM = "unsharp=5:5:1/2:5:5:0";
 ///@}
 
-/// Best mode in @p supportedMask that ranks no better than @p capRank (VppDeintMode values), else the cheapest one
+/// Best mode in @p supportedMask that ranks no better than @p limitRank (VppDeintMode values), else the cheapest one
 /// advertised: an unadvertised mode makes VAAPI reject the whole graph. Rank 0 or an empty mask returns @p gpuMode.
-[[nodiscard]] auto ClampDeintMode(std::string_view gpuMode, int capRank, unsigned supportedMask) -> std::string_view {
-    const int cap = std::clamp(capRank, 0, CONFIG_VPP_DEINT_MODE_COUNT - 1);
-    if (cap == 0 || supportedMask == 0) {
+[[nodiscard]] auto ClampDeintMode(std::string_view gpuMode, int limitRank, unsigned supportedMask) -> std::string_view {
+    const int firstRank = std::clamp(limitRank, 0, CONFIG_VPP_DEINT_MODE_COUNT - 1);
+    if (firstRank == 0 || supportedMask == 0) {
         return gpuMode; // MCDI never limits; an empty mask names no safe mode
     }
-    const auto isSupported = [supportedMask](int rank) -> bool {
+    const auto supported = [supportedMask](int rank) -> bool {
         return (supportedMask & (1U << static_cast<unsigned>(rank))) != 0;
     };
-    for (int rank = cap; rank < CONFIG_VPP_DEINT_MODE_COUNT; ++rank) { // best supported mode no better than the cap
-        if (isSupported(rank)) {
+    for (int rank = firstRank; rank < CONFIG_VPP_DEINT_MODE_COUNT;
+         ++rank) { // best supported mode no better than the limit
+        if (supported(rank)) {
             return VppDeintModeArg(static_cast<VppDeintMode>(rank));
         }
     }
     for (int rank = CONFIG_VPP_DEINT_MODE_COUNT - 1; rank >= 0; --rank) { // none: the cheapest one on offer
-        if (isSupported(rank)) {
+        if (supported(rank)) {
             return VppDeintModeArg(static_cast<VppDeintMode>(rank));
         }
     }
@@ -246,8 +269,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
 
     const int srcWidth = firstFrame->width;
     const int srcHeight = firstFrame->height;
-    // streamInterlaced overrides the unreliable per-frame flag (see ShouldDeinterlace()).
-    const bool isInterlaced = ShouldDeinterlace(firstFrame, params.streamInterlaced);
+    // streamInterlaced overrides the unreliable per-frame flag (see WantsDeinterlace()).
+    const bool interlaced = WantsDeinterlace(firstFrame, params.streamInterlaced);
     const auto srcPixelFormat = static_cast<AVPixelFormat>(firstFrame->format);
 
     // 1088, not 1080: MPEG-2/H.264 pad the height to 16-px macroblocks.
@@ -374,7 +397,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const bool swSharpenRequested = params.sharpen == SharpenMode::SwMild || params.sharpen == SharpenMode::SwMedium;
     const bool swScaleRequested = params.scale == ScaleMode::SwQuality || params.scale == ScaleMode::SwFast;
     const bool useSwPost = !minimalChain && !params.hdrPassthrough && !isUhd &&
-                           ((swDeintRequested && isInterlaced) || swDenoiseRequested || swDebandRequested ||
+                           ((swDeintRequested && interlaced) || swDenoiseRequested || swDebandRequested ||
                             swSharpenRequested || swScaleRequested);
 
     // DVB streams with variable bit rate may omit the frame rate; 50/1 is the DVB-S/T baseline (25i). It is already a
@@ -388,7 +411,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // trick uses a 1x one, still none, and neither does the GPU path when the driver advertises no mode. Rounded, so
     // NTSC rates (30000/1001) give 30, not 29.
     const bool hasHwDeint = !params.deintMode.empty() && params.deintModeMask != 0U;
-    const bool fieldRateDeint = isInterlaced && !minimalChain && (useSwPost || isSoftwareDecode || hasHwDeint);
+    const bool fieldRateDeint = interlaced && !minimalChain && (useSwPost || isSoftwareDecode || hasHwDeint);
     const int fieldRateFactor = fieldRateDeint ? 2 : 1;
     const int64_t outputRateNum = static_cast<int64_t>(fpsNum) * fieldRateFactor;
     const int64_t outputRateDen = std::max<int64_t>(fpsDen, 1);
@@ -421,8 +444,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     //           -> [fps]
     // [crop] is the manual zoom. The final surface is always VAAPI, for KMS scanout.
     std::vector<std::string> filters;
-    // Set below for each software deinterlacer; see HoldsFrames().
-    bool chainHoldsFrames = insertFpsFilter;
+    // Set below for each software deinterlacer; see HasFrames().
+    bool chainHasFrames = insertFpsFilter;
     const auto appendCropFilter = [&filters, croppedWidth, croppedHeight, cropOffsetX, cropOffsetY]() -> void {
         filters.push_back(std::format("crop={}:{}:{}:{}", croppedWidth, croppedHeight, cropOffsetX, cropOffsetY));
     };
@@ -439,10 +462,10 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             filters.emplace_back(keepDepth ? "hwdownload,format=p010le" : "hwdownload,format=nv12");
         }
         // A HW selection forced into software by another choice lands on bwdif.
-        if (isInterlaced) {
+        if (interlaced) {
             filters.emplace_back(params.userDeintMode == DeintMode::SwW3fdif ? FILTER_SW_DEINT_W3FDIF
                                                                              : FILTER_SW_DEINT_BWDIF);
-            chainHoldsFrames = true;
+            chainHasFrames = true;
         }
         if (swDenoiseRequested) {
             filters.emplace_back(params.denoise == DenoiseMode::SwEnhanced ? FILTER_SW_DENOISE_ENHANCED
@@ -504,12 +527,12 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         }
     } else {
         // --- GPU post-processing: zero-copy where possible ---
-        if (isInterlaced && !params.stillPicture) {
+        if (interlaced && !params.stillPicture) {
             if (isSoftwareDecode) {
                 // VAAPI cannot deinterlace a frame in system memory. Normal play: bwdif (2x). Trick:
                 // yadif at 1x, only on frames flagged interlaced.
                 filters.emplace_back(frameRateDeint ? "yadif=deint=interlaced" : FILTER_SW_DEINT_BWDIF);
-                chainHoldsFrames = true;
+                chainHasFrames = true;
             } else if (frameRateDeint && hasHwDeint) {
                 // Trick: bob at frame rate (1x), clamped to an advertised mode, since an unadvertised one fails the
                 // whole graph. A temporal fallback adds 1-2 frames of latency, which trick's continuous frame flow
@@ -561,6 +584,16 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         }
     }
 
+    if (params.sdrToHdr != StreamHdrKind::Sdr) {
+        // In software, as no VPP converts this way. npl=203: SDR white inside an HDR picture (ITU-R BT.2408).
+        // yuv420p10le: zscale has no P010 output and would pick 8 bits.
+        filters.push_back(std::format("hwdownload,format=nv12,"
+                                      "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,"
+                                      "zscale=primaries=bt2020:transfer={}:matrix=bt2020nc:npl=203,"
+                                      "format=yuv420p10le,format=p010le,hwupload",
+                                      params.sdrToHdr == StreamHdrKind::Hlg ? "arib-std-b67" : "smpte2084"));
+    }
+
     if (insertFpsFilter) {
         // The exact rate as a fraction: fps=60 on a 59.94 Hz mode makes one frame too many every ~17 s.
         filters.push_back(std::format("fps={}/1000", displayRefreshMilliHz));
@@ -603,7 +636,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     }
 
     if (!isSoftwareDecode) {
-        if (!params.hwFramesCtx) [[unlikely]] {
+        if (!params.hwFramesRef) [[unlikely]] {
             esyslog("vaapivideo/filter: hw frame without hw_frames_ctx");
             return FailBuild();
         }
@@ -613,7 +646,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             return FailBuild();
         }
 
-        hwFramesParams->hw_frames_ctx = av_buffer_ref(params.hwFramesCtx);
+        hwFramesParams->hw_frames_ctx = av_buffer_ref(params.hwFramesRef);
         if (!hwFramesParams->hw_frames_ctx) [[unlikely]] {
             esyslog("vaapivideo/filter: av_buffer_ref(hw_frames_ctx) failed");
             av_free(hwFramesParams);
@@ -720,9 +753,9 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     }
 
     // Committed only once the graph is configured: the seek and reverse-trick flushes decide on hasFpsFilter and
-    // holdsFrames, which must not describe a failed chain.
+    // hasFrames, which must not describe a failed chain.
     hasFpsFilter = insertFpsFilter;
-    holdsFrames = chainHoldsFrames;
+    hasFrames = chainHasFrames;
     outputFrameMs = outputFps > 0 ? std::max(1, 1000 / outputFps) : 20; // 50 fps fallback
     // Only a declared frame rate reaches the mode matcher: for an interlaced stream the 50/1 fallback would report 100
     // Hz and could drive a 100 Hz mode above the operator's refresh cap, which exempts the source rate itself. 0 makes
@@ -761,8 +794,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         }
     }
     // "deinterlaced" describes the chain, not the source.
-    const bool chainDeinterlaces =
-        isInterlaced && !params.stillPicture && (useSwPost || isSoftwareDecode || hasHwDeint);
+    const bool chainDeinterlaces = interlaced && !params.stillPicture && (useSwPost || isSoftwareDecode || hasHwDeint);
     const std::string fpsLabel =
         fpsDeclared ? std::format("@{:.3f}Hz", static_cast<double>(fpsNum) / fpsDen) : std::string{};
     const std::string sarLabel = sarNum != sarDen ? std::format(" SAR {}:{}", sarNum, sarDen) : std::string{};
@@ -785,7 +817,7 @@ auto cVideoFilterChain::FailBuild() noexcept -> bool {
     bufferSrcCtx = nullptr;
     bufferSinkCtx = nullptr;
     hasFpsFilter = false;
-    holdsFrames = false;
+    hasFrames = false;
     outputFrameMs = 20;
     naturalRateMilliHz.store(0, std::memory_order_relaxed);
     return false;
@@ -795,7 +827,7 @@ auto cVideoFilterChain::Reset() noexcept -> void {
     bufferSrcCtx = nullptr;
     bufferSinkCtx = nullptr;
     hasFpsFilter = false;
-    holdsFrames = false;
+    hasFrames = false;
     outputFrameMs = 20;
     naturalRateMilliHz.store(0, std::memory_order_relaxed);
     // With nothing in flight this is the last reference and frees the graph here.

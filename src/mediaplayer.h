@@ -9,7 +9,7 @@
  * cVaapiDevice::FlushForSeek().
  *
  * The file browser (from the main menu, the quick action, or reopened when playback stops), SVDRP PLAY and the service
- * Mediaplayer-Control-v1.0 stage a start; MediaplayerMainHook() launches the cVaapiControl.
+ * Mediaplayer-Control-v1.0 stage a start; PollMediaplayer() launches the cVaapiControl.
  *
  * Resume: up to CONFIG_BOOKMARK_CAPACITY bookmarks (URI and position, newest first) persist in setup.conf. A bookmark
  * names the entry that was playing, so a folder or playlist resumes in the right track; an entry left (played through
@@ -60,7 +60,7 @@ class cVaapiDevice;
 struct StillImage;
 
 // ============================================================================
-// === PLAYLIST HELPERS ===
+// === PLAYLISTS ===
 // ============================================================================
 
 /// One playlist row.
@@ -76,12 +76,12 @@ struct PlaylistEntry {
 [[nodiscard]] auto IsPlaylistUri(std::string_view path) noexcept -> bool;
 
 // ============================================================================
-// === BOOKMARK PERSISTENCE ===
+// === BOOKMARKS ===
 // ============================================================================
 
 /// Write the staged bookmarks to setup.conf, if any. Housekeeping() calls it for those staged off the main thread. VDR
 /// main thread only.
-auto FlushBookmarkSave() -> void;
+auto FlushBookmarks() -> void;
 
 // ============================================================================
 // === ENTRY POINTS ===
@@ -122,7 +122,7 @@ struct PlaybackRequest {
     bool withFolder{false}; ///< A local song or picture brings its folder's files of that kind, to step through
 };
 
-/// A start StartPlayback() has resolved, for MediaplayerMainHook() to launch.
+/// A start StartPlayback() has resolved, for PollMediaplayer() to launch.
 struct StagedPlayback {
     std::vector<PlaylistEntry> entries; ///< What plays: one entry, or the rows of a playlist or folder
     bool isPlaylist{false};             ///< An .m3u, told before a symlink was resolved
@@ -261,10 +261,10 @@ static_assert(sizeof(MediaplayerServiceV1) == 9388 && std::is_standard_layout_v<
 /// The plugin's MainThreadHook(), run after VDR's key dispatch: carry out a staged start or Stop, end a playback that
 /// finished behind a menu, sample the state for off-thread Status, and broadcast "Mediaplayer-Event-v1.0" for every end
 /// and every change of state, kind, entry, session, speed or track (the position is left to Status).
-auto MediaplayerMainHook() -> void;
+auto PollMediaplayer() -> void;
 
 /// Serve "Mediaplayer-Control-v1.0": run @p request's command, then fill in the state. Status works on any thread, off
-/// the VDR main thread with MediaplayerMainHook()'s last sample; every other command only on the main thread, as the
+/// the VDR main thread with PollMediaplayer()'s last sample; every other command only on the main thread, as the
 /// replay keys.
 auto ServeMediaplayer(MediaplayerServiceV1 &request) -> void;
 
@@ -291,12 +291,12 @@ class cVaapiMediaSource final : public IMediaSource {
     // === NESTED TYPES ===
     // ========================================================================
     /// One demuxed audio stream. @c info.extradata points into @c extradataStorage, so the table must never reallocate.
-    struct AudioTrackDesc {
-        int avStreamIndex{-1};                       ///< Index into formatCtx->streams
+    struct AudioTrackInfo {
         std::vector<uint8_t> extradataStorage;       ///< Owns the extradata bytes for this track
         AudioStreamInfo info;                        ///< Decoder descriptor
         std::string language;                        ///< ISO-639 from the "language" metadata tag; "" if absent
         int srcChannels{0};                          ///< Container channel count for the labels; 0 = unknown
+        int streamIndex{-1};                         ///< Index into formatCtx->streams
         AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base
     };
 
@@ -314,11 +314,11 @@ class cVaapiMediaSource final : public IMediaSource {
     };
 
     /// One supported subtitle stream, text or bitmap.
-    struct SubtitleTrackDesc {
-        int avStreamIndex{-1};                       ///< Index into formatCtx->streams
+    struct SubtitleTrackInfo {
         AVCodecID codecId{AV_CODEC_ID_NONE};         ///< Subtitle codec
         const AVCodecParameters *codecpar{nullptr};  ///< Borrowed from formatCtx: valid while the source is open
         std::string language;                        ///< ISO-639 from the "language" metadata tag; "" if absent
+        int streamIndex{-1};                         ///< Index into formatCtx->streams
         AVRational timeBase{.num = 1, .den = 90000}; ///< Stream time base
     };
 
@@ -342,7 +342,7 @@ class cVaapiMediaSource final : public IMediaSource {
     [[nodiscard]] auto GetReadError() const noexcept -> int { return readError; }
     /// True when blocking libavformat I/O must end: shutdown or a staged command.
     [[nodiscard]] auto IsIoInterrupted() const noexcept -> bool;
-    [[nodiscard]] auto Seek(int64_t targetPts90k) -> bool; ///< Seek to the nearest keyframe at or below the target
+    [[nodiscard]] auto Seek(int64_t targetPts) -> bool; ///< Seek to the nearest keyframe at or below the target
 
     // ========================================================================
     // === STREAM INFO ===
@@ -370,7 +370,7 @@ class cVaapiMediaSource final : public IMediaSource {
     // === AUDIO TRACKS ===
     // ========================================================================
     /// The audio streams FFmpeg can decode; the index is also the cDisplayTracks menu index.
-    [[nodiscard]] auto GetAudioTracks() const noexcept -> const std::vector<AudioTrackDesc> & { return audioTracks; }
+    [[nodiscard]] auto GetAudioTracks() const noexcept -> const std::vector<AudioTrackInfo> & { return audioTracks; }
     /// Index into GetAudioTracks() of the stream being decoded; -1 before Open() or without audio.
     [[nodiscard]] auto GetCurrentAudioTrack() const noexcept -> int { return currentAudioTrack; }
     /// Switch the routed audio stream only: codec and re-anchor are the caller's, as is sourceMutex once the source is
@@ -383,7 +383,7 @@ class cVaapiMediaSource final : public IMediaSource {
     /// Index into GetSubtitleTracks() of the routed stream; -1 = subtitles off (the default).
     [[nodiscard]] auto GetCurrentSubtitleTrack() const noexcept -> int { return currentSubtitleTrack; }
     /// The supported subtitle streams; the index is also the chooser's menu index.
-    [[nodiscard]] auto GetSubtitleTracks() const noexcept -> const std::vector<SubtitleTrackDesc> & {
+    [[nodiscard]] auto GetSubtitleTracks() const noexcept -> const std::vector<SubtitleTrackInfo> & {
         return subtitleTracks;
     }
     /// Switch the routed subtitle stream, off with @p trackIndex < 0; the converter is the caller's, as is sourceMutex.
@@ -402,14 +402,14 @@ class cVaapiMediaSource final : public IMediaSource {
     // === STREAM INFO ===
     // ========================================================================
     /// Fill the track tables, pick the initial audio track and the timeline origin, and set what the getters serve.
-    auto PopulateStreamInfo() -> void;
+    auto FillStreamInfo() -> void;
 
     // ========================================================================
     // === AUDIO TRACKS ===
     // ========================================================================
     auto ApplyAudioTrack() -> void; ///< Copy the current track to audioStreamIndex, audioTimeBase, audioInfo
     /// Fill @p info from @p stream, with the extradata copied into @p storage.
-    static auto PopulateAudioInfo(const AVStream *stream, AudioStreamInfo &info, std::vector<uint8_t> &storage) -> void;
+    static auto FillAudioInfo(const AVStream *stream, AudioStreamInfo &info, std::vector<uint8_t> &storage) -> void;
 
     // ========================================================================
     // === SUBTITLE TRACKS ===
@@ -454,7 +454,7 @@ class cVaapiMediaSource final : public IMediaSource {
     AudioStreamInfo audioInfo;                        ///< Copy of audioTracks[currentAudioTrack].info
     int audioStreamIndex{-1};                         ///< formatCtx->streams index of the decoding audio stream
     AVRational audioTimeBase{.num = 1, .den = 90000}; ///< Audio stream time base
-    std::vector<AudioTrackDesc> audioTracks;          ///< GetAudioTracks() value
+    std::vector<AudioTrackInfo> audioTracks;          ///< GetAudioTracks() value
     int currentAudioTrack{-1};                        ///< Index into audioTracks of the decoding stream; -1 = none
 
     // ========================================================================
@@ -463,7 +463,7 @@ class cVaapiMediaSource final : public IMediaSource {
     int currentSubtitleTrack{-1};                        ///< Index into subtitleTracks of the routed stream; -1 = off
     int subtitleStreamIndex{-1};                         ///< formatCtx->streams index of the routed subtitle stream
     AVRational subtitleTimeBase{.num = 1, .den = 90000}; ///< Subtitle stream time base
-    std::vector<SubtitleTrackDesc> subtitleTracks;       ///< GetSubtitleTracks() value
+    std::vector<SubtitleTrackInfo> subtitleTracks;       ///< GetSubtitleTracks() value
 
     // ========================================================================
     // === TIMELINE ===
@@ -542,12 +542,12 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     // ========================================================================
     // Called by cVaapiControl on the VDR main thread.
     auto Backward() -> void; ///< Mirror of Forward(), as cDvbPlayer::Backward()
+    /// End a trick mode without the Exit re-anchor, for callers that reposition anyway (seek, playlist advance,
+    /// audio-track switch): its seek would only double their flush.
+    auto ExitTrickInPlace() -> void;
     /// One notch forward, as cDvbPlayer::Forward(): fast forward from play, slow motion from pause; an active backward
     /// mode winds down first.
     auto Forward() -> void;
-    /// End a trick mode without the Exit re-anchor, for callers that reposition anyway (seek, playlist advance,
-    /// audio-track switch): its seek would only double their flush.
-    auto LeaveTrickInPlace() -> void;
     /// Toggle pause, as cDvbPlayer::Pause(); a trick mode ends in pause. On a picture it stops the slideshow.
     auto Pause() -> void;
     /// Resume normal play from pause or a trick mode, as cDvbPlayer::Play(). On a picture it starts the slideshow.
@@ -896,7 +896,7 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     // ========================================================================
     /// Highest audio PTS submitted (90 kHz), for the lookahead throttle; NOPTS for video-only. Not the video's: in a TS
     /// it leads the audio by up to ~1.5 s, which would trip the throttle, starve the audio queue and stall the clock.
-    std::atomic<int64_t> latestAudioPts90k{AV_NOPTS_VALUE};
+    std::atomic<int64_t> latestAudioPts{AV_NOPTS_VALUE};
     /// Last seek or reverse-step target (ms), the position while GetSTC() is unset after a flush: a rapid follow-up
     /// seek must not count from 0. -1 = none.
     std::atomic<int> pendingSeekTargetMs{-1};
@@ -907,8 +907,8 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     // ========================================================================
     // === TRICK PLAY ===
     // ========================================================================
-    int64_t reverseShownPts90k{-1};  ///< Demux thread: PTS of the reverse keyframe submitted last (progress guard)
-    int64_t reverseTargetPts90k{-1}; ///< Demux thread: seek target of the next reverse step (90 kHz)
+    int64_t reverseShownPts{-1};  ///< Demux thread: PTS of the reverse keyframe submitted last (progress guard)
+    int64_t reverseTargetPts{-1}; ///< Demux thread: seek target of the next reverse step (90 kHz)
     /// Position (ms) at the trick keypress, for PerformTrickTransition() to re-anchor at: DeviceTrickSpeed() and
     /// DevicePlay() wipe the decoder's lastPts, so a later read could give 0. -1 = none.
     std::atomic<int> trickAnchorMs{-1};
@@ -946,17 +946,17 @@ class cVaapiControl final : public cControl {
     // ========================================================================
     // === REMOTE CONTROL SERVICE ===
     // ========================================================================
-    /// True once a finished playback outlived a main-loop pass: an open menu gets the keys, so ProcessKey() cannot end
-    /// it. Shows a failure on screen. VDR main thread.
-    [[nodiscard]] auto EndsBehindMenu() -> bool;
     /// This playback's MediaplayerServiceV1::session.
     [[nodiscard]] auto GetSession() const noexcept -> uint32_t { return session; }
-    /// Run a service command other than Status, Play and Stop as its replay key, but without the replay bar, as a menu
-    /// may hold the OSD. VDR main thread.
-    [[nodiscard]] auto RemoteCommand(MediaplayerCommand command, int value) -> MediaplayerFault;
+    /// True once a finished playback outlived a main-loop pass: an open menu gets the keys, so ProcessKey() cannot end
+    /// it. Shows a failure on screen. VDR main thread.
+    [[nodiscard]] auto HasEndedBehindMenu() -> bool;
     /// The service state, how it ended once it has, from snapshots that never wait for demux I/O. VDR main thread,
     /// cControl's lock held.
     [[nodiscard]] auto ReportState() const -> MediaplayerServiceV1;
+    /// Run a service command other than Status, Play and Stop as its replay key, but without the replay bar, as a menu
+    /// may hold the OSD. VDR main thread.
+    [[nodiscard]] auto RunRemoteCommand(MediaplayerCommand command, int value) -> MediaplayerFault;
     auto SetEnd(MediaplayerEnd reason) noexcept -> void { end = reason; } ///< Who ends it, where the player cannot know
 
     // ========================================================================
@@ -970,7 +970,7 @@ class cVaapiControl final : public cControl {
 
   private:
     /// Hands one typed pointer to cControl and to @c player, so cControl::player needs no downcast.
-    cVaapiControl(const char *returnTo, uint32_t number, cVaapiPlayer *typedPlayer);
+    cVaapiControl(const char *returnPluginArg, uint32_t sessionArg, cVaapiPlayer *playerArg);
 
     // ========================================================================
     // === REMOTE CONTROL SERVICE ===
@@ -1016,12 +1016,12 @@ class cVaapiControl final : public cControl {
     // ========================================================================
     uint32_t announcedSerial{0};                ///< Entry serial of announcedTitle
     std::string announcedTitle;                 ///< Title last sent with MsgReplaying()
-    cTimeMs barTimeout;                         ///< Auto-hide deadline
+    cTimeMs barHideTimer;                       ///< Auto-hide deadline
+    cTimeMs barRefreshTimer;                    ///< Rate limit for RefreshReplayBar()
     bool barVisible{false};                     ///< The replay bar is on screen
     cSkinDisplayReplay *displayReplay{nullptr}; ///< Owned while barVisible
     MediaplayerEnd end{MediaplayerEnd::None};   ///< SetEnd() value; None = the player knows
-    bool endSeen{false};                        ///< EndsBehindMenu() found the playback finished once
-    cTimeMs lastBarRefresh;                     ///< Rate limit for RefreshReplayBar()
+    bool endSeen{false};                        ///< HasEndedBehindMenu() found the playback finished once
     const char *returnPlugin{nullptr};          ///< Name() of the plugin ReturnToCaller() opens; nullptr = browser
     const uint32_t session;                     ///< This playback's MediaplayerServiceV1::session number
     std::unique_ptr<cVaapiPlayer> player;       ///< Sole owner; cControl::player is VDR's borrowed alias
@@ -1034,9 +1034,9 @@ class cVaapiControl final : public cControl {
 /// Directory browser: subdirectories, then playlists, then media files.
 class cVaapiFileBrowser final : public cOsdMenu {
   public:
-    /// @p startDir (--media-dir) is the media root and the fallback. Drops the bookmarks of deleted files, then opens
-    /// on the file played last (after a restart the latest bookmark) if the browser can list it.
-    explicit cVaapiFileBrowser(std::string startDir);
+    /// @p startFolder (`--media-dir`) is the media root and the fallback. Drops the bookmarks of deleted files, then
+    /// opens on the file played last (after a restart the latest bookmark) if the browser can list it.
+    explicit cVaapiFileBrowser(std::string startFolder);
     ~cVaapiFileBrowser() noexcept override = default; ///< cOsdMenu frees the items
     ///@{
     cVaapiFileBrowser(const cVaapiFileBrowser &) = delete; ///< VDR holds the menu by pointer: no copies, no moves
@@ -1058,19 +1058,19 @@ class cVaapiFileBrowser final : public cOsdMenu {
     // ========================================================================
     /// What a row stands for.
     enum class EntryKind : uint8_t {
-        Parent,    ///< The ".." row
-        Directory, ///< A subdirectory
-        Playlist,  ///< An .m3u or .m3u8 file
-        Video,     ///< A video file
-        Audio,     ///< An audio file
-        Picture    ///< A picture file
+        Parent,   ///< The ".." row
+        Folder,   ///< A subfolder
+        Playlist, ///< An .m3u or .m3u8 file
+        Video,    ///< A video file
+        Audio,    ///< An audio file
+        Picture   ///< A picture file
     };
 
     /// One row of the listing.
     struct BrowserEntry {
         EntryKind kind;         ///< What the row stands for
         std::string name;       ///< File name without the path
-        std::uintmax_t size{0}; ///< File size in bytes; 0 for Parent and Directory
+        std::uintmax_t size{0}; ///< File size in bytes; 0 for Parent and Folder
     };
 
     // ========================================================================
@@ -1082,15 +1082,15 @@ class cVaapiFileBrowser final : public cOsdMenu {
     [[nodiscard]] auto ProcessBookmarkListKey(eKeys Key) -> eOSState;
 
     // ========================================================================
-    // === DIRECTORY LISTING ===
+    // === FOLDER LISTING ===
     // ========================================================================
     /// Absolute path of @p entry; for ".." the parent directory.
     [[nodiscard]] auto BuildFullPath(const BrowserEntry &entry) const -> std::string;
+    auto LoadFolder(const std::string &dir) -> void; ///< LoadFolderAt() without a focus
     /// List @p dir, the cursor on the file @p focus if given. False, the shown listing unchanged, when @p focus has no
     /// row.
-    [[nodiscard]] auto ListDirectory(const std::string &dir, std::string_view focus) -> bool;
-    auto LoadDirectory(const std::string &dir) -> void; ///< ListDirectory() without a focus
-    /// Relist currentDir, the cursor on its row: after a delete the next entry, as in VDR's recordings menu.
+    [[nodiscard]] auto LoadFolderAt(const std::string &dir, std::string_view focus) -> bool;
+    /// Relist currentFolder, the cursor on its row: after a delete the next entry, as in VDR's recordings menu.
     auto ReloadKeepingRow() -> void;
 
     // ========================================================================
@@ -1108,8 +1108,8 @@ class cVaapiFileBrowser final : public cOsdMenu {
     // ========================================================================
     // === DELETE ===
     // ========================================================================
-    /// Confirm, then unlink the entry under the cursor, or hand a folder to a background thread. Works on currentDir as
-    /// pinned before the prompt; crosses no mount, follows no link.
+    /// Confirm, then unlink the entry under the cursor, or hand a folder to a background thread. Works on currentFolder
+    /// as pinned before the prompt; crosses no mount, follows no link.
     auto DeleteSelected() -> void;
     /// Entry under the cursor if it may be deleted, else nullptr: inside mediaRoot, never "..", no folder while
     /// mediaRoot is "/", nothing while a folder delete runs.
@@ -1121,10 +1121,10 @@ class cVaapiFileBrowser final : public cOsdMenu {
     // === STATE ===
     // ========================================================================
     std::vector<MediaBookmark> bookmarks; ///< Snapshot from the open and after each delete
-    std::string currentDir;               ///< Directory being listed
+    std::string currentFolder;            ///< Directory being listed
     std::vector<BrowserEntry> entries;    ///< Rows, indexed as the menu items
     int helpKeys{-1};                     ///< Buttons on screen: bit 0 Delete, bit 1 Bookmarks (-1 = none yet)
-    std::string mediaRoot;                ///< Canonical --media-dir (empty if unresolvable); Delete stays inside it
+    std::string mediaRoot;                ///< Canonical `--media-dir` (empty if unresolvable); Delete stays inside it
     int statusResumeMs{0};                ///< Position in the status line; 0 = none
 };
 

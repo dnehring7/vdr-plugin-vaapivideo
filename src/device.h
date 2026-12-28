@@ -34,13 +34,14 @@ class cHyperionClient;
 class cStatus;
 class cVaapiDecoder;
 class cVaapiDisplay;
+class cVaapiPip;
 class cVaapiSpuDecoder;
 struct AudioStreamInfo;
 struct StillImage;
 struct VideoStreamInfo;
 
 // ============================================================================
-// === STRUCTURES ===
+// === TYPES ===
 // ============================================================================
 
 /// VAAPI hardware context shared with the decoder and display subsystems.
@@ -73,7 +74,7 @@ struct DisplayModeMatch {
 
 /// Snapshot of the mode-switching policy, one per evaluation, so none sees a half-applied setup change.
 struct DisplayModePolicy {
-    uint32_t defaultHeight{};         ///< Height of the fallback mode, the --resolution one
+    uint32_t defaultHeight{};         ///< Height of the fallback mode, the `--resolution` one
     uint32_t defaultRefreshMilliHz{}; ///< Refresh of the fallback mode
     uint32_t defaultWidth{};          ///< Width of the fallback mode
     bool matchRefresh{};              ///< Track the source frame rate
@@ -135,15 +136,15 @@ struct StreamModeRequest {
 // ============================================================================
 
 /// Enumerates the system's DRM devices, to pick a primary node when no device path is configured. Range-for iterable.
-class DrmDevices {
+class cDrmDevices {
   public:
-    DrmDevices() = default; ///< Empty until Enumerate()
-    ~DrmDevices() noexcept; ///< Frees the libdrm device list
+    cDrmDevices() = default; ///< Empty until Enumerate()
+    ~cDrmDevices() noexcept; ///< Frees the libdrm device list
     ///@{
-    DrmDevices(const DrmDevices &) = delete; ///< Owns the libdrm device list: no copies, no moves
-    DrmDevices(DrmDevices &&) noexcept = delete;
-    auto operator=(const DrmDevices &) -> DrmDevices & = delete;
-    auto operator=(DrmDevices &&) noexcept -> DrmDevices & = delete;
+    cDrmDevices(const cDrmDevices &) = delete; ///< Owns the libdrm device list: no copies, no moves
+    cDrmDevices(cDrmDevices &&) noexcept = delete;
+    auto operator=(const cDrmDevices &) -> cDrmDevices & = delete;
+    auto operator=(cDrmDevices &&) noexcept -> cDrmDevices & = delete;
     ///@}
 
     // ========================================================================
@@ -165,7 +166,7 @@ class DrmDevices {
 // === VAAPI DEVICE ===
 // ============================================================================
 
-/// Primary VDR output device: demuxes PES, decodes via VAAPI, and renders over DRM/KMS. With --detached the hardware
+/// Primary VDR output device: demuxes PES, decodes via VAAPI, and renders over DRM/KMS. With `--detached` the hardware
 /// stays closed until the first primary promotion or Attach().
 class cVaapiDevice : public cDevice {
   public:
@@ -189,14 +190,14 @@ class cVaapiDevice : public cDevice {
     auto Detach() -> bool;
     /// Latch the device arguments and attach the hardware now, or with @p deferred at the first primary promotion or
     /// ATTA.
-    [[nodiscard]] auto Initialize(std::string_view drmDevicePath, std::string_view audioDevicePath,
+    [[nodiscard]] auto Initialize(std::string_view drmPathArg, std::string_view audioDeviceArg,
                                   std::string_view connectorNameFilter = {}, bool deferred = false) -> bool;
     /// True once the hardware is attached: the acquire that makes the decoder, display and audio pointers safe to read.
     /// Not Ready(), VDR's startup poll.
     [[nodiscard]] auto IsHardwareReady() const noexcept -> bool {
-        return initState.load(std::memory_order_acquire) == 2;
+        return attachState.load(std::memory_order_acquire) == 2;
     }
-    /// VDR startup has finished: from now on a primary promotion attaches a --detached device, which setup.conf's own
+    /// VDR startup has finished: from now on a primary promotion attaches a `--detached` device, which setup.conf's own
     /// promotion during bring-up must not.
     auto MarkStartupComplete() noexcept -> void;
     auto SetPrimary(bool On) -> void { MakePrimaryDevice(On); } ///< Public accessor for protected MakePrimaryDevice()
@@ -207,6 +208,8 @@ class cVaapiDevice : public cDevice {
     auto FindZapCache() -> void; ///< Fetch zapcache's splice service; called from Start()
     /// The FirstPicture service value; 0 while no live picture can come (detached or not primary).
     [[nodiscard]] auto GetFirstPicture() const noexcept -> uint64_t;
+    /// The picture-in-picture window; while detached it opens nothing.
+    [[nodiscard]] auto GetPip() const noexcept -> cVaapiPip & { return *pip; }
 
     // ========================================================================
     // === ZOOM AND VIDEO FILTERS ===
@@ -231,7 +234,7 @@ class cVaapiDevice : public cDevice {
         -> PassthroughMode; ///< Off <-> the last other mode (Auto if the session started Off)
 
     // ========================================================================
-    // === DISPLAY MODE SWITCHING ===
+    // === DISPLAY MODE ===
     // ========================================================================
     // All entry points at most stage a request for the display thread; the decode, player and main threads call them.
     /// Playback stopped: arm a deadline that hands a non-default mode back. Deferred because VDR emits pmNone right
@@ -245,7 +248,7 @@ class cVaapiDevice : public cDevice {
     /// Run @p request through the policy and stage the winning mode if it differs. @p immediate skips the stability
     /// gate, as the mediaplayer's container gives the authoritative rate.
     auto EvaluateDisplayMode(const StreamModeRequest &request, PlaybackSource source, bool immediate) -> void;
-    /// Refresh rate programmed on the CRTC; the --resolution rate while the display is unavailable.
+    /// Refresh rate programmed on the CRTC; the `--resolution` rate while the display is unavailable.
     [[nodiscard]] auto GetActiveRefreshMilliHz() const noexcept -> uint32_t;
     /// Which playback path is feeding the device right now.
     [[nodiscard]] auto GetPlaybackSource() const noexcept -> PlaybackSource;
@@ -356,14 +359,14 @@ class cVaapiDevice : public cDevice {
     [[nodiscard]] auto DrainDevice()
         -> bool override; ///< EOS, via cDevice::Drain(): true once all buffered A/V has played out; never blocks
 #endif
-    /// On promotion: run a --detached device's deferred attach, then register (or reattach) the OSD provider.
+    /// On promotion: run a `--detached` device's deferred attach, then register (or reattach) the OSD provider.
     auto MakePrimaryDevice(bool On) -> void override;
     [[nodiscard]] auto PlayAudio(const uchar *Data, int Length, uchar Id)
         -> int override; ///< Demux one audio PES packet and enqueue it; 0 = not taken
     [[nodiscard]] auto PlayVideo(const uchar *Data, int Length)
         -> int override; ///< Demux one video PES packet and enqueue it; 0 = not taken
     /// VDR's startup poll (WaitForAllDevicesReady(), 30 s cap). False only while an attach is in progress, so a
-    /// --detached device does not pin startup.
+    /// `--detached` device does not pin startup.
     [[nodiscard]] auto Ready() -> bool override;
     /// Track-change hook, after currentAudioTrack is assigned. Reached only while no cPlayer is attached; live and
     /// replay both attach one.
@@ -379,7 +382,7 @@ class cVaapiDevice : public cDevice {
 
   private:
     // ========================================================================
-    // === DISPLAY MODE SWITCHING ===
+    // === DISPLAY MODE ===
     // ========================================================================
     // The caller holds displayModeMutex.
     /// Run the matcher and stage the winner; of the gates, this applies only the rate limit.
@@ -406,7 +409,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === HARDWARE ===
     // ========================================================================
-    /// Open the hardware and start the subsystems. The initState CAS rejects a double attach.
+    /// Open the hardware and start the subsystems. The attachState CAS rejects a double attach.
     [[nodiscard]] auto AttachHardware() -> bool;
     auto CloseHardware() -> void;     ///< Close VAAPI device reference and DRM file descriptor
     auto DestroySubsystems() -> void; ///< Shut down the subsystems in dependency order
@@ -443,7 +446,7 @@ class cVaapiDevice : public cDevice {
     [[nodiscard]] auto UnwrapPesPts(int64_t pts) noexcept -> int64_t;
 
     // ========================================================================
-    // === PLAYBACK ===
+    // === PLAYBACK CONTROL ===
     // ========================================================================
     /// Drop everything queued and the codec state, keep the hardware. Clear() without its log line, which would come
     /// once per channel change and bury the unexpected callers.
@@ -515,9 +518,9 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === LIFECYCLE ===
     // ========================================================================
+    std::atomic<int> attachState{0}; ///< 0=detached, 1=attach or detach in progress, 2=ready
     /// From a hardware-releasing SetPlayMode(pmExtern) to the next SetPlayMode(), which then re-attaches.
     std::atomic<bool> externActive{false};
-    std::atomic<int> initState{0};            ///< 0=detached, 1=attach or detach in progress, 2=ready
     std::atomic<bool> startupComplete{false}; ///< Set by MarkStartupComplete()
 
     // ========================================================================
@@ -535,7 +538,7 @@ class cVaapiDevice : public cDevice {
     std::atomic<PassthroughMode> passthroughResumeMode{PassthroughMode::Auto};
 
     // ========================================================================
-    // === DISPLAY MODE SWITCHING ===
+    // === DISPLAY MODE ===
     // ========================================================================
     // The plain members are guarded by displayModeMutex.
     drmModeModeInfo activeMode{}; ///< Mode selected at attach, for the display's first modeset; attaching thread only
@@ -581,10 +584,10 @@ class cVaapiDevice : public cDevice {
     std::string connectorName; ///< Selected connector: -c or auto-latched; empty = auto
     /// connectorName came from -c and is sticky; DetachHardware() clears an auto-latched one.
     bool connectorUserSupplied{false};
-    uint32_t crtcId{};    ///< DRM CRTC ID
-    int drmFd{-1};        ///< DRM primary node fd
-    std::string drmPath;  ///< DRM primary device path
-    VaapiContext vaapi{}; ///< Shared VAAPI context
+    uint32_t crtcId{};           ///< DRM CRTC ID
+    int drmFd{-1};               ///< DRM primary node fd
+    std::string drmPath;         ///< DRM primary device path
+    VaapiContext vaapiContext{}; ///< Shared VAAPI context
 
     // ========================================================================
     // === AUDIO CODEC DETECTION ===
@@ -625,7 +628,7 @@ class cVaapiDevice : public cDevice {
     std::atomic<int64_t> pesPtsReference{AV_NOPTS_VALUE};
 
     // ========================================================================
-    // === PLAYBACK ===
+    // === PLAYBACK CONTROL ===
     // ========================================================================
     std::atomic<int> audioVolume{255};       ///< Last SetVolumeDevice() value; survives DETA for the next renderer
     std::atomic<unsigned> clearsSinceLog{0}; ///< Clear()s coalesced since the last burst log
@@ -670,7 +673,7 @@ class cVaapiDevice : public cDevice {
     std::atomic<bool> radioSplashActive{false};  ///< A refreshable radio (no-video) splash is on screen
     std::atomic<uint32_t> radioSplashEventId{0}; ///< EPG id last queued into the radio splash; top values = empty/dirty
     std::atomic<uint64_t> radioSplashGen{0};     ///< Mode generation the radio splash was last painted for
-    cTimeMs radioSplashPoll;                     ///< Next EPG re-check; touched only on the decoder tick thread
+    cTimeMs radioSplashTimer;                    ///< Next EPG re-check; touched only on the decoder tick thread
 
     // ========================================================================
     // === STREAM-START TRACE ===
@@ -680,7 +683,7 @@ class cVaapiDevice : public cDevice {
     std::atomic<uint32_t> traceVideoPesCount{0};
 
     // ========================================================================
-    // === OSD SIZE ===
+    // === OSD ===
     // ========================================================================
     int osdHeight{}; ///< Cached display height (px)
     /// Mode generation of the cached size; a mismatch invalidates it for VDR's 1 Hz UpdateOsdSize() poll.
@@ -696,11 +699,13 @@ class cVaapiDevice : public cDevice {
     std::unique_ptr<cVaapiDisplay> display;          ///< DRM page-flip display manager
     /// Ambient-light sender; reads the display, so DestroySubsystems() stops it first.
     std::unique_ptr<cHyperionClient> hyperion;
+    /// Created in the ctor, as menu and SVDRP reach it at any time; DestroySubsystems() detaches it first.
+    std::unique_ptr<cVaapiPip> pip;
     /// DVD subpicture decoder; draws through the OSD provider. Created in the ctor, so players on any thread share one
     /// instance without a creation race.
     std::unique_ptr<cVaapiSpuDecoder> spuDecoder;
-    /// Attaches VDR's transfer player at the channel switch, not on the next main-loop pass (cVaapiSwitchAttacher).
-    std::unique_ptr<cStatus> switchAttacher;
+    /// Attaches VDR's transfer player at the channel switch and keeps `pip` tuned (cVaapiStatusListener).
+    std::unique_ptr<cStatus> statusListener;
 };
 
 #endif // VDR_VAAPIVIDEO_DEVICE_H

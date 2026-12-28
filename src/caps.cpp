@@ -56,12 +56,12 @@ extern "C" {
 namespace {
 
 /// RAII guard for the probe's VADisplay and render fd.
-class ProbeVaDisplay {
+class cProbeVaDisplay {
   public:
     /// Takes over @p vaDisplay and its render node @p renderFd.
-    ProbeVaDisplay(VADisplay vaDisplay, int renderFd) noexcept : display{vaDisplay}, fd{renderFd} {}
+    cProbeVaDisplay(VADisplay vaDisplay, int renderFd) noexcept : display{vaDisplay}, fd{renderFd} {}
     /// vaTerminate() before close(), as the display still uses the fd.
-    ~ProbeVaDisplay() noexcept {
+    ~cProbeVaDisplay() noexcept {
         if (display) {
             vaTerminate(display);
         }
@@ -71,10 +71,10 @@ class ProbeVaDisplay {
     }
     /// Sole owner of the display and its fd: no copies, no moves.
     ///@{
-    ProbeVaDisplay(const ProbeVaDisplay &) = delete;
-    ProbeVaDisplay(ProbeVaDisplay &&) = delete;
-    auto operator=(const ProbeVaDisplay &) -> ProbeVaDisplay & = delete;
-    auto operator=(ProbeVaDisplay &&) -> ProbeVaDisplay & = delete;
+    cProbeVaDisplay(const cProbeVaDisplay &) = delete;
+    cProbeVaDisplay(cProbeVaDisplay &&) = delete;
+    auto operator=(const cProbeVaDisplay &) -> cProbeVaDisplay & = delete;
+    auto operator=(cProbeVaDisplay &&) -> cProbeVaDisplay & = delete;
     ///@}
 
   private:
@@ -141,7 +141,6 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
 
     // Owns the fd until vaInitialize() has succeeded.
     struct FdGuard {
-        int fd;
         explicit FdGuard(int f) noexcept : fd{f} {}
         ~FdGuard() noexcept {
             if (fd >= 0) {
@@ -157,6 +156,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
             fd = -1;
             return r;
         }
+
+        int fd;
     };
     FdGuard fdGuard{renderFd};
 
@@ -181,8 +182,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
 #pragma GCC diagnostic pop
 #endif
 
-    // From here ProbeVaDisplay owns the fd.
-    const ProbeVaDisplay vaRaii{vaDisplay, fdGuard.Release()};
+    // From here cProbeVaDisplay owns the fd.
+    const cProbeVaDisplay vaProbe{vaDisplay, fdGuard.Release()};
 
     if (const char *vendorString = vaQueryVendorString(vaDisplay); vendorString != nullptr) {
         caps.vendorName = vendorString;
@@ -398,6 +399,21 @@ auto DisplayCaps::CanDriveHdrPlane() const noexcept -> bool {
            CanDriveDeepPlane() && planeEncodingBt2020;
 }
 
+auto DisplayCaps::HasHdrKind(StreamHdrKind kind) const noexcept -> bool {
+    if (!CanDriveHdrPlane()) {
+        return false;
+    }
+    switch (kind) {
+        case StreamHdrKind::Sdr:
+            return true;
+        case StreamHdrKind::Hdr10:
+            return sinkHdr10Pq && (sinkBt2020Rgb || sinkBt2020Ycc);
+        case StreamHdrKind::Hlg:
+            return sinkHlg && (sinkBt2020Rgb || sinkBt2020Ycc);
+    }
+    return false;
+}
+
 namespace {
 
 // CTA-861-G sec.7.5.13 HDR Static Metadata Data Block (extended tag 0x06), payload[1] = supported EOTFs, and sec.7.5.6
@@ -530,24 +546,29 @@ auto DisplayCaps::SelectDeepLink(uint32_t modeClockKhz) const noexcept -> DeepLi
     return DeepLink::None;
 }
 
-auto DisplayCaps::SupportsHdrKind(StreamHdrKind kind) const noexcept -> bool {
-    if (!CanDriveHdrPlane()) {
-        return false;
-    }
-    switch (kind) {
-        case StreamHdrKind::Sdr:
-            return true;
-        case StreamHdrKind::Hdr10:
-            return sinkHdr10Pq && (sinkBt2020Rgb || sinkBt2020Ycc);
-        case StreamHdrKind::Hlg:
-            return sinkHlg && (sinkBt2020Rgb || sinkBt2020Ycc);
-    }
-    return false;
-}
-
 // ============================================================================
 // === AUDIO SINK CAPABILITIES ===
 // ============================================================================
+
+auto AudioSinkCaps::CanDecode(AVCodecID codec) const noexcept -> bool {
+    switch (codec) {
+        case AV_CODEC_ID_AC3:
+            return ac3;
+        case AV_CODEC_ID_EAC3:
+            return eac3;
+        case AV_CODEC_ID_DTS:
+            return dts || dtshd; // a DTS-HD sink takes the core too
+        case AV_CODEC_ID_TRUEHD:
+            return truehd;
+        case AV_CODEC_ID_AC4:
+            return ac4;
+        case AV_CODEC_ID_MPEGH_3D_AUDIO:
+            return mpegh;
+        // AV_CODEC_ID_AAC and AV_CODEC_ID_AAC_LATM land here on purpose: both stay on the PCM path.
+        default:
+            return false;
+    }
+}
 
 auto FormatSpeakers(uint8_t allocation) noexcept -> std::string {
     // Bit order of the CEA-861 Speaker Allocation mask.
@@ -710,28 +731,8 @@ auto ParseEldSinkCaps(std::span<const uint8_t> eld) noexcept -> std::optional<Au
 
     // Several LPCM SADs (typically one per channel count) repeat their rates.
     std::ranges::sort(caps.pcmRates);
-    const auto dup = std::ranges::unique(caps.pcmRates);
-    caps.pcmRates.erase(dup.begin(), dup.end());
+    const auto duplicates = std::ranges::unique(caps.pcmRates);
+    caps.pcmRates.erase(duplicates.begin(), duplicates.end());
 
     return caps;
-}
-
-auto AudioSinkCaps::Supports(AVCodecID codec) const noexcept -> bool {
-    switch (codec) {
-        case AV_CODEC_ID_AC3:
-            return ac3;
-        case AV_CODEC_ID_EAC3:
-            return eac3;
-        case AV_CODEC_ID_DTS:
-            return dts || dtshd; // a DTS-HD sink takes the core too
-        case AV_CODEC_ID_TRUEHD:
-            return truehd;
-        case AV_CODEC_ID_AC4:
-            return ac4;
-        case AV_CODEC_ID_MPEGH_3D_AUDIO:
-            return mpegh;
-        // AV_CODEC_ID_AAC and AV_CODEC_ID_AAC_LATM land here on purpose: both stay on the PCM path.
-        default:
-            return false;
-    }
 }
