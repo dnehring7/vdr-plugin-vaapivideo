@@ -2682,8 +2682,8 @@ auto cVaapiPlayer::AdvancePlaylist(int step) -> void {
     ExitTrickInPlace(); // the next entry starts at normal speed
     lastStepDirection = step < 0 ? -1 : +1;
     const size_t index = currentIndex.load(std::memory_order_acquire);
-    // Left, so a stale position must not resume it when it is played alone.
-    if (index < playlist.size()) {
+    // Left, so a stale position must not resume it when it is played alone. One that broke off keeps its bookmark.
+    if (!entryFailed && index < playlist.size()) {
         const std::string left = NormalizeBookmarkUri(playlist.at(index).uri);
         DropBookmarks([&left](const MediaBookmark &bookmark) -> bool { return bookmark.uri == left; });
     }
@@ -4043,9 +4043,13 @@ auto cVaapiControl::Hide() -> void { HideReplayBar(); }
     //   Green / Yellow  seek -/+ 60 s
     //   Blue            video: cycle the zoom
     //   Prev  / Next    see HandleJumpKey(); the play state stays, unlike in menu.c
+    //   7     / 9       as Prev / Next, for remotes without them (menu.c: kMarkJumpBack/kMarkJumpForward)
     //   Back / Stop     leave
     if (!player) {
         return osEnd;
+    }
+    if (const int plain = Key & ~k_Repeat; plain == k7 || plain == k9) {
+        Key = static_cast<eKeys>((plain == k7 ? kPrev : kNext) | (Key & k_Repeat));
     }
     if (player->IsFinished()) {
         ReportFailure();

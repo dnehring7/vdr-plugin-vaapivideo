@@ -580,7 +580,7 @@ raw stream has no timestamps and plays at the frame rate its headers declare, el
 `Prev` in the first 3 s of an entry goes to the previous one. `Next` lands a second before the end,
 so the file plays out into the next entry; on a live stream or a song it skips there at once. Rapid
 seek presses add up (`Right` three times = +30 s), also after a jump (`Prev`, `Right` = 0:10). A
-seek is exact, not bound to keyframes.
+seek is exact, not bound to keyframes. `7` and `9` work as `Prev` and `Next`, also for pictures.
 
 ### Trick play
 
@@ -665,7 +665,7 @@ The player keeps resume bookmarks for the five most recently stopped files in `s
 
 - Starting such a file again, from the browser or SVDRP `PLAY`, resumes at its saved position.
 - A file played to the end or skipped gives up its bookmark, so the slots go to files with something
-  left to watch, and an album usually takes one.
+  left to watch, and an album usually takes one. A file that breaks off keeps it.
 - A playlist or a folder resumes in the most recently stopped of its entries.
 - A song played on its own starts over, unless it lasts 20 minutes or more (an audiobook, a long
   mix).
