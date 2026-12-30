@@ -110,6 +110,12 @@ msgstr "Koko (% näytöstä)"
 msgid "Position"
 msgstr "Kohta"
 
+msgid "Margin (% of the screen)"
+msgstr "Reunus (% näytöstä)"
+
+msgid "Opacity (%)"
+msgstr "Peittävyys (%)"
+
 msgid "Ambient light"
 msgstr "Tunnelmavalaistus"
 

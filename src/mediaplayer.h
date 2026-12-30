@@ -1048,8 +1048,9 @@ class cVaapiFileBrowser final : public cOsdMenu {
     // ========================================================================
     // === cOsdMenu OVERRIDES ===
     // ========================================================================
-    /// kOk enters a folder or starts playback (an audio file or picture with the folder's others of its kind), kYellow
-    /// deletes the entry, kBlue lists the bookmarks, kBack goes up one level, kStop leaves the browser.
+    /// kOk enters a folder or starts playback (an audio file or picture with the folder's others of its kind), kGreen
+    /// starts it from the beginning, kYellow deletes the entry, kBlue lists the bookmarks, kBack goes up one level,
+    /// kStop leaves the browser.
     [[nodiscard]] auto ProcessKey(eKeys Key) -> eOSState override;
 
   private:
@@ -1096,10 +1097,16 @@ class cVaapiFileBrowser final : public cOsdMenu {
     // ========================================================================
     // === SELECTION ===
     // ========================================================================
+    /// True on a row that kGreen starts from the beginning, as in VDR's recordings menu: a playlist, video or audio
+    /// file.
+    [[nodiscard]] auto CanRewindSelected() const -> bool;
     [[nodiscard]] auto GetSelectedEntry() const -> const BrowserEntry *; ///< Entry under the cursor; nullptr if empty
     /// Saved position of the video or audio file under the cursor in ms; 0 when it has none.
     [[nodiscard]] auto GetSelectedResumeMs() const -> int;
-    /// Offer the Delete button only on a deletable row and show the saved position of the file in the status line.
+    /// Play the file under the cursor from PlaybackRequest::startPositionMs; osEnd once started, else the cause on the
+    /// OSD.
+    [[nodiscard]] auto PlaySelected(int startPositionMs) -> eOSState;
+    /// Offer each button only on a row it works on and show the saved position of the file in the status line.
     auto RefreshRowHints() -> void;
     /// List the folder of the local file @p uri, the cursor on it. False, the listing unchanged, when it is unreachable
     /// or has no row.
@@ -1123,7 +1130,7 @@ class cVaapiFileBrowser final : public cOsdMenu {
     std::vector<MediaBookmark> bookmarks; ///< Snapshot from the open and after each delete
     std::string currentFolder;            ///< Directory being listed
     std::vector<BrowserEntry> entries;    ///< Rows, indexed as the menu items
-    int helpKeys{-1};                     ///< Buttons on screen: bit 0 Delete, bit 1 Bookmarks (-1 = none yet)
+    int helpKeys{-1};                     ///< Buttons on screen: bit 0 Delete, 1 Bookmarks, 2 Rewind (-1 = none yet)
     std::string mediaRoot;                ///< Canonical `--media-dir` (empty if unresolvable); Delete stays inside it
     int statusResumeMs{0};                ///< Position in the status line; 0 = none
 };

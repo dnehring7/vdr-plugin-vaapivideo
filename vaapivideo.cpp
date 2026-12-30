@@ -131,6 +131,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
           editPassthroughMode(static_cast<int>(vaapiConfig.passthroughMode.load(std::memory_order_relaxed))),
           editPcmChannelMode(static_cast<int>(vaapiConfig.pcmChannelMode.load(std::memory_order_relaxed))),
           editPcmLatency(vaapiConfig.pcmLatency.load(std::memory_order_relaxed)),
+          editPipMargin(vaapiConfig.pipMargin.load(std::memory_order_relaxed)),
+          editPipOpacity(vaapiConfig.pipOpacity.load(std::memory_order_relaxed)),
           editPipPosition(static_cast<int>(vaapiConfig.pipPosition.load(std::memory_order_relaxed))),
           editPipSize(vaapiConfig.pipSize.load(std::memory_order_relaxed)),
           editQuickAction(static_cast<int>(vaapiConfig.quickAction.load(std::memory_order_relaxed))),
@@ -284,12 +286,16 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         }
 
         // --- Picture in picture ---
-        // An open window takes a new size with its next picture.
+        // An open window takes a new size, margin or opacity with its next picture.
         vaapiConfig.pipSize.store(editPipSize, std::memory_order_relaxed);
         const PipPosition prevPipPosition =
             vaapiConfig.pipPosition.exchange(static_cast<PipPosition>(editPipPosition), std::memory_order_relaxed);
+        vaapiConfig.pipMargin.store(editPipMargin, std::memory_order_relaxed);
+        vaapiConfig.pipOpacity.store(editPipOpacity, std::memory_order_relaxed);
         SetupStore("PipSize", editPipSize);
         SetupStore("PipPosition", editPipPosition);
+        SetupStore("PipMargin", editPipMargin);
+        SetupStore("PipOpacity", editPipOpacity);
 
         // --- Ambient light ---
         // The client picks both up within a second, reconnecting for a new server; an emptied field means the default.
@@ -424,6 +430,9 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         addHeader(tr("Picture in picture"));
         Add(new cMenuEditIntItem(tr("Size (% of the screen)"), &editPipSize, CONFIG_PIP_SIZE_MIN, CONFIG_PIP_SIZE_MAX));
         Add(new cMenuEditStraItem(tr("Position"), &editPipPosition, kPipPositionCount, pipPositionLabels.data()));
+        Add(new cMenuEditIntItem(tr("Margin (% of the screen)"), &editPipMargin, CONFIG_PIP_MARGIN_MIN,
+                                 CONFIG_PIP_MARGIN_MAX));
+        Add(new cMenuEditIntItem(tr("Opacity (%)"), &editPipOpacity, CONFIG_PIP_OPACITY_MIN, CONFIG_PIP_OPACITY_MAX));
 
         // --- Ambient light ---
         addHeader(tr("Ambient light"));
@@ -584,6 +593,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     int editPassthroughMode;
     int editPcmChannelMode;
     int editPcmLatency;
+    int editPipMargin;
+    int editPipOpacity;
     int editPipPosition;
     int editPipSize;
     int editQuickAction;
@@ -687,15 +698,6 @@ auto RunZoomAction(cVaapiDevice *device) -> void {
     }
     (void)device->CycleZoom();
     Skins.QueueMessage(mtInfo, cVaapiDevice::ZoomStatusLabel().c_str());
-}
-
-/// Flash the outcome of a picture-in-picture call: the window's channel, or why nothing happened.
-auto ShowPipResult(const cVaapiDevice *device, PipResult result) -> void {
-    if (result == PipResult::Ok) {
-        Skins.QueueMessage(mtInfo, PipStatusLabel(device).c_str());
-    } else {
-        Skins.QueueMessage(mtWarning, tr(PipResultText(result)));
-    }
 }
 
 // ============================================================================
@@ -942,9 +944,9 @@ class cVaapiPipMenu : public cOsdMenu {
         const eOSState state = cOsdMenu::ProcessKey(key);
         if (state == osUnknown && (key & ~k_Repeat) == kOk) {
             const PipResult result = device != nullptr ? RunLine() : PipResult::NoDevice;
-            // A moved window speaks for itself, and VDR drops a key pressed during a message.
-            if (result != PipResult::Ok || Current() != kCornerLine) {
-                ShowPipResult(device, result);
+            // Success shows in the window itself, and VDR drops a key pressed during a message: only report failures.
+            if (result != PipResult::Ok) {
+                Skins.QueueMessage(mtWarning, tr(PipResultText(result)));
             }
             return osEnd;
         }
@@ -952,8 +954,6 @@ class cVaapiPipMenu : public cOsdMenu {
     }
 
   private:
-    static constexpr int kCornerLine = 4; ///< "Next corner"
-
     /// Run the current line.
     [[nodiscard]] auto RunLine() -> PipResult {
         cVaapiPip &pip = device->GetPip();
@@ -966,7 +966,7 @@ class cVaapiPipMenu : public cOsdMenu {
                 return pip.StepChannel(1);
             case 3:
                 return pip.StepChannel(-1);
-            case kCornerLine:
+            case 4:
                 return pip.CycleCorner();
             default:
                 return pip.Show();
@@ -1513,11 +1513,8 @@ auto cVaapiVideoPlugin::SVDRPCommand(const char *command, const char *option, in
         cVaapiPip &pip = device->GetPip();
         if (option != nullptr && *option != '\0') {
             const PipResult result = RunPipCommand(pip, option);
-            // On the OSD too, as for ZOOM, but a moved window speaks for itself.
-            if (result != PipResult::Ok || strcasecmp(option, "corner") != 0) {
-                ShowPipResult(device, result);
-            }
             if (result != PipResult::Ok) {
+                Skins.QueueMessage(mtWarning, tr(PipResultText(result)));
                 replyCode = 550;
                 return PipResultText(result);
             }

@@ -131,7 +131,6 @@ constexpr int DISPLAY_WARMUP_WINDOW_MS = 500;
 /// Surfaces of the canvas: on screen, waiting for its flip, being drawn, and one each for GRAB and Hyperion.
 constexpr int DISPLAY_PIP_CANVAS_SURFACES = 5;
 constexpr int64_t DISPLAY_PIP_DUE_TOLERANCE_MS = 4; ///< See AdvancePipLocked()
-constexpr uint32_t DISPLAY_PIP_MARGIN_PERCENT = 3;  ///< Of the screen's width, on all sides
 constexpr size_t DISPLAY_PIP_QUEUE_CAPACITY = 16;   ///< Bound while the display thread stands still (mode change)
 constexpr int DISPLAY_PIP_RETRY_MS = 1000;          ///< Not every frame, as a try may allocate the whole canvas
 
@@ -1186,6 +1185,7 @@ struct cVaapiDisplay::PipCanvas {
     auto operator=(PipCanvas &&) noexcept -> PipCanvas & = delete;
     ///@}
 
+    bool alphaSupported{};                                   ///< The VPP blends a layer with a global alpha
     std::unique_ptr<AVFrame, FreeAVFrame> black;             ///< Small surface for the bars around the main picture
     std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef; ///< Pool of the output surfaces
     VAConfigID vaConfig{VA_INVALID_ID};                      ///< VideoProc config of vaContext
@@ -1283,7 +1283,8 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
     }
 
     const AspectRatio pixelAspect = GetOutputPixelAspect();
-    const uint32_t marginX = width * DISPLAY_PIP_MARGIN_PERCENT / 100;
+    // Of the width on all sides, so that the distances look the same.
+    const uint32_t marginX = width * static_cast<uint32_t>(vaapiConfig.pipMargin.load(std::memory_order_relaxed)) / 100;
     const uint32_t marginY = marginX * pixelAspect.num / std::max(pixelAspect.den, 1U);
     const auto pipWidth = static_cast<uint32_t>(pipFrame->width);
     const auto pipHeight = static_cast<uint32_t>(pipFrame->height);
@@ -1343,8 +1344,21 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
          .src = rect(0, 0, pipWidth, pipHeight),
          .surface = surfaceOf(pipFrame)},
     }};
+    // HDR not as VAProcColorStandardBT2020: older iHD (Gen9) then draws all layers but the first black. It goes by the
+    // primaries alone, Mesa by the matrix, which must be the true one, as Mesa clips on its way through RGB.
     const VAProcColorStandardType standard =
-        pip->hdrKind == StreamHdrKind::Sdr ? VAProcColorStandardBT709 : VAProcColorStandardBT2020;
+        pip->hdrKind == StreamHdrKind::Sdr ? VAProcColorStandardBT709 : VAProcColorStandardExplicit;
+    VAProcColorProperties colors{}; // all but the range only count for Explicit
+    colors.color_range = VA_SOURCE_RANGE_REDUCED;
+    colors.colour_primaries = AVCOL_PRI_BT709;
+    colors.transfer_characteristics = AVCOL_TRC_BT709;
+    colors.matrix_coefficients = AVCOL_SPC_BT2020_NCL;
+    // The GPU blends it in the pass that draws the window anyway. Must outlive vaEndPicture().
+    const int opacity = vaapiConfig.pipOpacity.load(std::memory_order_relaxed);
+    VABlendState blendState{};
+    blendState.flags = VA_BLEND_GLOBAL_ALPHA;
+    blendState.global_alpha = static_cast<float>(opacity) / 100.0F;
+    const bool translucent = opacity < CONFIG_PIP_OPACITY_MAX && pipCanvas->alphaSupported;
 
     const cMutexLock vaLock(&vaDriverMutex);
     if (const int ret = av_hwframe_get_buffer(pipCanvas->framesRef.get(), blended->avFrame, 0); ret < 0) [[unlikely]] {
@@ -1363,8 +1377,11 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
             params.output_region = &layers.at(i).dst;
             params.surface_color_standard = standard;
             params.output_color_standard = standard;
-            params.input_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
-            params.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
+            params.input_color_properties = colors;
+            params.output_color_properties = colors;
+            if (translucent && i == layers.size() - 1) { // the window
+                params.blend_state = &blendState;
+            }
             status = vaCreateBuffer(va, pipCanvas->vaContext, VAProcPipelineParameterBufferType, sizeof(params), 1,
                                     &params, &buffers.at(i));
             if (status == VA_STATUS_SUCCESS) {
@@ -1477,11 +1494,20 @@ namespace {
         SuspendPip("VPP context", vaErrorStr(status));
         return nullptr;
     }
+    // Without it, as in Mesa before 26.2, the window stays opaque.
+    VAProcPipelineCaps caps{};
+    if (const VAStatus status = vaQueryVideoProcPipelineCaps(canvas->vaDisplay, canvas->vaContext, nullptr, 0, &caps);
+        status == VA_STATUS_SUCCESS) {
+        canvas->alphaSupported = (caps.blend_flags & VA_BLEND_GLOBAL_ALPHA) != 0;
+    } else {
+        dsyslog("vaapivideo/display: vaQueryVideoProcPipelineCaps failed: %s", vaErrorStr(status));
+    }
     if (const int ret = CreateBlackSurface(hwDeviceRef, swFormat, canvas->black); ret < 0) [[unlikely]] {
         SuspendPip("black surface", AvErr(ret).data());
         return nullptr;
     }
-    dsyslog("vaapivideo/display: PIP canvas ready -- %s %dx%d", av_get_pix_fmt_name(swFormat), width, height);
+    dsyslog("vaapivideo/display: PIP canvas ready -- %s %dx%d alpha=%s", av_get_pix_fmt_name(swFormat), width, height,
+            YesNo(canvas->alphaSupported));
     return canvas;
 }
 

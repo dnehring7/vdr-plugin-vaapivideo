@@ -110,6 +110,12 @@ msgstr "Grootte (% van het scherm)"
 msgid "Position"
 msgstr "Positie"
 
+msgid "Margin (% of the screen)"
+msgstr "Marge (% van het scherm)"
+
+msgid "Opacity (%)"
+msgstr "Dekking (%)"
+
 msgid "Ambient light"
 msgstr "Omgevingslicht"
 

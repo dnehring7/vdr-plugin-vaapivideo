@@ -110,6 +110,12 @@ msgstr "Taille (% de l'écran)"
 msgid "Position"
 msgstr "Position"
 
+msgid "Margin (% of the screen)"
+msgstr "Marge (% de l'écran)"
+
+msgid "Opacity (%)"
+msgstr "Opacité (%)"
+
 msgid "Ambient light"
 msgstr "Éclairage d'ambiance"
 

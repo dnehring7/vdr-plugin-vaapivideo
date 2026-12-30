@@ -8,7 +8,8 @@
  * operator can predict which codec/profile/bit-depth combinations hardware-decode on a given GPU.
  *
  * - VAAPI: decode profiles with the surface format each needs, VPP filters, deinterlacers, HDR tone mapping, and one
- *   VPP job each way between P010 and NV12, as an allocation alone does not prove the conversion.
+ *   VPP job each way between P010 and NV12, as an allocation alone does not prove the conversion. The picture in
+ *   picture is drawn and read back, as a driver can get it wrong without an error.
  * - DRM: driver, caps, planes and connectors. The EDID of each sink tells its HDR formats (Dolby Vision for information
  *   only, as VAAPI cannot decode it), VRR ranges, pixel formats, deep color and TMDS limits, from which the link format
  *   and depth of every mode follow. Root also gets the DisplayPort receiver's registers (DPCD) and, from debugfs, the
@@ -279,6 +280,19 @@ constexpr int PROBE_SURFACE_WIDTH = 64;
     return true;
 }
 
+/// Create a CPU image of the probe surfaces' size in layout @p fourcc.
+[[nodiscard]] auto CreateImageFourcc(VADisplay display, uint32_t fourcc, VAImage &image) -> bool {
+    std::vector<VAImageFormat> formats(static_cast<size_t>(std::max(vaMaxNumImageFormats(display), 0)));
+    int count = 0;
+    if (formats.empty() || vaQueryImageFormats(display, formats.data(), &count) != VA_STATUS_SUCCESS) {
+        return false;
+    }
+    formats.resize(static_cast<size_t>(std::max(count, 0)));
+    const auto format = std::ranges::find(formats, fourcc, &VAImageFormat::fourcc);
+    return format != formats.end() &&
+           vaCreateImage(display, &*format, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, &image) == VA_STATUS_SUCCESS;
+}
+
 /// Run one VPP job from @p input to @p output and wait for it.
 [[nodiscard]] auto ConvertSurface(VADisplay display, VAContextID context, VASurfaceID input, VASurfaceID output)
     -> VAStatus {
@@ -314,6 +328,48 @@ constexpr int PROBE_SURFACE_WIDTH = 64;
                            .flags = VA_SURFACE_ATTRIB_SETTABLE,
                            .value = {.type = VAGenericValueTypeInteger, .value = {.i = static_cast<int>(fourcc)}}};
     return vaCreateSurfaces(display, rtFormat, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, &surface, 1, &attrib, 1);
+}
+
+/// Fill an NV12 or P010 @p surface with a gray of 8-bit luma @p luma.
+[[nodiscard]] auto FillSurface(VADisplay display, VASurfaceID surface, uint32_t fourcc, uint8_t luma) -> bool {
+    VAImage image{};
+    if (!CreateImageFourcc(display, fourcc, image)) {
+        return false;
+    }
+    void *mapped = nullptr;
+    bool filled = vaMapBuffer(display, image.buf, &mapped) == VA_STATUS_SUCCESS;
+    if (filled) {
+        const std::span<uint8_t> bytes{static_cast<uint8_t *>(mapped), image.data_size};
+        // Both bytes of a P010 sample alike: the high one is the 8-bit value, the low one adds less than one step.
+        std::ranges::fill(bytes, uint8_t{128});
+        std::ranges::fill(bytes.subspan(image.offsets[0], size_t{image.pitches[0]} * PROBE_SURFACE_HEIGHT), luma);
+        filled = vaUnmapBuffer(display, image.buf) == VA_STATUS_SUCCESS &&
+                 vaPutImage(display, surface, image.image_id, 0, 0, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, 0,
+                            PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT) == VA_STATUS_SUCCESS;
+    }
+    vaDestroyImage(display, image.image_id);
+    return filled;
+}
+
+/// The 8-bit luma at the center of an NV12 or P010 @p surface, or nullopt.
+[[nodiscard]] auto ReadCenterLuma(VADisplay display, VASurfaceID surface, uint32_t fourcc) -> std::optional<int> {
+    VAImage image{};
+    if (!CreateImageFourcc(display, fourcc, image)) {
+        return std::nullopt;
+    }
+    std::optional<int> luma;
+    void *mapped = nullptr;
+    if (vaGetImage(display, surface, 0, 0, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, image.image_id) ==
+            VA_STATUS_SUCCESS &&
+        vaMapBuffer(display, image.buf, &mapped) == VA_STATUS_SUCCESS) {
+        const std::span<const uint8_t> bytes{static_cast<const uint8_t *>(mapped), image.data_size};
+        const size_t row = image.offsets[0] + (size_t{image.pitches[0]} * PROBE_SURFACE_HEIGHT / 2);
+        // Little-endian: the high byte of a P010 sample comes second.
+        luma = bytes[row + (fourcc == VA_FOURCC_P010 ? PROBE_SURFACE_WIDTH + 1 : PROBE_SURFACE_WIDTH / 2)];
+        vaUnmapBuffer(display, image.buf);
+    }
+    vaDestroyImage(display, image.image_id);
+    return luma;
 }
 
 // ============================================================================
@@ -419,6 +475,132 @@ auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
         result.toSdr = result.toSdr || (cap.caps_flag & VA_TONE_MAPPING_HDR_TO_SDR) != 0;
     }
     return result;
+}
+
+// ============================================================================
+// === PICTURE IN PICTURE ===
+// ============================================================================
+
+/// One picture format of the picture-in-picture report.
+struct PipFormatRow {
+    uint32_t fourcc;          ///< Surface layout
+    unsigned int rtFormat;    ///< Surface class
+    const char *windowLabel;  ///< Report label: an opaque window
+    const char *opacityLabel; ///< Report label: a translucent window
+};
+
+/// The formats of the main picture. P010 is declared as HDR.
+constexpr auto PROBE_PIP_FORMATS = std::to_array<PipFormatRow>({
+    {.fourcc = VA_FOURCC_NV12,
+     .rtFormat = VA_RT_FORMAT_YUV420,
+     .windowLabel = "Window over 8-bit video",
+     .opacityLabel = "Opacity over 8-bit video"},
+    {.fourcc = VA_FOURCC_P010,
+     .rtFormat = VA_RT_FORMAT_YUV420_10,
+     .windowLabel = "Window over HDR video",
+     .opacityLabel = "Opacity over HDR video"},
+});
+
+/// Draw @p window with opacity @p alpha into the middle of @p picture, declared as cVaapiDisplay::BlendPip() does, and
+/// wait for it.
+[[nodiscard]] auto BlendWindow(VADisplay display, VAContextID context, bool isHdr, VASurfaceID picture,
+                               VASurfaceID window, VASurfaceID output, float alpha) -> VAStatus {
+    // H.273 code points: BT.709 primaries and transfer, BT.2020 matrix.
+    VAProcColorProperties colors{};
+    colors.color_range = VA_SOURCE_RANGE_REDUCED;
+    colors.colour_primaries = 1;
+    colors.transfer_characteristics = 1;
+    colors.matrix_coefficients = 9;
+    const VARectangle whole{.x = 0, .y = 0, .width = PROBE_SURFACE_WIDTH, .height = PROBE_SURFACE_HEIGHT};
+    const VARectangle part{.x = 0, .y = 0, .width = PROBE_SURFACE_WIDTH / 2, .height = PROBE_SURFACE_HEIGHT / 2};
+    const VARectangle middle{.x = PROBE_SURFACE_WIDTH / 4,
+                             .y = PROBE_SURFACE_HEIGHT / 4,
+                             .width = PROBE_SURFACE_WIDTH / 2,
+                             .height = PROBE_SURFACE_HEIGHT / 2};
+    VABlendState blendState{};
+    blendState.flags = VA_BLEND_GLOBAL_ALPHA;
+    blendState.global_alpha = alpha;
+
+    std::array<VAProcPipelineParameterBuffer, 2> layers{};
+    for (auto &params : layers) {
+        params.surface_color_standard = isHdr ? VAProcColorStandardExplicit : VAProcColorStandardBT709;
+        params.output_color_standard = params.surface_color_standard;
+        params.input_color_properties = colors;
+        params.output_color_properties = colors;
+    }
+    auto &[pictureLayer, windowLayer] = layers;
+    pictureLayer.surface = picture;
+    pictureLayer.surface_region = &whole;
+    pictureLayer.output_region = &whole;
+    windowLayer.surface = window;
+    windowLayer.surface_region = &part;
+    windowLayer.output_region = &middle;
+    windowLayer.blend_state = alpha < 1.0F ? &blendState : nullptr;
+
+    std::array<VABufferID, 2> buffers{VA_INVALID_ID, VA_INVALID_ID};
+    VAStatus status = vaBeginPicture(display, context, output);
+    if (status != VA_STATUS_SUCCESS) {
+        return status;
+    }
+    for (size_t i = 0; i < layers.size() && status == VA_STATUS_SUCCESS; ++i) {
+        status = vaCreateBuffer(display, context, VAProcPipelineParameterBufferType, sizeof(layers.at(i)), 1,
+                                &layers.at(i), &buffers.at(i));
+        if (status == VA_STATUS_SUCCESS) {
+            status = vaRenderPicture(display, context, &buffers.at(i), 1);
+        }
+    }
+    const VAStatus end = vaEndPicture(display, context);
+    status = status == VA_STATUS_SUCCESS ? end : status;
+    if (status == VA_STATUS_SUCCESS) {
+        status = vaSyncSurface(display, output);
+    }
+    for (const VABufferID buffer : buffers) {
+        if (buffer != VA_INVALID_ID) {
+            vaDestroyBuffer(display, buffer);
+        }
+    }
+    return status;
+}
+
+/// Print whether the VPP draws a picture-in-picture window, and a translucent one. The plugin blends only if the driver
+/// also reports a global alpha.
+auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
+    constexpr int kPictureLuma = 180;
+    constexpr int kWindowLuma = 60;
+    constexpr int kLumaTolerance = 3;
+    std::printf("\n--- Picture in Picture (VPP jobs, read back) ---\n");
+
+    VAProcPipelineCaps caps{};
+    const bool reportsAlpha =
+        vaQueryVideoProcPipelineCaps(display, vppContext, nullptr, 0, &caps) == VA_STATUS_SUCCESS &&
+        (caps.blend_flags & VA_BLEND_GLOBAL_ALPHA) != 0;
+    for (const PipFormatRow &row : PROBE_PIP_FORMATS) {
+        std::array<VASurfaceID, 3> surfaces{VA_INVALID_SURFACE, VA_INVALID_SURFACE, VA_INVALID_SURFACE};
+        auto &[picture, window, output] = surfaces;
+        const bool ready = std::ranges::all_of(surfaces,
+                                               [&](VASurfaceID &surface) -> bool {
+                                                   return CreateSurfaceFourcc(display, row.rtFormat, row.fourcc,
+                                                                              surface) == VA_STATUS_SUCCESS;
+                                               }) &&
+                           FillSurface(display, picture, row.fourcc, kPictureLuma) &&
+                           FillSurface(display, window, row.fourcc, kWindowLuma);
+        // The center of the result has to be @p expected.
+        const auto draws = [&](float alpha, int expected) -> bool {
+            if (!ready || BlendWindow(display, vppContext, row.fourcc == VA_FOURCC_P010, picture, window, output,
+                                      alpha) != VA_STATUS_SUCCESS) {
+                return false;
+            }
+            const auto luma = ReadCenterLuma(display, output, row.fourcc);
+            return luma && std::abs(*luma - expected) <= kLumaTolerance;
+        };
+        PrintCapability(row.windowLabel, draws(1.0F, kWindowLuma));
+        PrintCapability(row.opacityLabel, reportsAlpha && draws(0.5F, (kPictureLuma + kWindowLuma) / 2));
+        for (VASurfaceID &surface : surfaces) {
+            if (surface != VA_INVALID_SURFACE) {
+                vaDestroySurfaces(display, &surface, 1);
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -540,6 +722,7 @@ auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
 
     PrintColorConversions(decodeSupport, hasP010, hasNV12, converted, widened, toneMap);
     ProbeDeinterlacing(vaDisplay, vppContext);
+    ProbePictureInPicture(vaDisplay, vppContext);
 
     vaDestroyContext(vaDisplay, vppContext);
     if (hasP010) {

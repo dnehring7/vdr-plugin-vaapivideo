@@ -217,6 +217,8 @@ For deeper diagnostics, a standalone probe reports
 - decode profiles with the maximum picture size, VPP filters and surface formats;
 - real 64×64 conversions between P010 and NV12 in both directions, as allocating both surfaces
   proves neither, and HDR tone mapping including HLG → HDR10 (H2H);
+- a picture-in-picture window drawn over 8-bit and HDR video, opaque and translucent, and read back,
+  as a driver can draw it wrong without an error;
 - variable refresh rate: the kernel's `vrr_capable` / `VRR_ENABLED` and the ranges the sink
   advertises (HDMI 2.1 game-VRR, AMD FreeSync, VESA range limits);
 - the HDR capabilities in the sink's EDID, and each DRM plane's video/OSD formats and CRTCs;
@@ -322,6 +324,10 @@ Defaults are in **bold**.
 
 - `Size (% of the screen)`: 15 … 50 (**25**). Width and height of the window.
 - `Position`: top left / **top right** / bottom right / bottom left. Corner in which it opens.
+- `Margin (% of the screen)`: 0 … 10 (**1**). Distance to the edges in percent of the screen's
+  width, the same on all sides.
+- `Opacity (%)`: 10 … 100 (**100**). Below 100 the main picture shines through. Needs a VAAPI driver
+  that blends with a global alpha (Intel iHD, Mesa from 26.2); others show the window opaque.
 
 **[Ambient light](#ambient-light)**
 
@@ -551,6 +557,8 @@ raw stream has no timestamps and plays at the frame rate its headers declare, el
 
 - `OK` enters a folder and plays a video or a playlist. On a song or a picture it plays the folder's
   files of that kind, starting at the one under the cursor.
+- `Green` plays a video, song or playlist from the beginning instead of its bookmark, as in VDR's
+  recordings menu.
 - `Yellow` deletes the file, playlist or folder under the cursor after a confirmation; a folder goes
   with everything in it, hidden files included, in the background. Nothing outside `--media-dir` is
   deleted, and no folder while that is `/`, as the whole system would be in reach. Symlinks are

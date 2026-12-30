@@ -457,6 +457,14 @@ enum class PipPosition : uint8_t {
 /// Derived from the last enumerator.
 inline constexpr int CONFIG_PIP_POSITION_COUNT = static_cast<int>(PipPosition::BottomLeft) + 1;
 
+inline constexpr int CONFIG_PIP_MARGIN_MIN = 0;     ///< Window in the very corner
+inline constexpr int CONFIG_PIP_MARGIN_MAX = 10;    ///< Largest distance to the screen's edges in percent
+inline constexpr int CONFIG_PIP_MARGIN_DEFAULT = 1; ///< Default distance in percent of the screen's width
+
+inline constexpr int CONFIG_PIP_OPACITY_MIN = 10;      ///< Lowest opacity in percent; less would hide the window
+inline constexpr int CONFIG_PIP_OPACITY_MAX = 100;     ///< Opaque
+inline constexpr int CONFIG_PIP_OPACITY_DEFAULT = 100; ///< Default opacity in percent
+
 inline constexpr int CONFIG_PIP_SIZE_MIN = 15;     ///< Smallest window size in percent
 inline constexpr int CONFIG_PIP_SIZE_MAX = 50;     ///< Largest window size in percent
 inline constexpr int CONFIG_PIP_SIZE_DEFAULT = 25; ///< Default window size in percent of the screen's width and height
@@ -660,6 +668,8 @@ struct VaapiConfig {
     std::array<std::atomic<int>, CONFIG_ZOOM_PRESET_COUNT> zoomLevel{344, 125, 0, 0, 0};
 
     // --- Picture in picture ---
+    std::atomic<int> pipMargin{CONFIG_PIP_MARGIN_DEFAULT};       ///< Distance to the screen's edges in percent
+    std::atomic<int> pipOpacity{CONFIG_PIP_OPACITY_DEFAULT};     ///< Opacity in percent, if the VPP can blend
     std::atomic<PipPosition> pipPosition{PipPosition::TopRight}; ///< Corner a window opens in
     std::atomic<int> pipSize{CONFIG_PIP_SIZE_DEFAULT};           ///< Window size in percent, re-read per picture
 

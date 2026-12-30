@@ -4668,6 +4668,8 @@ auto ShutdownFolderDelete() -> void { FolderDeleteJob().reset(); }
     }
 
     switch (Key & ~k_Repeat) {
+        case kGreen:
+            return (Key & k_Repeat) == 0 && CanRewindSelected() ? PlaySelected(/*startPositionMs=*/-1) : osContinue;
         case kYellow:
             // One prompt per press, never a chain of deletes from a held key.
             if ((Key & k_Repeat) == 0) {
@@ -4685,26 +4687,11 @@ auto ShutdownFolderDelete() -> void { FolderDeleteJob().reset(); }
             if (entry == nullptr) {
                 return osContinue;
             }
-            const std::string fullPath = BuildFullPath(*entry);
-            switch (entry->kind) {
-                case EntryKind::Parent:
-                case EntryKind::Folder:
-                    LoadFolder(fullPath);
-                    return osContinue;
-                case EntryKind::Playlist:
-                case EntryKind::Video:
-                case EntryKind::Audio:
-                case EntryKind::Picture: {
-                    const MediaplayerFault fault =
-                        StartPlayback({.title = entry->name, .uri = fullPath, .withFolder = true});
-                    if (fault.code == MediaplayerError::None) {
-                        return osEnd;
-                    }
-                    Skins.Message(mtError, cString::sprintf("%s: %s", tr("Cannot start playback"), fault.text.c_str()));
-                    return osContinue;
-                }
+            if (entry->kind == EntryKind::Parent || entry->kind == EntryKind::Folder) {
+                LoadFolder(BuildFullPath(*entry));
+                return osContinue;
             }
-            return osContinue;
+            return PlaySelected(/*startPositionMs=*/0);
         }
         default:
             return osContinue;
@@ -4919,6 +4906,12 @@ auto cVaapiFileBrowser::ReloadKeepingRow() -> void {
 // === SELECTION ===
 // ============================================================================
 
+[[nodiscard]] auto cVaapiFileBrowser::CanRewindSelected() const -> bool {
+    const auto *entry = GetSelectedEntry();
+    return entry != nullptr &&
+           (entry->kind == EntryKind::Playlist || entry->kind == EntryKind::Video || entry->kind == EntryKind::Audio);
+}
+
 [[nodiscard]] auto cVaapiFileBrowser::GetSelectedEntry() const -> const BrowserEntry * {
     const int index = Current();
     if (index < 0 || static_cast<size_t>(index) >= entries.size()) {
@@ -4937,15 +4930,32 @@ auto cVaapiFileBrowser::ReloadKeepingRow() -> void {
     return it != bookmarks.end() ? it->positionMs : 0;
 }
 
+[[nodiscard]] auto cVaapiFileBrowser::PlaySelected(int startPositionMs) -> eOSState {
+    const auto *entry = GetSelectedEntry();
+    if (entry == nullptr) {
+        return osContinue;
+    }
+    const MediaplayerFault fault = StartPlayback(
+        {.startPositionMs = startPositionMs, .title = entry->name, .uri = BuildFullPath(*entry), .withFolder = true});
+    if (fault.code == MediaplayerError::None) {
+        return osEnd;
+    }
+    Skins.Message(mtError, cString::sprintf("%s: %s", tr("Cannot start playback"), fault.text.c_str()));
+    return osContinue;
+}
+
 auto cVaapiFileBrowser::RefreshRowHints() -> void {
     // SetHelp() and SetStatus() repaint, so only on a change.
     constexpr int kDeleteKey = 1;
     constexpr int kBookmarksKey = 2;
+    constexpr int kRewindKey = 4;
     const int keys = (GetDeletableEntry() != nullptr ? kDeleteKey : 0) |
-                     (!bookmarks.empty() && !IsFolderDeleteRunning() ? kBookmarksKey : 0);
+                     (!bookmarks.empty() && !IsFolderDeleteRunning() ? kBookmarksKey : 0) |
+                     (CanRewindSelected() ? kRewindKey : 0);
     if (keys != helpKeys) {
         helpKeys = keys;
-        SetHelp(nullptr, nullptr, (keys & kDeleteKey) != 0 ? trVDR("Button$Delete") : nullptr,
+        SetHelp(nullptr, (keys & kRewindKey) != 0 ? trVDR("Button$Rewind") : nullptr,
+                (keys & kDeleteKey) != 0 ? trVDR("Button$Delete") : nullptr,
                 (keys & kBookmarksKey) != 0 ? tr("Button$Bookmarks") : nullptr);
     }
     if (const int resumeMs = GetSelectedResumeMs(); resumeMs != statusResumeMs) {

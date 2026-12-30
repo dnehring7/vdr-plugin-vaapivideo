@@ -273,8 +273,10 @@ namespace {
                                                MinResolutionModeName(minResolution.load(std::memory_order_relaxed)),
                                                MaxRefreshModeName(maxRefreshRate.load(std::memory_order_relaxed)),
                                                modeScope.empty() ? "none" : modeScope);
-    const std::string pip = std::format("size={}% position='{}'", pipSize.load(std::memory_order_relaxed),
-                                        PipPositionName(pipPosition.load(std::memory_order_relaxed)));
+    const std::string pip =
+        std::format("size={}% position='{}' margin={}% opacity={}%", pipSize.load(std::memory_order_relaxed),
+                    PipPositionName(pipPosition.load(std::memory_order_relaxed)),
+                    pipMargin.load(std::memory_order_relaxed), pipOpacity.load(std::memory_order_relaxed));
     const std::string ambientLight =
         hyperion.load(std::memory_order_relaxed)
             ? std::format("server='{}' light='{}'", GetHyperionServer(), AmbientDescription(GetAmbient()))
@@ -586,6 +588,14 @@ auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &targ
     }
     if (strcasecmp(name, "PipPosition") == 0) {
         ParseEnumValue("PipPosition", value, pipPosition, CONFIG_PIP_POSITION_COUNT);
+        return true;
+    }
+    if (strcasecmp(name, "PipMargin") == 0) {
+        ParseBoundedIntValue("PipMargin", value, pipMargin, CONFIG_PIP_MARGIN_MIN, CONFIG_PIP_MARGIN_MAX);
+        return true;
+    }
+    if (strcasecmp(name, "PipOpacity") == 0) {
+        ParseBoundedIntValue("PipOpacity", value, pipOpacity, CONFIG_PIP_OPACITY_MIN, CONFIG_PIP_OPACITY_MAX);
         return true;
     }
 
