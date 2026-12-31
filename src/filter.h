@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file filter.h
- * @brief VAAPI VPP filter chain: deinterlace, scale, opt-in denoise/deband/sharpen, and HDR classification.
+ * @brief VAAPI VPP filter chain: deinterlace, scale, opt-in denoise/deband/sharpen; HDR classification; own VPP jobs.
  *
  * Build() gets every decision through BuildParams, so the chain depends on no decoder, display or VaapiContext. The HDR
  * helpers live here because they classify decoded AVFrames and drive scale_vaapi's color options.
@@ -16,10 +16,16 @@
 
 // C++ Standard Library
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+
+// VAAPI
+#include <va/va.h>
+#include <va/va_vpp.h>
 
 // VDR
 #pragma GCC diagnostic push
@@ -45,9 +51,6 @@ auto ApplyColorDefaults(AVFrame *frame, int pictureHeight) noexcept -> void;
 /// missing: check hasMastering / hasContentLight.
 [[nodiscard]] auto ExtractHdrInfo(const AVFrame *frame) noexcept -> HdrStreamInfo;
 
-/// True if the frame's luma samples are at least @p minBits wide; false when the pixel format is unknown.
-[[nodiscard]] auto IsFrameBitDepthAtLeast(const AVFrame *frame, int minBits) noexcept -> bool;
-
 /// Software pixel format of a decoded frame; AV_PIX_FMT_NONE when unknown. A VAAPI frame reports its frames context's
 /// sw_format, so the bit depth is known without downloading the surface.
 [[nodiscard]] auto ResolveSwPixelFormat(const AVFrame *frame) noexcept -> AVPixelFormat;
@@ -66,18 +69,6 @@ auto ApplyColorDefaults(AVFrame *frame, int pictureHeight) noexcept -> void;
 /// Exporting a VPP surface (av_hwframe_map() syncs) reaches back into the VA context that rendered it, but the AVFrame
 /// refcounts only the surface: a graph freed while its frames are queued (up to ~1.3 s) crashes the display thread.
 using FilterGraphToken = std::shared_ptr<const void>;
-
-/// Frees a filter graph under the VA driver mutex: the last FilterGraphToken can drop on any thread, and
-/// avfilter_graph_free() calls into the VA driver. Re-entry by a thread that already holds the mutex is safe:
-/// cMutex::Lock() counts it, and in older VDR the ERRORCHECK mutex returns EDEADLK without blocking. No other lock is
-/// taken while freeing.
-struct FreeFilterGraphLocked {
-    /// Borrowed from cVaapiDisplay; outlives every token, as the device destroys the decoder and its frames before the
-    /// display.
-    cMutex *vaDriverMutex{nullptr};
-    /// Free @p graph, locked when vaDriverMutex is set.
-    auto operator()(AVFilterGraph *graph) const noexcept -> void;
-};
 
 // ============================================================================
 // === VIDEO FILTER CHAIN ===
@@ -110,7 +101,6 @@ class cVideoFilterChain {
         int fpsDen{1};                     ///< GetStreamFrameRate().den
         int fpsNum{0};                     ///< GetStreamFrameRate().num; 0 = unknown (assumed 50)
         AVBufferRef *hwDeviceRef{nullptr}; ///< VAAPI device; required, borrowed
-        AVBufferRef *hwFramesRef{nullptr}; ///< Decoder's frames context; nullptr for SW decode
         bool streamInterlaced{false};      ///< Sequence/container hint; true forces deinterlacing
         cMutex *vaDriverMutex{nullptr};    ///< For the graph's deleter, FreeFilterGraphLocked
 
@@ -198,10 +188,6 @@ class cVideoFilterChain {
     }
     /// Approximate output frame duration for the A/V sync controller; 20 ms (50 fps) while unbuilt.
     [[nodiscard]] auto GetOutputFrameMs() const noexcept -> int { return outputFrameMs; }
-    /// True if the chain ends with `fps=N`, the only filter a seek-sized PTS jump corrupts: it bridges the jump with
-    /// many duplicates at stale PTS, which sets off catch-up cascades. bwdif/yadif keep at most 1-2 fields from before
-    /// the seek. A seek flush asks this before it pays for the ~100 ms rebuild.
-    [[nodiscard]] auto HasFpsFilter() const noexcept -> bool { return hasFpsFilter; }
     /// True if the chain holds a frame back until the next one arrives and releases it on an EOF flush: a software
     /// deinterlacer or `fps=N`. Reverse trick asks this after each codec drain, since a step's lone frame would
     /// otherwise come out only with the next step. deinterlace_vaapi does not count: at frame rate it delays only
@@ -210,25 +196,66 @@ class cVideoFilterChain {
 
   private:
     // ========================================================================
-    // === LIFECYCLE ===
-    // ========================================================================
-    /// Reset the derived state and return false, for the Build() failure paths once a graph exists. That graph is a
-    /// local of Build() and frees itself.
-    [[nodiscard]] auto FailBuild() noexcept -> bool;
-
-    // ========================================================================
     // === STATE ===
     // ========================================================================
     AVFilterContext *bufferSinkCtx{};     ///< Owned by graph; valid only while graph is live
     AVFilterContext *bufferSrcCtx{};      ///< Owned by graph; valid only while graph is live
     std::shared_ptr<AVFilterGraph> graph; ///< Active graph; null while unbuilt
-    bool hasFpsFilter{false};             ///< See HasFpsFilter()
     bool hasFrames{false};                ///< See HasFrames()
-    /// Source args, chain and output size of the last build, so an unchanged compact rebuild is not logged again.
-    /// Survives Reset(), as it tracks the log and not the graph.
-    std::string lastGraphKey;
+    /// Description of the last build, so an unchanged compact rebuild is not logged again. Survives Reset(), as it
+    /// tracks the log and not the graph.
+    std::string lastDescription;
     std::atomic<uint32_t> naturalRateMilliHz{0}; ///< See GetNaturalRateMilliHz()
     int outputFrameMs{20};                       ///< See GetOutputFrameMs()
+};
+
+// ============================================================================
+// === VPP CONTEXT ===
+// ============================================================================
+
+/// Copy @p swFrame to @p surface, a VAAPI frame of its own; 0 or an AVERROR (VA driver mutex held).
+[[nodiscard]] auto UploadFrame(AVBufferRef *hwDeviceRef, const AVFrame *swFrame,
+                               std::unique_ptr<AVFrame, FreeAVFrame> &surface) -> int;
+
+/// The surface of a VAAPI @p frame: FFmpeg's ABI carries the ID in data[3] as pointer bits, not as an address.
+[[nodiscard]] inline auto VaSurfaceOf(const AVFrame *frame) noexcept -> VASurfaceID {
+    return static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(frame->data[3]));
+}
+
+/// A VPP with output surfaces of its own, for jobs outside FFmpeg's filter graphs. Takes the VA driver mutex itself,
+/// also when the caller holds it already (see FreeFilterGraphLocked).
+class cVppContext {
+  public:
+    explicit cVppContext(cMutex &driverMutex); ///< @p driverMutex is borrowed; nothing is created before Initialize()
+    ~cVppContext() noexcept; ///< Destroys the context and, unless a frame still uses them, the surfaces
+    ///@{
+    cVppContext(const cVppContext &) = delete; ///< Owns VA objects: no copies, no moves
+    cVppContext(cVppContext &&) noexcept = delete;
+    auto operator=(const cVppContext &) -> cVppContext & = delete;
+    auto operator=(cVppContext &&) noexcept -> cVppContext & = delete;
+    ///@}
+
+    [[nodiscard]] auto CanBlendAlpha() const -> bool; ///< The driver blends a layer with a global alpha
+    /// Reference a free output surface in @p frame; 0 or an AVERROR.
+    [[nodiscard]] auto GetSurface(AVFrame *frame) -> int;
+    /// True when the output surfaces have this format and size.
+    [[nodiscard]] auto HasFormat(AVPixelFormat swFormat, int width, int height) const -> bool;
+    /// Create the context and @p surfaceCount output surfaces. Empty when done, else the step that failed and why.
+    [[nodiscard]] auto Initialize(AVBufferRef *hwDeviceRef, AVPixelFormat swFormat, int width, int height,
+                                  int surfaceCount) -> std::string;
+    /// Draw @p layers, the lowest first, into @p output in one job.
+    [[nodiscard]] auto Render(const AVFrame *output, std::span<VAProcPipelineParameterBuffer> layers) -> VAStatus;
+
+  private:
+    // ========================================================================
+    // === STATE ===
+    // ========================================================================
+    std::vector<VABufferID> buffers;                         ///< Parameter buffers of the job in Render()
+    std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef; ///< Pool of the output surfaces
+    VAConfigID vaConfig{VA_INVALID_ID};                      ///< VideoProc config of vaContext
+    VAContextID vaContext{VA_INVALID_ID};                    ///< VPP context
+    VADisplay vaDisplay{};                                   ///< The device's VADisplay
+    cMutex *vaDriverMutex;                                   ///< Borrowed from cVaapiDisplay
 };
 
 #endif // VDR_VAAPIVIDEO_FILTER_H

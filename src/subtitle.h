@@ -179,7 +179,7 @@ inline constexpr size_t SUBTITLE_SPU_CLUT_ENTRIES = 16; ///< DVD subpicture colo
 /// goes by the packets it reads, over a second ahead of the display.
 class cVaapiSpuDecoder final : public cDvbSpuDecoder {
   public:
-    /// @p owner is borrowed: it owns this decoder.
+    /// @p deviceArg is borrowed: it owns this decoder.
     explicit cVaapiSpuDecoder(cVaapiDevice &deviceArg) : device(deviceArg) {}
     ~cVaapiSpuDecoder() noexcept override = default; ///< Nothing of its own to free
     ///@{
@@ -232,7 +232,7 @@ class cVaapiSpuDecoder final : public cDvbSpuDecoder {
     // ========================================================================
     auto Advance() -> int;                                         ///< Installs due subpictures, runs their commands
     [[nodiscard]] auto GetScreenTime() -> std::optional<uint32_t>; ///< How far commands may run; none = not yet
-    auto InstallDueSpus(uint32_t screenPts) -> void; ///< Hands queued subpictures due by @p time to the base
+    auto InstallDueSpus(uint32_t screenPts) -> void; ///< Hands queued subpictures due by @p screenPts to the base
 
     // ========================================================================
     // === STATE ===

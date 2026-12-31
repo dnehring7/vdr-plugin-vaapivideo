@@ -152,6 +152,8 @@ constexpr int MEDIAPLAYER_PREV_WINDOW_MS = 3000;
 constexpr int64_t MEDIAPLAYER_REVERSE_EPSILON_90K = 90;
 constexpr int64_t MEDIAPLAYER_REVERSE_RETRY_90K = 45000;
 ///@}
+/// Farthest look back for a keyframe in a stream without an index, in seconds. Encoders put one every 10 s by default.
+constexpr int MEDIAPLAYER_SEEK_LOOKBACK_MAX_S = 32;
 /// Seek distance of the Green/Yellow and the Left/Right keys.
 ///@{
 constexpr int MEDIAPLAYER_SEEK_LONG_MS = 60000;
@@ -333,6 +335,16 @@ struct FreeFile {
            text.find("#EXT-X-TARGETDURATION") != std::string_view::npos;
 }
 
+/// True for a file-browser video extension (case-insensitive) or a URL ("scheme://").
+[[nodiscard]] auto IsMediaUri(std::string_view path) noexcept -> bool {
+    if (HasUrlScheme(path)) {
+        return true;
+    }
+    return std::ranges::any_of(MEDIAPLAYER_MEDIA_EXTENSIONS, [path](std::string_view extension) noexcept -> bool {
+        return HasExtension(path, extension);
+    });
+}
+
 /// True for a local FIFO: its open() would wait for a writer, out of reach of the interrupt callback, and hang Stop.
 [[nodiscard]] auto IsNamedPipe(std::string_view path) -> bool {
     std::error_code ec;
@@ -358,6 +370,17 @@ struct FreeFile {
                             [uri](std::string_view extension) -> bool { return HasExtension(uri, extension); });
     return (isNamedSo || text.find("#EXTM3U") != std::string_view::npos) && !IsHlsManifest(text) &&
            text.find('\0') == std::string_view::npos && !Trim(text).starts_with('<'); // an HTML error page
+}
+
+/// True for a local @c .m3u / @c .m3u8 path (case-insensitive); a URL goes to libavformat instead.
+[[nodiscard]] auto IsPlaylistUri(std::string_view path) noexcept -> bool {
+    // A URL goes to libavformat, which reads HLS; ExpandPlaylistUrl() covers the plain playlists.
+    if (HasUrlScheme(path)) {
+        return false;
+    }
+    return std::ranges::any_of(MEDIAPLAYER_PLAYLIST_EXTENSIONS, [path](std::string_view extension) noexcept -> bool {
+        return HasExtension(path, extension);
+    });
 }
 
 /// The regular, not hidden files of @p dir that @p isKind accepts, in browser order; empty when unreadable.
@@ -528,25 +551,6 @@ struct FreeFile {
 }
 
 } // namespace
-
-auto IsMediaUri(std::string_view path) noexcept -> bool {
-    if (HasUrlScheme(path)) {
-        return true;
-    }
-    return std::ranges::any_of(MEDIAPLAYER_MEDIA_EXTENSIONS, [path](std::string_view extension) noexcept -> bool {
-        return HasExtension(path, extension);
-    });
-}
-
-auto IsPlaylistUri(std::string_view path) noexcept -> bool {
-    // A URL goes to libavformat, which reads HLS; ExpandPlaylistUrl() covers the plain playlists.
-    if (HasUrlScheme(path)) {
-        return false;
-    }
-    return std::ranges::any_of(MEDIAPLAYER_PLAYLIST_EXTENSIONS, [path](std::string_view extension) noexcept -> bool {
-        return HasExtension(path, extension);
-    });
-}
 
 // ============================================================================
 // === BOOKMARKS ===
@@ -807,6 +811,17 @@ auto RecordEndLocked(RemoteState &remote, MediaplayerServiceV1 ended) -> void {
     return out;
 }
 
+/// Open the file browser instead of live TV on VDR's next MainMenuAction(). VDR main thread only.
+auto RequestBrowserReopen() -> void {
+    PendingBrowserReopen() = true;
+    // CallPlugin() fails only while another plugin call is pending. The flag must not stay then, or an unrelated menu
+    // open would show the browser.
+    if (!cRemote::CallPlugin(PLUGIN_NAME)) [[unlikely]] {
+        esyslog("vaapivideo/mediaplayer: cannot reopen the file browser -- CallPlugin busy");
+        PendingBrowserReopen() = false;
+    }
+}
+
 /// Resolve @p request into @p playback: the entries, the one to start with and its position.
 [[nodiscard]] auto ResolvePlayback(const PlaybackRequest &request, StagedPlayback &playback) -> MediaplayerFault {
     const std::string &uri = playback.originUri;
@@ -914,16 +929,6 @@ auto RecordEndLocked(RemoteState &remote, MediaplayerServiceV1 ended) -> void {
     return {};
 }
 } // namespace
-
-auto RequestBrowserReopen() -> void {
-    PendingBrowserReopen() = true;
-    // CallPlugin() fails only while another plugin call is pending. The flag must not stay then, or an unrelated menu
-    // open would show the browser.
-    if (!cRemote::CallPlugin(PLUGIN_NAME)) [[unlikely]] {
-        esyslog("vaapivideo/mediaplayer: cannot reopen the file browser -- CallPlugin busy");
-        PendingBrowserReopen() = false;
-    }
-}
 
 auto StartPlayback(const PlaybackRequest &request) -> MediaplayerFault { return StagePlayback(request, nullptr); }
 
@@ -1203,7 +1208,7 @@ auto CopyExtradata(const AVCodecParameters *p, std::vector<uint8_t> &storage, co
 /// libavformat's interrupt callback, polled in blocking I/O; non-zero ends the call with AVERROR_EXIT. @p opaque is the
 /// cVaapiMediaSource.
 // NOLINTNEXTLINE(misc-const-correctness) -- C-API: AVIOInterruptCB fixes the callback as int (*)(void *)
-extern "C" auto InterruptOnStop(void *opaque) -> int {
+auto InterruptOnStop(void *opaque) -> int {
     const auto *source = static_cast<const cVaapiMediaSource *>(opaque);
     return (source != nullptr && source->IsIoInterrupted()) ? 1 : 0;
 }
@@ -1434,6 +1439,43 @@ extern "C" auto InterruptOnStop(void *opaque) -> int {
 // === DEMUX AND SEEK ===
 // ============================================================================
 
+[[nodiscard]] auto cVaapiMediaSource::FindKeyframe(int64_t target) -> int64_t {
+    // Both demuxers search by DTS and take every picture for a keyframe. The others know theirs.
+    const std::string_view format{formatCtx->iformat->name};
+    const std::unique_ptr<AVPacket, FreeAVPacket> packet{av_packet_alloc()};
+    if (videoStreamIndex < 0 || (format != "mpegts" && format != "mpeg") || !packet) {
+        return target;
+    }
+    for (int lookback = 1; lookback <= MEDIAPLAYER_SEEK_LOOKBACK_MAX_S; lookback *= 2) {
+        const int64_t distance = av_rescale_q(lookback, {.num = 1, .den = 1}, videoTimeBase);
+        if (av_seek_frame(formatCtx.get(), videoStreamIndex, target - distance, AVSEEK_FLAG_BACKWARD) < 0) {
+            break; // the caller's seek reports it
+        }
+        int64_t keyframe = AV_NOPTS_VALUE;
+        int64_t videoDts = AV_NOPTS_VALUE; // the last known, as a program stream does not stamp every picture
+        bool passed = false;
+        while (!passed && av_read_frame(formatCtx.get(), packet.get()) >= 0) {
+            const bool isVideo = packet->stream_index == videoStreamIndex;
+            if (isVideo && packet->dts != AV_NOPTS_VALUE) {
+                videoDts = packet->dts;
+            }
+            if (isVideo && (packet->flags & AV_PKT_FLAG_KEY) != 0 && videoDts != AV_NOPTS_VALUE &&
+                std::max(packet->pts, videoDts) <= target) {
+                keyframe = videoDts;
+            }
+            // The audio ends the search too, or a file whose video stops early would be read to its end. Not at the
+            // target, as it may lie ahead of the video. Both count in 90 kHz here.
+            passed = isVideo ? packet->dts > target
+                             : packet->stream_index == audioStreamIndex && packet->dts > target + distance;
+            av_packet_unref(packet.get());
+        }
+        if (keyframe != AV_NOPTS_VALUE) {
+            return keyframe;
+        }
+    }
+    return target;
+}
+
 [[nodiscard]] auto cVaapiMediaSource::IsIoInterrupted() const noexcept -> bool {
     const bool stop = stopFlag != nullptr && stopFlag->load(std::memory_order_acquire);
     const bool command = interruptFlag != nullptr && interruptFlag->load(std::memory_order_acquire);
@@ -1469,7 +1511,7 @@ extern "C" auto InterruptOnStop(void *opaque) -> int {
         esyslog("vaapivideo/mediaplayer: cannot seek -- timestamp overflow");
         return false;
     }
-    const int64_t seekTs = av_rescale_q(target + origin, k90kHz, dstTimeBase);
+    const int64_t seekTs = FindKeyframe(av_rescale_q(target + origin, k90kHz, dstTimeBase));
     const int ret = av_seek_frame(formatCtx.get(), seekStreamIndex, seekTs, AVSEEK_FLAG_BACKWARD);
     if (ret < 0) {
         esyslog("vaapivideo/mediaplayer: av_seek_frame failed: %s", AvErr(ret).data());
@@ -1480,6 +1522,7 @@ extern "C" auto InterruptOnStop(void *opaque) -> int {
     eofReached = false; // reading must resume after an EOF
     readError = 0;
     discardAudioBefore90k = audioStreamIndex >= 0 ? target : AV_NOPTS_VALUE;
+    discardVideoBefore90k = target;
     return true;
 }
 
@@ -1965,12 +2008,13 @@ auto cVaapiMediaSource::ApplySubtitleTrack() -> void {
             }
             discardAudioBefore90k = AV_NOPTS_VALUE;
         }
-        // See DiscardVideoBefore(). By PacketClock90k(), so DTS-only TS video does not end the discard early. A few
-        // reordered B-frames may slip through within a frame or two of the target.
+        // See discardVideoBefore90k. By PacketClock90k(), so DTS-only TS video does not end the discard early. A packet
+        // without a clock (most H.264 pictures in a program stream) goes too. The DTS ends it, as B-frames from before
+        // the target follow the reference picture behind it.
         if (stream == MediaPacketStream::Video && discardVideoBefore90k != AV_NOPTS_VALUE) {
-            if (clock90k != AV_NOPTS_VALUE && clock90k < discardVideoBefore90k) {
+            if (clock90k == AV_NOPTS_VALUE || clock90k < discardVideoBefore90k) {
                 out->flags |= AV_PKT_FLAG_DISCARD;
-            } else if (clock90k != AV_NOPTS_VALUE) {
+            } else if (out->dts >= discardVideoBefore90k) {
                 discardVideoBefore90k = AV_NOPTS_VALUE;
             }
         }
@@ -2677,12 +2721,16 @@ auto cVaapiPlayer::WakeDemux() -> void {
 // ============================================================================
 
 auto cVaapiPlayer::AdvancePlaylist(int step) -> void {
+    // One that broke off resumes there; before its first picture an older bookmark stays.
+    if (const MediaBookmark bookmark = entryFailed ? BuildBookmark() : MediaBookmark{}; bookmark.positionMs > 0) {
+        SaveBookmark(bookmark);
+    }
     // Keys wait for the next entry; until it is open they would act on the one being closed.
     openEntryIndex.store(SIZE_MAX, std::memory_order_release);
     ExitTrickInPlace(); // the next entry starts at normal speed
     lastStepDirection = step < 0 ? -1 : +1;
     const size_t index = currentIndex.load(std::memory_order_acquire);
-    // Left, so a stale position must not resume it when it is played alone. One that broke off keeps its bookmark.
+    // Left, so a stale position must not resume it when it is played alone.
     if (!entryFailed && index < playlist.size()) {
         const std::string left = NormalizeBookmarkUri(playlist.at(index).uri);
         DropBookmarks([&left](const MediaBookmark &bookmark) -> bool { return bookmark.uri == left; });
@@ -3363,8 +3411,6 @@ auto cVaapiPlayer::RefreshInfoText() -> void {
         esyslog("vaapivideo/mediaplayer: failed to seek to %lldms", static_cast<long long>(targetMs));
         return false;
     }
-    // Armed here, not in cVaapiMediaSource::Seek(): the reverse steps want keyframes below their target.
-    source->DiscardVideoBefore(targetPts);
 
     vaapiDevice->FlushForSeek();
     if (subtitles) {
@@ -3497,7 +3543,9 @@ auto cVaapiPlayer::ExitTrick(bool toPause) -> void {
         AbortTrick("reverse step seek failed"); // Seek() logged the error
         return true;
     }
+    source->KeepVideoPreroll();
     // Read forward to the keyframe the seek landed on.
+    int64_t keyPts = AV_NOPTS_VALUE; // for a keyframe without a clock (program stream) that of the picture before
     MediaPacketStream stream{MediaPacketStream::Video};
     while (true) {
         const int ret = source->ReadPacket(packet, stream);
@@ -3509,6 +3557,10 @@ auto cVaapiPlayer::ExitTrick(bool toPause) -> void {
         if (ret != 0) {
             return false; // EAGAIN or EXIT: the loop serves the command
         }
+        if (const int64_t clock90k = PacketClock90k(packet);
+            stream == MediaPacketStream::Video && clock90k != AV_NOPTS_VALUE) {
+            keyPts = clock90k;
+        }
         if (stream == MediaPacketStream::Video && (packet->flags & AV_PKT_FLAG_KEY) != 0) {
             // Decode-only means before the origin: no keyframe lies between it and the target, so the start is reached.
             // Reading on would step ahead of the position.
@@ -3517,18 +3569,18 @@ auto cVaapiPlayer::ExitTrick(bool toPause) -> void {
                 reverseTargetPts = -1;
                 return true;
             }
-            if (packet->pts != AV_NOPTS_VALUE) {
+            if (keyPts != AV_NOPTS_VALUE) {
                 break;
             }
         }
         av_packet_unref(packet); // audio / subtitles / GOP tail: reverse shows keyframes only
     }
-    const int64_t keyPts = packet->pts;
     if (keyPts >= reverseShownPts) {
         av_packet_unref(packet);
         reverseTargetPts -= MEDIAPLAYER_REVERSE_RETRY_90K;
         return true;
     }
+    packet->pts = keyPts;
     if (!vaapiDevice->SubmitVideoPacket(packet)) {
         av_packet_unref(packet); // the queue filled up meanwhile; the step is redone
         return false;
@@ -3561,7 +3613,7 @@ auto cVaapiPlayer::PerformTrickTransition(TrickCommand command) -> void {
     switch (command) {
         case TrickCommand::EnterForward:
             // The keyframe at or below the position is the start frame.
-            source->DiscardVideoBefore(AV_NOPTS_VALUE);
+            source->KeepVideoPreroll();
             break;
         case TrickCommand::EnterReverse:
             // The first step lands on the keyframe at or before the position.

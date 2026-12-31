@@ -431,17 +431,19 @@ constexpr size_t EDID_EXTENSION_COUNT_OFFSET = 126;      ///< Base block: number
 constexpr size_t EDID_REVISION_OFFSET = 19;  ///< Base block: EDID revision (4 for EDID 1.4)
 constexpr size_t EDID_INPUT_OFFSET = 20;     ///< Base block: video input definition
 constexpr uint8_t EDID_INPUT_DIGITAL = 0x80; ///< Digital input
-constexpr uint8_t EDID_DEPTH_10_BPC = 3;     ///< Color bit depth code for 10 bpc
 constexpr uint8_t EDID_DEPTH_16_BPC = 6;     ///< Highest defined color bit depth code (16 bpc)
 
-// HDMI 1.4b sec.8.3.2 HDMI VSDB (tag 3, OUI 00-0C-03): payload[5] bit 4 = DC_30bit, payload[6] = Max_TMDS_Clock in 5
-// MHz. HDMI 2.1 sec.10.3.2 HF-VSDB (tag 3, OUI C4-5D-D8) and HF-SCDB (extended tag 0x79, padded to the same offsets):
-// payload[4] = Max_TMDS_Character_Rate in 5 MHz, 0 = no rate above 340 MHz; payload[6] bit 0 = DC_30bit_420.
+// HDMI 1.4b sec.8.3.2 HDMI VSDB (tag 3, OUI 00-0C-03): payload[5] bit 4 = DC_30bit, bit 5 = DC_36bit, payload[6] =
+// Max_TMDS_Clock in 5 MHz. HDMI 2.1 sec.10.3.2 HF-VSDB (tag 3, OUI C4-5D-D8) and HF-SCDB (extended tag 0x79, padded to
+// the same offsets): payload[4] = Max_TMDS_Character_Rate in 5 MHz, 0 = no rate above 340 MHz; payload[6] bit 0 =
+// DC_30bit_420, bit 1 = DC_36bit_420.
 constexpr std::array<uint8_t, 3> CEA_OUI_HDMI{0x03, 0x0C, 0x00};       ///< HDMI Licensing OUI, block byte order
 constexpr std::array<uint8_t, 3> CEA_OUI_HDMI_FORUM{0xD8, 0x5D, 0xC4}; ///< HDMI Forum OUI, block byte order
 constexpr uint8_t CEA_EXT_TAG_HF_SCDB = 0x79;                          ///< HDMI Forum Sink Capability Data Block
 constexpr uint8_t CEA_HDMI_DC_30BIT = 1U << 4;                         ///< HDMI VSDB: 10 bpc deep color
+constexpr uint8_t CEA_HDMI_DC_36BIT = 1U << 5;                         ///< HDMI VSDB: 12 bpc deep color
 constexpr uint8_t CEA_HF_DC_30BIT_420 = 1U << 0;                       ///< HF-VSDB, HF-SCDB: 10 bpc in YCbCr 4:2:0
+constexpr uint8_t CEA_HF_DC_36BIT_420 = 1U << 1;                       ///< HF-VSDB, HF-SCDB: 12 bpc in YCbCr 4:2:0
 constexpr uint32_t CEA_TMDS_STEP_KHZ = 5000;                           ///< Unit of every Max_TMDS field
 
 /// Adds the sink bits of one 128-byte CTA-861 extension block (tag 0x02) to @p caps, so that several blocks accumulate;
@@ -457,7 +459,8 @@ auto ParseCtaExtension(std::span<const uint8_t> extension, DisplayCaps &caps) no
             raiseTmds(payload[4]);
         }
         if (payload.size() >= 7) {
-            caps.sinkDeepColor30Yuv420 = caps.sinkDeepColor30Yuv420 || (payload[6] & CEA_HF_DC_30BIT_420) != 0;
+            const uint8_t deepBit = caps.deepBpc > 10 ? CEA_HF_DC_36BIT_420 : CEA_HF_DC_30BIT_420;
+            caps.sinkDeepYuv420 = caps.sinkDeepYuv420 || (payload[6] & deepBit) != 0;
         }
     };
     if (extension.size() < 4 || extension[0] != 0x02) {
@@ -496,7 +499,8 @@ auto ParseCtaExtension(std::span<const uint8_t> extension, DisplayCaps &caps) no
             if (std::ranges::equal(oui, CEA_OUI_HDMI)) {
                 caps.sinkHdmi = true;
                 if (payload.size() >= 6) {
-                    caps.sinkDeepColor30 = caps.sinkDeepColor30 || (payload[5] & CEA_HDMI_DC_30BIT) != 0;
+                    const uint8_t deepBit = caps.deepBpc > 10 ? CEA_HDMI_DC_36BIT : CEA_HDMI_DC_30BIT;
+                    caps.sinkDeepRgb = caps.sinkDeepRgb || (payload[5] & deepBit) != 0;
                 }
                 if (payload.size() >= 7) {
                     raiseTmds(payload[6]);
@@ -527,20 +531,20 @@ auto ParseEdidSinkCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcep
     // DisplayPort.
     if (!caps.sinkHdmi && edid[EDID_REVISION_OFFSET] >= 4 && (edid[EDID_INPUT_OFFSET] & EDID_INPUT_DIGITAL) != 0) {
         const auto depth = static_cast<uint8_t>((edid[EDID_INPUT_OFFSET] >> 4U) & 0x07U);
-        caps.sinkDeepColor30 = depth >= EDID_DEPTH_10_BPC && depth <= EDID_DEPTH_16_BPC;
+        caps.sinkDeepRgb = depth <= EDID_DEPTH_16_BPC && 4 + (2 * depth) >= caps.deepBpc;
     }
 }
 
 auto DisplayCaps::SelectDeepLink(uint32_t modeClockKhz) const noexcept -> DeepLink {
-    if (!CanDriveDeepPlane() || !hasMaxBpc || maxBpcSupported < 10) {
+    if (!CanDriveDeepPlane() || !hasMaxBpc || maxBpcSupported < deepBpc) {
         return DeepLink::None;
     }
-    // 10 bpc raise the TMDS clock by 10/8; 64-bit, as a bogus EDID clock times 10 may overflow.
-    const uint64_t deepClockKhz = (static_cast<uint64_t>(modeClockKhz) * 10U) / 8U;
-    if (sinkDeepColor30 && (sinkMaxTmdsKhz == 0 || deepClockKhz <= sinkMaxTmdsKhz)) {
+    // The TMDS clock grows with the depth; 64-bit, as a bogus EDID clock times the depth may overflow.
+    const uint64_t deepClockKhz = (static_cast<uint64_t>(modeClockKhz) * deepBpc) / 8U;
+    if (sinkDeepRgb && (sinkMaxTmdsKhz == 0 || deepClockKhz <= sinkMaxTmdsKhz)) {
         return DeepLink::Rgb;
     }
-    if (hasYuv420Format && sinkDeepColor30Yuv420 && deepClockKhz / 2U <= sinkMaxTmdsKhz) {
+    if (hasYuv420Format && sinkDeepYuv420 && deepClockKhz / 2U <= sinkMaxTmdsKhz) {
         return DeepLink::Yuv420;
     }
     return DeepLink::None;

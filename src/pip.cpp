@@ -21,7 +21,6 @@
 
 // C++ Standard Library
 #include <atomic>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -42,7 +41,6 @@ extern "C" {
 #include <libavfilter/avfilter.h>
 #include <libavutil/avutil.h>
 #include <libavutil/buffer.h>
-#include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/rational.h>
 }
@@ -481,37 +479,13 @@ auto cVaapiPip::CloseCodec() -> void {
 }
 
 auto cVaapiPip::DecodePacket(const AVPacket *accessUnit) -> void {
-    // Software decoding makes no VA calls and would keep the display waiting.
-    cMutex *vaMutex = codecCtx->hw_device_ctx != nullptr ? &display->GetVaDriverMutex() : nullptr;
-    bool sent = false;
-    while (!sent && !stopping.load(std::memory_order_acquire)) {
-        int ret = 0;
-        {
-            const cMutexLock vaLock(vaMutex);
-            ret = avcodec_send_packet(codecCtx.get(), accessUnit);
-        }
-        if (ret != AVERROR(EAGAIN)) { // else the loop below makes room
-            sent = true;
-            if (ret < 0) [[unlikely]] {
-                tsyslog("vaapivideo/pip: avcodec_send_packet failed: %s", AvErr(ret).data());
-            }
-        }
-        bool received = false;
-        while (true) {
-            {
-                const cMutexLock vaLock(vaMutex);
-                av_frame_unref(decodedFrame.get());
-                ret = avcodec_receive_frame(codecCtx.get(), decodedFrame.get());
-            }
-            if (ret < 0) {
-                break;
-            }
-            received = true;
-            ShowDecodedFrame();
-        }
-        if (!sent && !received) [[unlikely]] {
-            break; // neither takes the packet nor returns a picture: drop it
-        }
+    // Never EAGAIN, as the loop below always takes every finished picture.
+    if (const int ret = avcodec_send_packet(codecCtx.get(), accessUnit); ret < 0) [[unlikely]] {
+        tsyslog("vaapivideo/pip: avcodec_send_packet failed: %s", AvErr(ret).data());
+    }
+    while (!stopping.load(std::memory_order_acquire) &&
+           avcodec_receive_frame(codecCtx.get(), decodedFrame.get()) >= 0) {
+        ShowDecodedFrame();
     }
 }
 
@@ -566,20 +540,11 @@ auto cVaapiPip::DecodePes(std::span<const uint8_t> data) -> void {
     parserCtx.reset(av_parser_init(codecId));
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> decoder;
     if (choice.codec != nullptr) [[likely]] {
-        decoder.reset(avcodec_alloc_context3(choice.codec));
+        decoder = CreateVideoDecoder(choice, vaapiContext->hwDeviceRef.get());
     }
     if (!parserCtx || !decoder) [[unlikely]] {
         esyslog("vaapivideo/pip: no decoder for %s", avcodec_get_name(codecId));
         return false;
-    }
-    if (choice.hardware) {
-        decoder->thread_count = 1; // the GPU parallelizes the decode itself
-        decoder->get_format = SelectVaapiPixelFormat;
-        decoder->hw_device_ctx = av_buffer_ref(vaapiContext->hwDeviceRef);
-        if (decoder->hw_device_ctx == nullptr) [[unlikely]] {
-            esyslog("vaapivideo/pip: out of memory");
-            return false;
-        }
     }
     if (const int ret = avcodec_open2(decoder.get(), choice.codec, nullptr); ret < 0) [[unlikely]] {
         esyslog("vaapivideo/pip: failed to open %s: %s", choice.codec->name, AvErr(ret).data());
@@ -629,8 +594,7 @@ auto cVaapiPip::DecodePes(std::span<const uint8_t> data) -> void {
     cVideoFilterChain::BuildParams params;
     params.fpsNum = codecCtx->framerate.num;
     params.fpsDen = codecCtx->framerate.den;
-    params.hwDeviceRef = vaapiContext->hwDeviceRef;
-    params.hwFramesRef = frame->hw_frames_ctx;
+    params.hwDeviceRef = vaapiContext->hwDeviceRef.get();
     params.streamInterlaced = wanted.interlaced;
     params.vaDriverMutex = &display->GetVaDriverMutex();
     params.outputWidth = wanted.boxWidth;
@@ -707,13 +671,13 @@ auto cVaapiPip::QueuePicture(std::unique_ptr<AVFrame, FreeAVFrame> frame, const 
     const auto nowMs = static_cast<int64_t>(cTimeMs::Now());
     int64_t dueMs = nowMs;
     if (anchorPts != AV_NOPTS_VALUE) [[likely]] {
-        dueMs = static_cast<int64_t>(anchorMs) + ((frame->pts - anchorPts) / PTS_TICKS_PER_MS);
+        dueMs = anchorMs + ((frame->pts - anchorPts) / PTS_TICKS_PER_MS);
     }
     if (anchorPts == AV_NOPTS_VALUE || dueMs - nowMs < -PIP_LATE_MAX_MS || dueMs - nowMs > PIP_EARLY_MAX_MS)
         [[unlikely]] {
         // First picture, jump or gap: show it at once and start the schedule behind it.
         anchorPts = frame->pts;
-        anchorMs = static_cast<uint64_t>(nowMs + PIP_START_DELAY_MS);
+        anchorMs = nowMs + PIP_START_DELAY_MS;
         dueMs = nowMs;
     }
     // Wait here, so that a backlog stays TS packets in the receiver instead of surfaces.
@@ -728,12 +692,12 @@ auto cVaapiPip::QueuePicture(std::unique_ptr<AVFrame, FreeAVFrame> frame, const 
     const int width = frame->width;
     const int height = frame->height;
     auto picture = std::make_unique<cVaapiDisplay::PipPicture>();
-    picture->dueMs = static_cast<uint64_t>(dueMs);
+    picture->dueMs = dueMs;
     picture->hdrKind = chainFormat.hdrKind;
     picture->position = position.load(std::memory_order_relaxed);
     picture->frame = std::make_unique<VaapiFrame>();
     picture->frame->graphToken = graphToken;
-    picture->frame->avFrame = frame.release();
+    picture->frame->avFrame = std::move(frame);
     display->SubmitPip(std::move(picture));
 
     if (!hasPicture.load(std::memory_order_relaxed)) [[unlikely]] {

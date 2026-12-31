@@ -54,7 +54,6 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mathematics.h>
-#include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/rational.h>
@@ -181,7 +180,7 @@ struct StillLoadAbort {
 
 /// libavformat interrupt_callback; @p opaque is the StillLoadAbort.
 // NOLINTNEXTLINE(misc-const-correctness) -- C-API: AVIOInterruptCB fixes the callback as int (*)(void *)
-extern "C" auto InterruptStillLoad(void *opaque) -> int {
+auto InterruptStillLoad(void *opaque) -> int {
     const auto *abort = static_cast<const StillLoadAbort *>(opaque);
     if (abort == nullptr) {
         return 0;
@@ -1021,63 +1020,30 @@ auto RunOneShotFilter(AVFrame *in, std::string_view chain, AVPixelFormat outForm
     }
 
     graph->nb_threads = IMAGE_FILTER_THREAD_LIMIT;
-    // Numeric pix_fmt, colorspace and range: the names differ across FFmpeg versions, the values do not.
-    std::string srcArgs =
-        std::format("video_size={}x{}:pix_fmt={}:time_base=1/1:pixel_aspect=1/1", in->width, in->height, in->format);
+    // From source to sink. Numeric pix_fmt, colorspace and range: the names differ across FFmpeg versions, the values
+    // do not. The trailing `format=` fixes the output pixfmt, as the sink accepts anything.
+    std::string description = std::format("buffer=video_size={}x{}:pix_fmt={}:time_base=1/1:pixel_aspect=1/1",
+                                          in->width, in->height, in->format);
     if (srcColorspace != AVCOL_SPC_UNSPECIFIED) {
-        srcArgs += std::format(":colorspace={}", static_cast<int>(srcColorspace));
+        description += std::format(":colorspace={}", static_cast<int>(srcColorspace));
     }
     if (srcColorRange != AVCOL_RANGE_UNSPECIFIED) {
-        srcArgs += std::format(":range={}", static_cast<int>(srcColorRange));
+        description += std::format(":range={}", static_cast<int>(srcColorRange));
     }
+    description +=
+        std::format("{}{},format={},buffersink", chain.empty() ? "" : ",", chain, av_get_pix_fmt_name(outFormat));
 
-    AVFilterContext *src = nullptr;
-    if (const int ret = avfilter_graph_create_filter(&src, avfilter_get_by_name("buffer"), "in", srcArgs.c_str(),
-                                                     nullptr, graph.get());
-        ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/image: failed to create the filter buffer source: %s", AvErr(ret).data());
+    if (const int ret = avfilter_graph_parse_ptr(graph.get(), description.c_str(), nullptr, nullptr, nullptr); ret < 0)
+        [[unlikely]] {
+        esyslog("vaapivideo/image: failed to parse filter graph '%s': %s", description.c_str(), AvErr(ret).data());
         return nullptr;
     }
-
-    AVFilterContext *sink = nullptr;
-    if (const int ret = avfilter_graph_create_filter(&sink, avfilter_get_by_name("buffersink"), "out", nullptr, nullptr,
-                                                     graph.get());
-        ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/image: failed to create the filter buffer sink: %s", AvErr(ret).data());
-        return nullptr;
-    }
-
-    AVFilterInOut *outputs = avfilter_inout_alloc();
-    AVFilterInOut *inputs = avfilter_inout_alloc();
-    if (!outputs || !inputs) [[unlikely]] {
-        avfilter_inout_free(&outputs);
-        avfilter_inout_free(&inputs);
-        return nullptr;
-    }
-    outputs->name = av_strdup("in");
-    outputs->filter_ctx = src;
-    inputs->name = av_strdup("out");
-    inputs->filter_ctx = sink;
-    if (!outputs->name || !inputs->name) [[unlikely]] {
-        avfilter_inout_free(&outputs);
-        avfilter_inout_free(&inputs);
-        return nullptr;
-    }
-
-    // The trailing `format=` fixes the output pixfmt, as the sink accepts anything.
-    const std::string fullChain = chain.empty() ? std::format("format={}", av_get_pix_fmt_name(outFormat))
-                                                : std::format("{},format={}", chain, av_get_pix_fmt_name(outFormat));
-
-    const int parseRet = avfilter_graph_parse_ptr(graph.get(), fullChain.c_str(), &inputs, &outputs, nullptr);
-    avfilter_inout_free(&inputs);
-    avfilter_inout_free(&outputs);
-    if (parseRet < 0) [[unlikely]] {
-        esyslog("vaapivideo/image: failed to parse filter chain '%s': %s", fullChain.c_str(), AvErr(parseRet).data());
-        return nullptr;
-    }
+    // In the order of the description; only the configuration adds filters of its own.
+    AVFilterContext *src = graph->filters[0];
+    AVFilterContext *sink = graph->filters[graph->nb_filters - 1];
 
     if (const int ret = avfilter_graph_config(graph.get(), nullptr); ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/image: failed to configure filter graph '%s': %s", fullChain.c_str(), AvErr(ret).data());
+        esyslog("vaapivideo/image: failed to configure filter graph '%s': %s", description.c_str(), AvErr(ret).data());
         return nullptr;
     }
 

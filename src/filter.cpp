@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file filter.cpp
- * @brief Filter graph construction, frame routing and HDR classification.
+ * @brief Filter graph construction, frame routing, HDR classification and VPP jobs outside the graphs.
  */
 
 #include "filter.h"
@@ -17,9 +17,9 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 // DRM/KMS
@@ -39,6 +39,7 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
@@ -47,6 +48,10 @@ extern "C" {
 #include <libavutil/rational.h>
 }
 #pragma GCC diagnostic pop
+
+// VAAPI
+#include <va/va.h>
+#include <va/va_vpp.h>
 
 // VDR
 #pragma GCC diagnostic push
@@ -79,6 +84,23 @@ auto ApplyColorDefaults(AVFrame *frame, int pictureHeight) noexcept -> void {
         frame->color_range = AVCOL_RANGE_MPEG;
     }
 }
+
+namespace {
+
+/// True if the frame's luma samples are at least @p minBits wide; false when the pixel format is unknown.
+[[nodiscard]] auto IsFrameBitDepthAtLeast(const AVFrame *frame, int minBits) noexcept -> bool {
+    const AVPixelFormat swFormat = ResolveSwPixelFormat(frame);
+    if (swFormat == AV_PIX_FMT_NONE) [[unlikely]] {
+        return false;
+    }
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(swFormat);
+    if (!desc || desc->nb_components == 0) [[unlikely]] {
+        return false;
+    }
+    return desc->comp[0].depth >= minBits;
+}
+
+} // namespace
 
 auto ClassifyHdrKind(const AVFrame *frame) noexcept -> StreamHdrKind {
     if (!frame) [[unlikely]] {
@@ -120,18 +142,6 @@ auto ExtractHdrInfo(const AVFrame *frame) noexcept -> HdrStreamInfo {
     return info;
 }
 
-auto IsFrameBitDepthAtLeast(const AVFrame *frame, int minBits) noexcept -> bool {
-    const AVPixelFormat swFormat = ResolveSwPixelFormat(frame);
-    if (swFormat == AV_PIX_FMT_NONE) [[unlikely]] {
-        return false;
-    }
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(swFormat);
-    if (!desc || desc->nb_components == 0) [[unlikely]] {
-        return false;
-    }
-    return desc->comp[0].depth >= minBits;
-}
-
 auto ResolveSwPixelFormat(const AVFrame *frame) noexcept -> AVPixelFormat {
     if (!frame) [[unlikely]] {
         return AV_PIX_FMT_NONE;
@@ -161,15 +171,29 @@ auto ShowFieldAsFrame(AVCodecID codecId, AVFrame *frame) noexcept -> bool {
 // === FILTER GRAPH TOKEN ===
 // ============================================================================
 
-auto FreeFilterGraphLocked::operator()(AVFilterGraph *graph) const noexcept -> void {
-    // Null when no display supplied the mutex.
-    if (vaDriverMutex == nullptr) [[unlikely]] {
+namespace {
+
+/// Frees a filter graph under the VA driver mutex: the last FilterGraphToken can drop on any thread, and
+/// avfilter_graph_free() calls into the VA driver. Re-entry by a thread that already holds the mutex is safe:
+/// cMutex::Lock() counts it, and in older VDR the ERRORCHECK mutex returns EDEADLK without blocking. No other lock is
+/// taken while freeing.
+struct FreeFilterGraphLocked {
+    /// Borrowed from cVaapiDisplay; outlives every token, as the device destroys the decoder and its frames before the
+    /// display.
+    cMutex *vaDriverMutex{nullptr};
+    /// Free @p graph, locked when vaDriverMutex is set.
+    auto operator()(AVFilterGraph *graph) const noexcept -> void {
+        // Null when no display supplied the mutex.
+        if (vaDriverMutex == nullptr) [[unlikely]] {
+            avfilter_graph_free(&graph);
+            return;
+        }
+        const cMutexLock vaLock(vaDriverMutex);
         avfilter_graph_free(&graph);
-        return;
     }
-    const cMutexLock vaLock(vaDriverMutex);
-    avfilter_graph_free(&graph);
-}
+};
+
+} // namespace
 
 // ============================================================================
 // === VIDEO FILTER CHAIN ===
@@ -358,23 +382,28 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // The scaler receives the cropped size.
     const bool needsResize = (filterWidth != croppedWidth || filterHeight != croppedHeight);
 
-    // scale_vaapi's options after w/h, without a leading separator. The mode is explicit, as scale_vaapi defaults to
-    // hq, which costs too much GPU time at 4K. P010 keeps 10 bits through the VPP: HDR needs them, and 10-bit output
-    // keeps the scaler's in-between values that NV12 would round to 8-bit steps.
+    // The mode is explicit, as scale_vaapi defaults to hq, which costs too much GPU time at 4K. So is the size: a GPU
+    // crop leaves the link size unchanged, to which w/h default. P010 keeps 10 bits through the VPP: HDR needs them,
+    // and 10-bit output keeps the scaler's in-between values that NV12 would round to 8-bit steps.
     const char *pixelFormat = (params.hdrPassthrough || params.deepOutput) ? "p010le" : "nv12";
     const char *vppScaleMode = (isUhd || params.scale == ScaleMode::HwFast) ? "fast" : "hq";
-    std::string scaleVaapiArgs;
+    std::string scaleFilter =
+        std::format("scale_vaapi=w={}:h={}:mode={}:format={}", filterWidth, filterHeight, vppScaleMode, pixelFormat);
     if (params.hdrPassthrough) {
         // The colorimetry is pinned, as scale_vaapi's default for it depends on the driver and can silently downgrade
         // HDR output to BT.709.
         const char *transfer = (params.hdrInfo.kind == StreamHdrKind::Hlg) ? "arib-std-b67" : "smpte2084";
-        scaleVaapiArgs = std::format("mode={}:format={}:out_color_matrix=bt2020nc:out_color_primaries=bt2020:"
-                                     "out_color_transfer={}:out_range=tv",
-                                     vppScaleMode, pixelFormat, transfer);
+        scaleFilter += std::format(":out_color_matrix=bt2020nc:out_color_primaries=bt2020:out_color_transfer={}"
+                                   ":out_range=tv",
+                                   transfer);
     } else {
-        scaleVaapiArgs =
-            std::format("mode={}:format={}:out_color_matrix=bt709:out_range=tv", vppScaleMode, pixelFormat);
+        scaleFilter += ":out_color_matrix=bt709:out_range=tv";
     }
+    // Nothing to scale, crop or convert: behind a node that rendered the picture anew (a deinterlacer, an upload), the
+    // scaler would only copy it, 50 times a second for 1080i on a 1080p screen.
+    const bool scaleIsCopy = !needsResize && !wantsCrop && !params.hdrPassthrough && !params.deepOutput &&
+                             ResolveSwPixelFormat(firstFrame) == AV_PIX_FMT_NV12 &&
+                             firstFrame->colorspace == AVCOL_SPC_BT709 && firstFrame->color_range == AVCOL_RANGE_MPEG;
 
     // Trick and still run a minimal chain: no software block, no fps filter. Trick keeps a frame-rate (1x) deinterlacer
     // against combing; still has none, as a lone frame has no field partner and a temporal deinterlacer's delay would
@@ -438,7 +467,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
 
     // Filter chain (comma-joined; useSwPost picks the domain):
     //   GPU:    [deinterlace_vaapi], or for SW decode [bwdif|yadif] -> format -> [crop] -> hwupload;
-    //           then [denoise_vaapi] -> [crop] -> scale_vaapi -> [sharpness_vaapi] -> [fps]
+    //           then [denoise_vaapi] -> [crop] -> [scale_vaapi] -> [sharpness_vaapi] -> [fps]
     //   Hybrid: [hwdownload] -> [bwdif|w3fdif] -> [hqdn3d] -> [gradfun] -> [crop] -> [scale] -> [unsharp]
     //           -> format=nv12|p010le,hwupload -> [denoise_vaapi] -> [crop] -> [scale_vaapi] -> [sharpness_vaapi]
     //           -> [fps]
@@ -515,11 +544,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             if (wantsCrop) {
                 appendCropFilter();
             }
-            const bool needsExplicitScaleSize = needsResize || wantsCrop;
-            if (needsExplicitScaleSize) {
-                filters.push_back(std::format("scale_vaapi=w={}:h={}:{}", filterWidth, filterHeight, scaleVaapiArgs));
-            } else {
-                filters.push_back(std::format("scale_vaapi={}", scaleVaapiArgs));
+            if (!scaleIsCopy) {
+                filters.push_back(scaleFilter);
             }
         }
         if (gpuSharpenLevel > 0) {
@@ -563,20 +589,14 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             filters.push_back(std::format("denoise_vaapi=denoise={}", gpuDenoiseLevel));
         }
 
-        // On a VAAPI surface crop only sets AVFrame::crop_*, which scale_vaapi reads as the VPP surface_region. It
-        // would pass the frame through untouched at an unchanged size without color options, but scaleVaapiArgs always
-        // sets some.
+        // On a VAAPI surface crop only sets AVFrame::crop_*, which scale_vaapi reads as the VPP surface_region.
         if (wantsCrop && !isSoftwareDecode) {
             appendCropFilter();
         }
 
-        // A GPU crop leaves the link size unchanged, to which scale_vaapi's w/h default: so the size is explicit even
-        // when the kept region already matches the target.
-        const bool needsExplicitScaleSize = needsResize || (wantsCrop && !isSoftwareDecode);
-        if (needsExplicitScaleSize) {
-            filters.push_back(std::format("scale_vaapi=w={}:h={}:{}", filterWidth, filterHeight, scaleVaapiArgs));
-        } else {
-            filters.push_back(std::format("scale_vaapi={}", scaleVaapiArgs));
+        // Alone, the scaler stays even as a copy, so that neither reserve nor scanout holds the decoder's own surfaces.
+        if (!scaleIsCopy || filters.empty()) {
+            filters.push_back(scaleFilter);
         }
 
         if (gpuSharpenLevel > 0) {
@@ -599,13 +619,23 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         filters.push_back(std::format("fps={}/1000", displayRefreshMilliHz));
     }
 
-    std::string filterChain;
-    for (const auto &filter : filters) {
-        if (!filterChain.empty()) {
-            filterChain += ',';
-        }
-        filterChain += filter;
+    // From source to sink. pix_fmt as a number, as HW format names differ across FFmpeg versions. Packet PTS is 90 kHz
+    // (the mediaplayer rebases files). colorspace/range only when tagged: without them, the first tagged frame makes
+    // buffersrc warn about "changing video frame properties on the fly", and scale_vaapi gets no input matrix.
+    std::string description =
+        std::format("buffer=video_size={}x{}:pix_fmt={}:time_base=1/{}:pixel_aspect={}/{}:frame_rate={}/{}", srcWidth,
+                    srcHeight, static_cast<int>(srcPixelFormat), PTSTICKS, sarNum, sarDen, fpsNum, fpsDen);
+    if (firstFrame->colorspace != AVCOL_SPC_UNSPECIFIED) {
+        description += std::format(":colorspace={}", static_cast<int>(firstFrame->colorspace));
     }
+    if (firstFrame->color_range != AVCOL_RANGE_UNSPECIFIED) {
+        description += std::format(":range={}", static_cast<int>(firstFrame->color_range));
+    }
+    for (const auto &filter : filters) {
+        description += ',';
+        description += filter;
+    }
+    description += ",buffersink";
 
     // Local until configured: every failure path frees it, and IsBuilt() never sees a half-built chain.
     std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> newGraph{avfilter_graph_alloc()};
@@ -615,146 +645,71 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     }
     // No nb_threads/thread_type: by default the SW filters already slice-thread across all cores.
 
-    // pix_fmt as a number, as HW format names differ across FFmpeg versions. Packet PTS is 90 kHz (the mediaplayer
-    // rebases files). colorspace/range only when tagged: without them, the first tagged frame makes buffersrc warn
-    // about "changing video frame properties on the fly", and scale_vaapi gets no input matrix.
-    std::string bufferSrcArgs =
-        std::format("video_size={}x{}:pix_fmt={}:time_base=1/{}:pixel_aspect={}/{}:frame_rate={}/{}", srcWidth,
-                    srcHeight, static_cast<int>(srcPixelFormat), PTSTICKS, sarNum, sarDen, fpsNum, fpsDen);
-    if (firstFrame->colorspace != AVCOL_SPC_UNSPECIFIED) {
-        bufferSrcArgs += std::format(":colorspace={}", static_cast<int>(firstFrame->colorspace));
-    }
-    if (firstFrame->color_range != AVCOL_RANGE_UNSPECIFIED) {
-        bufferSrcArgs += std::format(":range={}", static_cast<int>(firstFrame->color_range));
-    }
-
-    // hw_frames_ctx is set before avfilter_init_str(): FFmpeg 7.0+ rejects a HW-format source without it.
-    bufferSrcCtx = avfilter_graph_alloc_filter(newGraph.get(), avfilter_get_by_name("buffer"), "in");
-    if (!bufferSrcCtx) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to allocate the graph source");
-        return FailBuild();
-    }
-
-    if (!isSoftwareDecode) {
-        if (!params.hwFramesRef) [[unlikely]] {
-            esyslog("vaapivideo/filter: hw frame without hw_frames_ctx");
-            return FailBuild();
-        }
-        AVBufferSrcParameters *hwFramesParams = av_buffersrc_parameters_alloc();
-        if (!hwFramesParams) [[unlikely]] {
-            esyslog("vaapivideo/filter: av_buffersrc_parameters_alloc failed");
-            return FailBuild();
-        }
-
-        hwFramesParams->hw_frames_ctx = av_buffer_ref(params.hwFramesRef);
-        if (!hwFramesParams->hw_frames_ctx) [[unlikely]] {
-            esyslog("vaapivideo/filter: av_buffer_ref(hw_frames_ctx) failed");
-            av_free(hwFramesParams);
-            return FailBuild();
-        }
-        const int setRet = av_buffersrc_parameters_set(bufferSrcCtx, hwFramesParams);
-        // av_buffersrc_parameters_set() took its own ref, so this one is dropped on success and failure alike.
-        av_buffer_unref(&hwFramesParams->hw_frames_ctx);
-        av_free(hwFramesParams);
-        if (setRet < 0) [[unlikely]] {
-            esyslog("vaapivideo/filter: av_buffersrc_parameters_set failed: %s", AvErr(setRet).data());
-            return FailBuild();
-        }
-    }
-
-    int ret = avfilter_init_str(bufferSrcCtx, bufferSrcArgs.c_str());
+    // Segment API, not avfilter_graph_parse_ptr(), which creates and initializes a filter in one call: the source's
+    // frames context and hwupload's device (FFmpeg 8.0+ fails without them) can only be set in between.
+    AVFilterGraphSegment *parsedSegment = nullptr;
+    int ret = avfilter_graph_segment_parse(newGraph.get(), description.c_str(), 0, &parsedSegment);
+    const std::unique_ptr<AVFilterGraphSegment, FreeAVFilterGraphSegment> segment{parsedSegment};
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to init graph source '%s': %s", bufferSrcArgs.c_str(), AvErr(ret).data());
-        return FailBuild();
+        esyslog("vaapivideo/filter: failed to parse graph '%s': %s", description.c_str(), AvErr(ret).data());
+        return false;
     }
-
-    ret = avfilter_graph_create_filter(&bufferSinkCtx, avfilter_get_by_name("buffersink"), "out", nullptr, nullptr,
-                                       newGraph.get());
+    ret = avfilter_graph_segment_create_filters(segment.get(), 0);
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to create the graph sink: %s", AvErr(ret).data());
-        return FailBuild();
-    }
-
-    // Segment API, not avfilter_graph_parse_ptr(), which creates and initializes a filter in one call: hwupload's init
-    // (FFmpeg 8.0+) fails without a hw_device_ctx, which can only be set in between.
-    AVFilterGraphSegment *segment = nullptr;
-    ret = avfilter_graph_segment_parse(newGraph.get(), filterChain.c_str(), 0, &segment);
-    if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to parse chain '%s': %s", filterChain.c_str(), AvErr(ret).data());
-        return FailBuild();
-    }
-
-    ret = avfilter_graph_segment_create_filters(segment, 0);
-    if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to create the filters of chain '%s': %s", filterChain.c_str(),
+        esyslog("vaapivideo/filter: failed to create the filters of graph '%s': %s", description.c_str(),
                 AvErr(ret).data());
-        avfilter_graph_segment_free(&segment);
-        return FailBuild();
+        return false;
     }
 
+    // In the order of the description; only the configuration adds filters of its own.
+    const std::span<AVFilterContext *> graphFilters{newGraph->filters, newGraph->nb_filters};
+    AVFilterContext *source = graphFilters.front();
+    AVFilterContext *sink = graphFilters.back();
+    if (!isSoftwareDecode) {
+        AVBufferSrcParameters *sourceParams = av_buffersrc_parameters_alloc();
+        if (sourceParams == nullptr) [[unlikely]] {
+            esyslog("vaapivideo/filter: av_buffersrc_parameters_alloc failed");
+            return false;
+        }
+        sourceParams->hw_frames_ctx = firstFrame->hw_frames_ctx; // borrowed: the source takes its own reference
+        ret = av_buffersrc_parameters_set(source, sourceParams);
+        av_free(sourceParams);
+        if (ret < 0) [[unlikely]] {
+            esyslog("vaapivideo/filter: av_buffersrc_parameters_set failed: %s", AvErr(ret).data());
+            return false;
+        }
+    }
     // Only hwupload needs the device; the VAAPI filters take theirs from the input link's hw_frames_ctx, so the extra
     // refs are harmless.
-    for (unsigned int i = 0; i < newGraph->nb_filters; ++i) {
-        AVFilterContext *filterCtx = newGraph->filters[i];
-        if (filterCtx == bufferSrcCtx || filterCtx == bufferSinkCtx) {
-            continue;
-        }
-        if (filterCtx->hw_device_ctx) {
-            continue;
-        }
-        filterCtx->hw_device_ctx = av_buffer_ref(params.hwDeviceRef);
-        if (!filterCtx->hw_device_ctx) [[unlikely]] {
-            esyslog("vaapivideo/filter: av_buffer_ref(hwDeviceRef) failed for '%s'", filterCtx->name);
-            avfilter_graph_segment_free(&segment);
-            return FailBuild();
+    for (AVFilterContext *filter : graphFilters) {
+        filter->hw_device_ctx = av_buffer_ref(params.hwDeviceRef);
+        if (filter->hw_device_ctx == nullptr) [[unlikely]] {
+            esyslog("vaapivideo/filter: av_buffer_ref(hwDeviceRef) failed for '%s'", filter->name);
+            return false;
         }
     }
 
-    AVFilterInOut *segmentInputs = nullptr;
-    AVFilterInOut *segmentOutputs = nullptr;
-    ret = avfilter_graph_segment_apply(segment, 0, &segmentInputs, &segmentOutputs);
+    // No pads stay open, as the description has the source and the sink.
+    AVFilterInOut *openInputs = nullptr;
+    AVFilterInOut *openOutputs = nullptr;
+    ret = avfilter_graph_segment_apply(segment.get(), 0, &openInputs, &openOutputs);
+    avfilter_inout_free(&openInputs);
+    avfilter_inout_free(&openOutputs);
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to apply chain '%s': %s", filterChain.c_str(), AvErr(ret).data());
-        avfilter_inout_free(&segmentInputs);
-        avfilter_inout_free(&segmentOutputs);
-        avfilter_graph_segment_free(&segment);
-        return FailBuild();
-    }
-
-    // segmentInputs holds the unlinked input pads of the chain's head, segmentOutputs the output pads of its tail.
-    if (!segmentInputs || !segmentOutputs) [[unlikely]] {
-        esyslog("vaapivideo/filter: chain '%s' has no free in/out pads", filterChain.c_str());
-        avfilter_inout_free(&segmentInputs);
-        avfilter_inout_free(&segmentOutputs);
-        avfilter_graph_segment_free(&segment);
-        return FailBuild();
-    }
-
-    // libavfilter only emits non-negative pad_idx values, so the casts are safe.
-    ret = avfilter_link(bufferSrcCtx, 0, segmentInputs->filter_ctx, static_cast<unsigned>(segmentInputs->pad_idx));
-    if (ret >= 0) {
-        ret =
-            avfilter_link(segmentOutputs->filter_ctx, static_cast<unsigned>(segmentOutputs->pad_idx), bufferSinkCtx, 0);
-    }
-    avfilter_inout_free(&segmentInputs);
-    avfilter_inout_free(&segmentOutputs);
-    avfilter_graph_segment_free(&segment);
-    if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to link graph source and sink to chain '%s': %s", filterChain.c_str(),
-                AvErr(ret).data());
-        return FailBuild();
+        esyslog("vaapivideo/filter: failed to init graph '%s': %s", description.c_str(), AvErr(ret).data());
+        return false;
     }
 
     ret = avfilter_graph_config(newGraph.get(), nullptr);
     if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to configure graph with chain '%s': %s", filterChain.c_str(),
-                AvErr(ret).data());
-        return FailBuild();
+        esyslog("vaapivideo/filter: failed to configure graph '%s': %s", description.c_str(), AvErr(ret).data());
+        return false;
     }
 
-    // Committed only once the graph is configured: the seek and reverse-trick flushes decide on hasFpsFilter and
-    // hasFrames, which must not describe a failed chain.
-    hasFpsFilter = insertFpsFilter;
+    // Committed only once the graph is configured: the reverse-trick flush decides on hasFrames, which must not
+    // describe a failed chain.
+    bufferSrcCtx = source;
+    bufferSinkCtx = sink;
     hasFrames = chainHasFrames;
     outputFrameMs = outputFps > 0 ? std::max(1, 1000 / outputFps) : 20; // 50 fps fallback
     // Only a declared frame rate reaches the mode matcher: for an interlaced stream the 50/1 fallback would report 100
@@ -766,13 +721,11 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     graph = std::shared_ptr<AVFilterGraph>(newGraph.release(), FreeFilterGraphLocked{params.vaDriverMutex});
 
     // A compact rebuild identical to the previous build logs nothing, as reverse trick rebuilds the same graph every
-    // keyframe step. The key carries the output size, which the args of a chain without resize and crop do not.
-    std::string graphKey = std::format("{}|{}|{}x{}", bufferSrcArgs, filterChain, filterWidth, filterHeight);
-    const bool unchanged = graphKey == lastGraphKey;
-    lastGraphKey = std::move(graphKey);
-    if (compactLog && unchanged) {
+    // keyframe step.
+    if (compactLog && description == lastDescription) {
         return true;
     }
+    lastDescription = description;
 
     const char *cadenceTag = "";
     if (insertFpsFilter) {
@@ -805,28 +758,16 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // The source args carry what the summary leaves out: pixel format, time base, color matrix and range.
     if (!compactLog) {
         isyslog("vaapivideo/filter: built graph -- %s", summary.c_str());
-        dsyslog("vaapivideo/filter: graph chain -- 'buffer=%s,%s'", bufferSrcArgs.c_str(), filterChain.c_str());
+        dsyslog("vaapivideo/filter: graph chain -- '%s'", description.c_str());
     } else {
-        dsyslog("vaapivideo/filter: rebuilt graph -- %s, chain='buffer=%s,%s'", summary.c_str(), bufferSrcArgs.c_str(),
-                filterChain.c_str());
+        dsyslog("vaapivideo/filter: rebuilt graph -- %s, chain='%s'", summary.c_str(), description.c_str());
     }
     return true;
-}
-
-auto cVideoFilterChain::FailBuild() noexcept -> bool {
-    bufferSrcCtx = nullptr;
-    bufferSinkCtx = nullptr;
-    hasFpsFilter = false;
-    hasFrames = false;
-    outputFrameMs = 20;
-    naturalRateMilliHz.store(0, std::memory_order_relaxed);
-    return false;
 }
 
 auto cVideoFilterChain::Reset() noexcept -> void {
     bufferSrcCtx = nullptr;
     bufferSinkCtx = nullptr;
-    hasFpsFilter = false;
     hasFrames = false;
     outputFrameMs = 20;
     naturalRateMilliHz.store(0, std::memory_order_relaxed);
@@ -868,4 +809,142 @@ auto cVideoFilterChain::SendFrame(AVFrame *frame) noexcept -> int {
     // av_buffersrc_close().
     const int flags = (frame != nullptr) ? AV_BUFFERSRC_FLAG_KEEP_REF : 0;
     return av_buffersrc_add_frame_flags(bufferSrcCtx, frame, flags);
+}
+
+// ============================================================================
+// === VPP CONTEXT ===
+// ============================================================================
+
+namespace {
+/// Create a pool of @p surfaceCount VAAPI surfaces in @p framesRef; 0 or an AVERROR (VA driver mutex held).
+[[nodiscard]] auto CreateSurfacePool(AVBufferRef *hwDeviceRef, AVPixelFormat swFormat, int width, int height,
+                                     int surfaceCount, std::unique_ptr<AVBufferRef, FreeAVBufferRef> &framesRef)
+    -> int {
+    framesRef.reset(av_hwframe_ctx_alloc(hwDeviceRef));
+    if (!framesRef) [[unlikely]] {
+        return AVERROR(ENOMEM);
+    }
+    auto *frames = HwFramesContextOf(framesRef.get());
+    frames->format = AV_PIX_FMT_VAAPI;
+    frames->sw_format = swFormat;
+    frames->width = width;
+    frames->height = height;
+    frames->initial_pool_size = surfaceCount;
+    return av_hwframe_ctx_init(framesRef.get());
+}
+} // namespace
+
+auto UploadFrame(AVBufferRef *hwDeviceRef, const AVFrame *swFrame, std::unique_ptr<AVFrame, FreeAVFrame> &surface)
+    -> int {
+    std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef; // the frame keeps the pool alive
+    if (const int ret = CreateSurfacePool(hwDeviceRef, static_cast<AVPixelFormat>(swFrame->format), swFrame->width,
+                                          swFrame->height, 1, framesRef);
+        ret < 0) [[unlikely]] {
+        return ret;
+    }
+    surface.reset(av_frame_alloc());
+    if (!surface) [[unlikely]] {
+        return AVERROR(ENOMEM);
+    }
+    if (const int ret = av_hwframe_get_buffer(framesRef.get(), surface.get(), 0); ret < 0) [[unlikely]] {
+        return ret;
+    }
+    return av_hwframe_transfer_data(surface.get(), swFrame, 0);
+}
+
+cVppContext::cVppContext(cMutex &driverMutex) : vaDriverMutex(&driverMutex) {}
+
+cVppContext::~cVppContext() noexcept {
+    const cMutexLock lock(vaDriverMutex);
+    if (vaContext != VA_INVALID_ID) {
+        if (const VAStatus status = vaDestroyContext(vaDisplay, vaContext); status != VA_STATUS_SUCCESS) [[unlikely]] {
+            esyslog("vaapivideo/filter: vaDestroyContext failed: %s", vaErrorStr(status));
+        }
+    }
+    if (vaConfig != VA_INVALID_ID) {
+        if (const VAStatus status = vaDestroyConfig(vaDisplay, vaConfig); status != VA_STATUS_SUCCESS) [[unlikely]] {
+            esyslog("vaapivideo/filter: vaDestroyConfig failed: %s", vaErrorStr(status));
+        }
+    }
+    framesRef.reset(); // the last reference destroys the surfaces, which needs the lock too
+}
+
+auto cVppContext::CanBlendAlpha() const -> bool {
+    const cMutexLock lock(vaDriverMutex);
+    VAProcPipelineCaps caps{};
+    if (const VAStatus status = vaQueryVideoProcPipelineCaps(vaDisplay, vaContext, nullptr, 0, &caps);
+        status != VA_STATUS_SUCCESS) [[unlikely]] {
+        dsyslog("vaapivideo/filter: vaQueryVideoProcPipelineCaps failed: %s", vaErrorStr(status));
+        return false;
+    }
+    return (caps.blend_flags & VA_BLEND_GLOBAL_ALPHA) != 0;
+}
+
+auto cVppContext::GetSurface(AVFrame *frame) -> int {
+    const cMutexLock lock(vaDriverMutex);
+    return av_hwframe_get_buffer(framesRef.get(), frame, 0);
+}
+
+auto cVppContext::HasFormat(AVPixelFormat swFormat, int width, int height) const -> bool {
+    const auto *frames = HwFramesContextOf(framesRef.get());
+    return frames->sw_format == swFormat && frames->width == width && frames->height == height;
+}
+
+auto cVppContext::Initialize(AVBufferRef *hwDeviceRef, AVPixelFormat swFormat, int width, int height, int surfaceCount)
+    -> std::string {
+    const std::unique_ptr<AVFrame, FreeAVFrame> surface{av_frame_alloc()};
+    if (!surface) [[unlikely]] {
+        return "out of memory";
+    }
+    // The sequence of FFmpeg's VPP filters (pool, config, context on one of its surfaces): a VPP context made otherwise
+    // on the shared VADisplay breaks later ones on iHD (see ProbeGpuCaps()).
+    const cMutexLock lock(vaDriverMutex);
+    if (const int ret = CreateSurfacePool(hwDeviceRef, swFormat, width, height, surfaceCount, framesRef); ret < 0)
+        [[unlikely]] {
+        return std::format("surface pool: {}", AvErr(ret).data());
+    }
+    if (const int ret = GetSurface(surface.get()); ret < 0) [[unlikely]] {
+        return std::format("surface: {}", AvErr(ret).data());
+    }
+    vaDisplay = static_cast<AVVAAPIDeviceContext *>(HwFramesContextOf(framesRef.get())->device_ctx->hwctx)->display;
+    if (const VAStatus status = vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &vaConfig);
+        status != VA_STATUS_SUCCESS) [[unlikely]] {
+        vaConfig = VA_INVALID_ID;
+        return std::format("config: {}", vaErrorStr(status));
+    }
+    VASurfaceID target = VaSurfaceOf(surface.get());
+    if (const VAStatus status =
+            vaCreateContext(vaDisplay, vaConfig, width, height, VA_PROGRESSIVE, &target, 1, &vaContext);
+        status != VA_STATUS_SUCCESS) [[unlikely]] {
+        vaContext = VA_INVALID_ID;
+        return std::format("context: {}", vaErrorStr(status));
+    }
+    return {};
+}
+
+auto cVppContext::Render(const AVFrame *output, std::span<VAProcPipelineParameterBuffer> layers) -> VAStatus {
+    const cMutexLock lock(vaDriverMutex);
+    VAStatus status = vaBeginPicture(vaDisplay, vaContext, VaSurfaceOf(output));
+    if (status != VA_STATUS_SUCCESS) [[unlikely]] {
+        return status;
+    }
+    buffers.clear();
+    // One call per layer, as va_vpp.h wants it.
+    for (VAProcPipelineParameterBuffer &layer : layers) {
+        VABufferID buffer = VA_INVALID_ID;
+        status =
+            vaCreateBuffer(vaDisplay, vaContext, VAProcPipelineParameterBufferType, sizeof(layer), 1, &layer, &buffer);
+        if (status == VA_STATUS_SUCCESS) {
+            buffers.push_back(buffer);
+            status = vaRenderPicture(vaDisplay, vaContext, &buffer, 1);
+        }
+        if (status != VA_STATUS_SUCCESS) [[unlikely]] {
+            break;
+        }
+    }
+    const VAStatus endStatus = vaEndPicture(vaDisplay, vaContext); // a begun picture is ended even after an error
+    for (const VABufferID buffer : buffers) {
+        (void)vaDestroyBuffer(vaDisplay, buffer);
+    }
+    return status == VA_STATUS_SUCCESS ? endStatus : status;
 }

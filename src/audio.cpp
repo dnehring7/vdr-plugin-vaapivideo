@@ -565,7 +565,7 @@ auto cAudioProcessor::EnqueueData(const uint8_t *data, size_t size, int64_t pts)
             return false;
         }
 
-        packetQueue.push(packet.release());
+        packetQueue.push(std::move(packet));
         publishedQueueSize.store(packetQueue.size(), std::memory_order_relaxed);
         queuedSinceClear.store(true, std::memory_order_relaxed);
     }
@@ -868,7 +868,7 @@ auto cAudioProcessor::Action() -> void {
             if (packetQueue.empty()) {
                 drainNow = true; // PerformDrain() consumes the request, so a racing pause or Clear() still counts
             } else {
-                packet.reset(packetQueue.front());
+                packet = std::move(packetQueue.front());
                 packetQueue.pop();
             }
             publishedQueueSize.store(packetQueue.size(), std::memory_order_relaxed);
@@ -1830,10 +1830,7 @@ auto cAudioProcessor::ClearPacketQueue() -> void {
 }
 
 auto cAudioProcessor::ClearPacketQueueLocked() -> void {
-    while (!packetQueue.empty()) {
-        const std::unique_ptr<AVPacket, FreeAVPacket> dropped{packetQueue.front()};
-        packetQueue.pop();
-    }
+    packetQueue = {};
     publishedQueueSize.store(0, std::memory_order_relaxed);
 }
 

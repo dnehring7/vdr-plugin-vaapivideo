@@ -12,7 +12,9 @@
 #include "hyperion.h"
 #include "common.h"
 #include "config.h"
+#include "decoder.h"
 #include "display.h"
+#include "filter.h"
 
 // C++ Standard Library
 #include <algorithm>
@@ -53,7 +55,6 @@ extern "C" {
 #include <libavutil/buffer.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
-#include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/pixfmt.h>
 }
 #pragma GCC diagnostic pop
@@ -320,7 +321,7 @@ auto cHyperionClient::Action() -> void {
             bool current = false; // the picture on screen is the one in imagePacket
             if (nowMs >= captureRetryDueMs) {
                 const cVaapiDisplay::ShownSurface shown = display->RefShownSurface(imageSerial);
-                if (shown.frame && Capture(*shown.frame, shown.hdrKind)) {
+                if (shown.frame && Capture(*shown.frame->avFrame, shown.hdrKind)) {
                     imageSerial = shown.serial;
                     imageUnsent = true;
                 }
@@ -1702,38 +1703,22 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     const VAProcColorStandardType standard = hdr ? VAProcColorStandardBT2020 : VAProcColorStandardBT709;
     const VARectangle region{
         .x = 0, .y = 0, .width = static_cast<uint16_t>(frame.width), .height = static_cast<uint16_t>(frame.height)};
-    // FFmpeg VAAPI ABI: data[3] carries the VASurfaceID as pointer bits, not an address.
     VAProcPipelineParameterBuffer params{};
-    params.surface = static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(frame.data[3]));
+    params.surface = VaSurfaceOf(&frame);
     params.surface_region = &region;
     params.surface_color_standard = standard;
     params.output_color_standard = standard;
     params.filter_flags = VA_FILTER_SCALING_FAST;
     params.input_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
     params.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
-    const auto target = static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(scaledFrame->data[3]));
 
+    if (const VAStatus status = scaler->Render(scaledFrame.get(), {&params, 1}); status != VA_STATUS_SUCCESS)
+        [[unlikely]] {
+        ReportCaptureFailure("VPP scale", vaErrorStr(status));
+        return false;
+    }
     {
-        // One VADisplay must not be driven from two threads at once (see cVaapiDisplay::GetVaDriverMutex()).
         const cMutexLock vaLock(&display->GetVaDriverMutex());
-        VABufferID buffer = VA_INVALID_ID;
-        VAStatus status = vaCreateBuffer(vaDisplay, vaContext, VAProcPipelineParameterBufferType, sizeof(params), 1,
-                                         &params, &buffer);
-        if (status == VA_STATUS_SUCCESS) {
-            status = vaBeginPicture(vaDisplay, vaContext, target);
-            if (status == VA_STATUS_SUCCESS) {
-                status = vaRenderPicture(vaDisplay, vaContext, &buffer, 1);
-                const VAStatus endStatus = vaEndPicture(vaDisplay, vaContext);
-                status = status == VA_STATUS_SUCCESS ? endStatus : status;
-            }
-            if (const VAStatus destroyStatus = vaDestroyBuffer(vaDisplay, buffer); status == VA_STATUS_SUCCESS) {
-                status = destroyStatus;
-            }
-        }
-        if (status != VA_STATUS_SUCCESS) [[unlikely]] {
-            ReportCaptureFailure("VPP scale", vaErrorStr(status));
-            return false;
-        }
         if (const int ret = av_hwframe_transfer_data(downloadFrame.get(), scaledFrame.get(), 0); ret < 0) [[unlikely]] {
             ReportCaptureFailure("download", AvErr(ret).data());
             return false;
@@ -1748,21 +1733,12 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
 }
 
 [[nodiscard]] auto cHyperionClient::InitializeScaler() -> bool {
-    framesRef.reset(av_hwframe_ctx_alloc(hwDeviceRef.get()));
     downloadFrame.reset(av_frame_alloc());
-    std::unique_ptr<AVFrame, FreeAVFrame> surface{av_frame_alloc()};
-    if (!framesRef || !downloadFrame || !surface) [[unlikely]] {
+    scaledFrame.reset(av_frame_alloc());
+    if (!downloadFrame || !scaledFrame) [[unlikely]] {
         ReportCaptureFailure("VPP setup", "out of memory");
         return false;
     }
-    auto *frames = HwFramesContextOf(framesRef.get());
-    frames->format = AV_PIX_FMT_VAAPI;
-    frames->sw_format = AV_PIX_FMT_NV12;
-    frames->width = HYPERION_VPP_WIDTH;
-    frames->height = HYPERION_VPP_HEIGHT;
-    frames->initial_pool_size = 1;
-    vaDisplay = static_cast<AVVAAPIDeviceContext *>(frames->device_ctx->hwctx)->display;
-
     downloadFrame->format = AV_PIX_FMT_NV12;
     downloadFrame->width = HYPERION_VPP_WIDTH;
     downloadFrame->height = HYPERION_VPP_HEIGHT;
@@ -1771,32 +1747,17 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
         return false;
     }
 
-    // The sequence of FFmpeg's VPP filters (frames pool, config, context on its surface): a VPP context made otherwise
-    // on the shared VADisplay breaks later contexts on iHD (see ProbeGpuCaps()).
-    const cMutexLock vaLock(&display->GetVaDriverMutex());
-    if (const int ret = av_hwframe_ctx_init(framesRef.get()); ret < 0) [[unlikely]] {
-        ReportCaptureFailure("surface pool", AvErr(ret).data());
+    scaler = std::make_unique<cVppContext>(display->GetVaDriverMutex());
+    if (const std::string failure =
+            scaler->Initialize(hwDeviceRef.get(), AV_PIX_FMT_NV12, HYPERION_VPP_WIDTH, HYPERION_VPP_HEIGHT, 1);
+        !failure.empty()) [[unlikely]] {
+        ReportCaptureFailure("VPP setup", failure.c_str());
         return false;
     }
-    if (const int ret = av_hwframe_get_buffer(framesRef.get(), surface.get(), 0); ret < 0) [[unlikely]] {
+    if (const int ret = scaler->GetSurface(scaledFrame.get()); ret < 0) [[unlikely]] {
         ReportCaptureFailure("surface", AvErr(ret).data());
         return false;
     }
-    auto target = static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(surface->data[3]));
-    if (const VAStatus status = vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &vaConfig);
-        status != VA_STATUS_SUCCESS) [[unlikely]] {
-        vaConfig = VA_INVALID_ID;
-        ReportCaptureFailure("VPP config", vaErrorStr(status));
-        return false;
-    }
-    if (const VAStatus status = vaCreateContext(vaDisplay, vaConfig, HYPERION_VPP_WIDTH, HYPERION_VPP_HEIGHT,
-                                                VA_PROGRESSIVE, &target, 1, &vaContext);
-        status != VA_STATUS_SUCCESS) [[unlikely]] {
-        vaContext = VA_INVALID_ID;
-        ReportCaptureFailure("VPP context", vaErrorStr(status));
-        return false;
-    }
-    scaledFrame = std::move(surface);
     dsyslog("vaapivideo/hyperion: VPP scaler ready -- nv12 %dx%d averaged to %dx%d", HYPERION_VPP_WIDTH,
             HYPERION_VPP_HEIGHT, HYPERION_IMAGE_WIDTH, HYPERION_IMAGE_HEIGHT);
     return true;
@@ -1804,25 +1765,8 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
 
 auto cHyperionClient::ReleaseScaler() -> void {
     downloadFrame.reset();
-    if (!framesRef) {
-        return;
-    }
-    // The pool destroys its surface with the last reference, which needs the driver lock too.
-    const cMutexLock vaLock(&display->GetVaDriverMutex());
-    if (vaContext != VA_INVALID_ID) {
-        if (const VAStatus status = vaDestroyContext(vaDisplay, vaContext); status != VA_STATUS_SUCCESS) {
-            esyslog("vaapivideo/hyperion: vaDestroyContext failed: %s", vaErrorStr(status));
-        }
-        vaContext = VA_INVALID_ID;
-    }
-    if (vaConfig != VA_INVALID_ID) {
-        if (const VAStatus status = vaDestroyConfig(vaDisplay, vaConfig); status != VA_STATUS_SUCCESS) {
-            esyslog("vaapivideo/hyperion: vaDestroyConfig failed: %s", vaErrorStr(status));
-        }
-        vaConfig = VA_INVALID_ID;
-    }
-    scaledFrame.reset();
-    framesRef.reset();
+    scaledFrame.reset(); // back to the pool, which `scaler` frees
+    scaler.reset();
 }
 
 auto cHyperionClient::ReportCaptureFailure(const char *what, const char *why) -> void {

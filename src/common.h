@@ -63,8 +63,9 @@ extern "C" {
 #error "VDR 2.6.6+ required (APIVERSNUM >= 20606)"
 #endif
 
-#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 3, 100)
-#error "FFmpeg 7.0+ required (libavcodec 61.3.100+)"
+// Before 7.1 a VAAPI filter has a fixed pool of 10 output surfaces, and the decoder's reserve holds far more.
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 19, 100)
+#error "FFmpeg 7.1+ required (libavcodec 61.19.100+)"
 #endif
 
 // ============================================================================
@@ -95,7 +96,7 @@ static_assert(VDR_SPEEDS.at(VDR_NORMAL_SPEED) == 1);
 /// Shown by "vdr -h" and in VDR's plugin list.
 inline constexpr const char *PLUGIN_DESCRIPTION = trNOOP("Hardware-accelerated video playback with VAAPI");
 inline constexpr const char *PLUGIN_NAME = "vaapivideo"; ///< VDR plugin name; GetPlugin() / CallPlugin() key
-inline constexpr const char *PLUGIN_VERSION = "1.13.0";  ///< Reported to VDR; Makefile and release CI parse this line
+inline constexpr const char *PLUGIN_VERSION = "1.14.0";  ///< Reported to VDR; Makefile and release CI parse this line
 
 // ============================================================================
 // === TRANSLATION ===
@@ -453,6 +454,12 @@ struct FreeAVCodecParserContext {
 struct FreeAVFilterGraph {
     /// Frees the graph and every filter in it.
     auto operator()(AVFilterGraph *graph) const noexcept -> void { avfilter_graph_free(&graph); }
+};
+
+/// Deleter for AVFilterGraphSegment (avfilter_graph_segment_free)
+struct FreeAVFilterGraphSegment {
+    /// Frees the parsed description; the filters it created belong to the graph.
+    auto operator()(AVFilterGraphSegment *segment) const noexcept -> void { avfilter_graph_segment_free(&segment); }
 };
 
 /// Deleter for AVFormatContext (avformat_close_input, the pairing for avformat_open_input)

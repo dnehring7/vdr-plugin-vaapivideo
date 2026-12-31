@@ -15,13 +15,14 @@ Contents:
 7. [Sync bypass](#sync-bypass)
 8. [Jitter buffer](#jitter-buffer-unified-drain)
 9. [Display prerender](#display-prerender)
-10. [Lifecycle](#lifecycle)
-11. [Stream start](#stream-start)
-12. [End of stream](#end-of-stream)
-13. [Tracing](#tracing)
-14. [Diagnostic log](#diagnostic-log)
-15. [Stream-start trace](#stream-start-trace)
-16. [Constants](#constants)
+10. [Picture in picture](#picture-in-picture)
+11. [Lifecycle](#lifecycle)
+12. [Stream start](#stream-start)
+13. [End of stream](#end-of-stream)
+14. [Tracing](#tracing)
+15. [Diagnostic log](#diagnostic-log)
+16. [Stream-start trace](#stream-start-trace)
+17. [Constants](#constants)
 
 ## Problem
 
@@ -64,8 +65,12 @@ domain, so everything downstream behaves identically.
   A seek arms `discardAudioBefore90k`, so audio anchors at the requested position and not at the
   earlier keyframe libavformat lands on, and `discardVideoBefore90k`, which flags the video preroll
   likewise: it neither costs a GOP of VPP work nor replays in slow motion, where no clock gate drops
-  it. Fast-forward entry disarms the video window, as its start frame is the keyframe at or below
-  the target. See `cVaapiMediaSource` in [src/mediaplayer.cpp](src/mediaplayer.cpp).
+  it. It ends when the DTS reaches the target, as B-frames from before it still follow the first
+  later picture. Fast-forward entry and the reverse steps disarm it (`KeepVideoPreroll()`), as they
+  show the keyframe at or below the target. MPEG-TS and MPEG-PS have no index, and libavformat lands
+  on any picture there: sound without a picture until the next keyframe, 10 s in many files. So
+  `FindKeyframe()` first reads from 1, 2, 4 … 32 s before the target to find the last keyframe up to
+  it. See `cVaapiMediaSource` in [src/mediaplayer.cpp](src/mediaplayer.cpp).
 
 Three invariants:
 
@@ -199,7 +204,7 @@ GPU VPP domain (default; every auto / off / hardware choice):
   SW decode: [bwdif|yadif] → format=nv12|p010le → [crop] → hwupload → [denoise_vaapi]
              → scale_vaapi [→ sharpness_vaapi] [→ fps]
   HW decode: [deinterlace_vaapi=rate=field] → [denoise_vaapi] → [crop]
-             → scale_vaapi [→ sharpness_vaapi] [→ fps]
+             → [scale_vaapi] [→ sharpness_vaapi] [→ fps]
 
 Hybrid SW/HW domain (a sw-* preset or debanding is active) — HW decode adds one hwdownload;
 all paths end with one hwupload:
@@ -229,9 +234,11 @@ Bracketed nodes are conditional:
   debanding costs the CPU round trip. The VPP pair skips UHD and the trick / still chain, and
   `denoise_vaapi` drops out when scaling runs in software, whose segment then holds its slot.
 - **`[crop]`**: only while a manual-zoom preset is active.
-- **`scale_vaapi`**: always present in the GPU VPP domain, where it normalizes pixel format and
-  colorimetry even without a resize. In the hybrid domain, a `sw-*` scale or sharpen pulls scaling
-  into the SW segment (`swscale`).
+- **`scale_vaapi`**: normalizes pixel format and colorimetry even without a resize. It drops out
+  where it would only copy what the node before it rendered, as with 1080i on a 1080p screen in
+  8-bit output; a progressive picture keeps the copy, so that no decoder surface is queued or
+  scanned out. In the hybrid domain, a `sw-*` scale or sharpen pulls scaling into the SW segment
+  (`swscale`).
 - **`[fps]`**: per invariant 3. It only duplicates or drops `AVFrame` references; at the chain tail
   it keeps scale, denoise and sharpen at one execution per *input* frame.
 
@@ -445,9 +452,9 @@ These guards prevent startup, re-anchor and pause stalls:
 
 - **No-clock hold (`DECODER_NO_CLOCK_HOLD_MS = 1.5 s`).** While `GetClock()` is NOPTS (audio priming
   after a `Clear()` or seek), the drain *holds* the buffer. Free-running it at VSync rate would land
-  the head far ahead the moment audio anchors, and a TS seek can hit a keyframe up to ~1 s ahead of
-  the target audio. If `jitterBuffer` fills up to one batch short of `DECODER_RESERVE_CAPACITY`, it
-  submits anyway, so a fast HW decoder cannot overflow while audio fails to start.
+  the head far ahead the moment audio anchors, as a TS carries a picture up to ~1 s before its
+  audio. If `jitterBuffer` fills up to one batch short of `DECODER_RESERVE_CAPACITY`, it submits
+  anyway, so a fast HW decoder cannot overflow while audio fails to start.
 
   The hold begins only with the first audio packet queued since the `Clear()`: a stream without
   audio (a DVD's silent clip) has no clock to wait for, and a silent lead-in must not use the hold
@@ -606,6 +613,23 @@ grace, and so does a fresh commit when:
 
 The 500 ms window only arms this grace; the 10 s idle limit above gates the log.
 
+## Picture in picture
+
+The window has no sound, so it takes no part in the A/V sync: `cVaapiPip` paces it by the system
+clock, and the main picture never waits for it.
+
+- **Schedule** (`QueuePicture`): the first picture is shown at once and the schedule starts
+  `PIP_START_DELAY_MS` (500 ms) behind it, which evens out the bursts of a variable bit rate. A
+  picture more than `PIP_LATE_MAX_MS` late or `PIP_EARLY_MAX_MS` early (a gap, a PTS jump, the drift
+  of the clocks) starts a new one. The display gets each picture `PIP_LEAD_MS` ahead of its time;
+  until then a backlog stays compressed in the receiver.
+- **Choice** (`AdvancePipLocked`): every VSync shows the newest due picture. A due time close to the
+  VSync would jitter between two of them, so a picture may come `DISPLAY_PIP_DUE_TOLERANCE_MS` early
+  once its predecessor has had its time, and otherwise as much later.
+- **Commit** (`BlendPip`): the VPP draws the window into the main picture's frame, so both share one
+  commit. A VSync without a new main picture (pause, trick play, radio) repeats the last one under a
+  changed window (`PresentPipChange`).
+
 ## Lifecycle
 
 | Event                            | EMA                         | Jitter buffer                 |
@@ -641,12 +665,12 @@ after repeated decode-failure cascades without a decoded frame
 codec, runs `Clear()` on the sink and calls `NotifyAudioChange()`.
 
 A **mediaplayer seek** calls `cVaapiDevice::FlushForSeek()`, which fans out to
-`decoder->FlushForSeek()` and `audioProcessor->Clear()`. It drains like a channel switch **but keeps
-the filter chain**: a seek does not change stream parameters, and a VPP rebuild costs ~100 ms. Only
-a chain with an `fps` node is rebuilt, since that cannot survive a seek-sized PTS jump. Opening or
-closing an entry (playlist advance does both) uses the heavier `ClearForMediaplayer()`, which always
-rebuilds the filter, as the next entry's parameters may differ. `OpenCodecWithInfo()` then tears the
-codec down fully when codec, HW/SW backend or extradata differ.
+`decoder->FlushForSeek()` and `audioProcessor->Clear()`. It drains like a channel switch, the filter
+chain included (a rebuild takes ~5 ms): a deinterlacer would still show a picture from before the
+seek and blend it into the next one. Only the converged A/V offset survives, as the fast-start seed.
+Opening or closing an entry (playlist advance does both) uses `ClearForMediaplayer()`, which keeps
+nothing. `OpenCodecWithInfo()` then tears the codec down fully when codec, HW/SW backend or
+extradata differ.
 
 Every **mediaplayer trick transition** re-anchors at the shown position via `SeekToMs()`, the same
 path as a seek. This is mandatory: exits and fast/reverse entries purge the decoded reserve (the
@@ -665,6 +689,11 @@ Fast and slow reverse feed isolated keyframes by stepping `av_seek_frame` backwa
 VDR index file, paced through `IsMediaplayerTrickDue()` (trick timer plus the one-deep trick queue,
 as on the PES path). No trick mode feeds audio or subtitle packets; `GetLookahead90k()` returns
 NOPTS outside normal play for the same reason.
+
+VDR's dvbplayer feeds keyframes only in fast forward too, as `HasIBPTrickSpeed()` stays false. Fed
+with every frame it reads ahead of the screen, and `Play()` would wait for the next keyframe. With
+either player `Play()` resumes at the picture shown: `GetLastPts()` moves on only after its
+predecessor's hold.
 
 ## Stream start
 

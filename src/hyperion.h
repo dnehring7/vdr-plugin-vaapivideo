@@ -10,6 +10,7 @@
 
 #include "common.h"
 #include "config.h"
+#include "filter.h"
 
 // C++ Standard Library
 #include <array>
@@ -21,9 +22,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-// VAAPI
-#include <va/va.h>
 
 // VDR
 #pragma GCC diagnostic push
@@ -264,9 +262,9 @@ class cHyperionClient : public cThread {
     // ========================================================================
     /// Convert @p frame, a VAAPI surface shown with @p hdrKind, into imagePacket; a failure delays the next capture.
     [[nodiscard]] auto Capture(const AVFrame &frame, StreamHdrKind hdrKind) -> bool;
-    /// Create the VPP context and its output surface; on failure the caller must call ReleaseScaler().
+    /// Create `scaler` and its frames; on failure the caller must call ReleaseScaler().
     [[nodiscard]] auto InitializeScaler() -> bool;
-    auto ReleaseScaler() -> void; ///< Destroy the VPP context and surfaces, also partly created ones
+    auto ReleaseScaler() -> void; ///< Destroy both, also partly created ones
     /// Log @p what and @p why once per run of failures, and delay the next capture by HYPERION_CAPTURE_RETRY_MS.
     auto ReportCaptureFailure(const char *what, const char *why) -> void;
 
@@ -328,12 +326,9 @@ class cHyperionClient : public cThread {
     uint64_t captureRetryDueMs{}; ///< No capture, nor surface reference, before this cTimeMs::Now()
     cVaapiDisplay *display;       ///< Borrowed; outlives this object
     std::unique_ptr<AVFrame, FreeAVFrame> downloadFrame;       ///< scaledFrame copied to system memory
-    std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef;   ///< Pool of the VPP output surface
     std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDeviceRef; ///< Own reference of the VAAPI device
-    std::unique_ptr<AVFrame, FreeAVFrame> scaledFrame;         ///< VPP output: the small NV12 surface
-    VAConfigID vaConfig{VA_INVALID_ID};                        ///< VideoProc config of vaContext
-    VAContextID vaContext{VA_INVALID_ID};                      ///< VPP context rendering into scaledFrame
-    VADisplay vaDisplay{};                                     ///< The device's VADisplay (from framesRef)
+    std::unique_ptr<AVFrame, FreeAVFrame> scaledFrame;         ///< Output of `scaler`: the small NV12 surface
+    std::unique_ptr<cVppContext> scaler;                       ///< Null until the first capture
 };
 
 #endif // VDR_VAAPIVIDEO_HYPERION_H

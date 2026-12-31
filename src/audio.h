@@ -408,8 +408,8 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     /// Action() popped a packet that has not reached ALSA yet, so an empty queue is not the end for the EOS drain.
     std::atomic<bool> packetInFlight{false};
-    std::queue<AVPacket *> packetQueue;        ///< Compressed packets awaiting decode
-    std::atomic<size_t> publishedQueueSize{0}; ///< packetQueue.size() for GetQueueSizeRelaxed()
+    std::queue<std::unique_ptr<AVPacket, FreeAVPacket>> packetQueue; ///< Compressed packets awaiting decode
+    std::atomic<size_t> publishedQueueSize{0};                       ///< packetQueue.size() for GetQueueSizeRelaxed()
     std::atomic<bool> queuedSinceClear{false}; ///< A packet was queued since the last Clear() (queueMutex writes)
     cTimeMs queueFullLogTimer;                 ///< Limits the "queue full" log to one line per 500 ms
     size_t queueLimitScale{1};                 ///< Packets per AC-3-sized queue slot: 38 for TrueHD (queueMutex)

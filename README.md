@@ -40,7 +40,7 @@ start without it.
 - **Linux kernel** 5.15+: DRM atomic modeset, universal planes, `COLOR_ENCODING` / `COLOR_RANGE`,
   `HDR_OUTPUT_METADATA`
 - **VDR** 2.6.6+: `APIVERSNUM >= 20606`
-- **FFmpeg** 7.0+: `libavcodec >= 61.3.100`, built with `--enable-vaapi`
+- **FFmpeg** 7.1+: `libavcodec >= 61.19.100`, built with `--enable-vaapi`
 - **libva** 2.22+: VA-API 1.22 (the `pkg-config` version) for `VAProfileVVCMain10`; VVC hardware is
   optional
 - **C++20 compiler**: GCC 13+ or Clang 16+ (`std::format`)
@@ -214,18 +214,18 @@ the render-node permissions (step 3).
 
 For deeper diagnostics, a standalone probe reports
 
-- decode profiles with the maximum picture size, VPP filters and surface formats;
+- the GPU: driver, engine versions and clocks;
+- decode profiles with the maximum picture size, VPP filters, deinterlacers and HDR tone mapping;
 - real 64×64 conversions between P010 and NV12 in both directions, as allocating both surfaces
-  proves neither, and HDR tone mapping including HLG → HDR10 (H2H);
-- a picture-in-picture window drawn over 8-bit and HDR video, opaque and translucent, and read back,
-  as a driver can draw it wrong without an error;
-- variable refresh rate: the kernel's `vrr_capable` / `VRR_ENABLED` and the ranges the sink
-  advertises (HDMI 2.1 game-VRR, AMD FreeSync, VESA range limits);
-- the HDR capabilities in the sink's EDID, and each DRM plane's video/OSD formats and CRTCs;
-- the link: the sink's pixel formats, deep color depths and maximum bandwidth, the pixel formats the
-  driver offers and, for an HDMI sink, which modes get 10 bpc in RGB or YCbCr 4:2:0 once HDR or
-  10-bit output asks for it;
-- color tables that another program left on the output;
+  proves neither, and a picture-in-picture window drawn over 8-bit, 10-bit and HDR video, opaque and
+  translucent, and read back, as a driver can draw it wrong without an error;
+- every connector with its state, and for a connected one the current mode, the color tables another
+  program left on it, the properties the driver offers and the HDMI 3D modes;
+- the display's EDID: name and size, HDR formats and luminance, refresh rate ranges (VESA, FreeSync,
+  HDMI 2.1 VRR), audio formats, declared latency, pixel formats, deep color and bandwidth;
+- for an HDMI display, which modes get 10 bpc (12 on older Intel GPUs) in RGB or YCbCr 4:2:0 once
+  HDR or 10-bit output asks for it;
+- each DRM plane's formats and CRTCs;
 - as root, the lanes and rate of a DisplayPort link and the current link depth, from the kernel's
   debugfs (which Secure Boot blocks on AMD).
 
@@ -237,8 +237,9 @@ It is built on demand:
     ./vaapivideo-probe /dev/dri/card1        # a specific GPU
     ./vaapivideo-probe /dev/dri/renderD128   # VAAPI only
 
-A line showing **no** means a missing driver or sink capability; compare it with the plugin log
-(`vdr -l 3`). A redirected report, or one with `NO_COLOR` set, is plain text.
+A line showing **no** means a missing driver or display capability; compare it with the plugin log
+(`vdr -l 3`). The display's serial number stays out, and so does its free text, which may repeat it:
+the report can be posted as it is. A redirected report, or one with `NO_COLOR` set, is plain text.
 
 ### 6. Configure the ALSA audio device
 
@@ -273,7 +274,7 @@ TrueHD and DTS-HD Master Audio cannot be passed through on `default` nor on the 
 - `-m DIR`, `--media-dir=DIR`: start folder of the mediaplayer's file browser (default `/`); deletes
   stay inside it.
 - `-r WxH@R`, `--resolution=WxH@R`: the **default** mode (default `1920x1080@50`), at most 3840×2160
-  and 23–120 Hz. It is set at startup, serves as the fallback of
+  and 23–240 Hz. It is set at startup, serves as the fallback of
   [display mode switching](#display-mode-switching), and returns when playback ends. The rate is
   whole Hz: `@60` takes 60.000 where the display offers it, else 59.94. If the connector does not
   offer the mode, the display's preferred mode is used.
@@ -673,7 +674,7 @@ The player keeps resume bookmarks for the five most recently stopped files in `s
 
 - Starting such a file again, from the browser or SVDRP `PLAY`, resumes at its saved position.
 - A file played to the end or skipped gives up its bookmark, so the slots go to files with something
-  left to watch, and an album usually takes one. A file that breaks off keeps it.
+  left to watch, and an album usually takes one. A file that breaks off resumes from there.
 - A playlist or a folder resumes in the most recently stopped of its entries.
 - A song played on its own starts over, unless it lasts 20 minutes or more (an audiobook, a long
   mix).
@@ -772,6 +773,10 @@ it defines 4:2:0 for 4K 50/60 Hz only):
   menu text). That needs a display that takes it and a driver with the `color format` property (AMD,
   kernel 7.3+). Everywhere else, Intel included, 4K 50/60 Hz runs with 8 bits, in HDR too. YCbCr
   4:2:2 is no way out: `i915` does not offer it, and `amdgpu` refuses it or falls back to 8 bits.
+- **Older Intel GPUs** (up to Comet Lake and Gemini Lake) have no 10 bits on a native HDMI port,
+  only 8 or 12, so there the plugin asks for 12. That takes 1.5 times the 8-bit clock: 223 MHz in
+  1080p 50/60 Hz, 446 MHz in 4K 24/25/30 Hz. Only Gemini Lake has room for the latter, and of these
+  GPUs only it can show 10-bit video.
 - **A film with 24 frames** gets its 10 bits over HDMI 2.0 once `Match refresh rate` switches the
   display to 24 Hz.
 - **HDMI 2.1** has room for 10-bit RGB even at 4K 120 Hz, but only with its new transmission mode
@@ -817,10 +822,10 @@ gets the HDMI 3D variant of its output mode, whether mode matching is on or off.
 switches by itself, and Stop returns to 2D. The plugin never guesses from the file name or the
 picture; that is left to the TV's own detection.
 
-- **Displays**: the kernel offers 3D variants only on a native HDMI port (not DisplayPort or LSPCON)
-  to a sink that announces 3D, and only for the timings HDMI 1.4 defines. TVs typically take
-  top/bottom at 1080p50/60 but side-by-side only at 1080p24. Without a variant the file plays as
-  encoded.
+- **Displays**: the kernel offers 3D variants only on a native HDMI port of an Intel GPU (`amdgpu`
+  has none, nor do DisplayPort and LSPCON) to a sink that announces 3D, and only for the timings
+  HDMI 1.4 defines. TVs typically take top/bottom at 1080p50/60 but side-by-side only at 1080p24.
+  Without a variant the file plays as encoded.
 - **Picture**: the frame stays packed; a full-resolution pair (side-by-side 2.5:1 or wider,
   top/bottom narrower than 1.5:1) is scaled to fit the screen. The OSD is not drawn per eye.
 - **Not supported**: MV-HEVC plays its base view in 2D, as FFmpeg decodes the second view only in
@@ -1410,9 +1415,9 @@ selection, HDR routing and A/V sync do not depend on the path.
 
 The filters in brackets are conditional: the deinterlacer for interlaced input, `denoise_vaapi` /
 `sharpness_vaapi` for a `hardware` choice, `crop` for the manual zoom, and `fps` when the source
-rate differs from the display's. A `software:` choice adds one download → software filters → upload
-block in front of `scale_vaapi`, and software scaling replaces that node, see
-[AVSYNC.md](AVSYNC.md#filter-pipeline).
+rate differs from the display's. `scale_vaapi` drops out where it would only copy the deinterlacer's
+picture. A `software:` choice adds one download → software filters → upload block in front of
+`scale_vaapi`, and software scaling replaces that node, see [AVSYNC.md](AVSYNC.md#filter-pipeline).
 
 A picture in picture has a receiver, a decoder and a small filter chain of its own; the display
 thread draws its due picture into the main one in a second VPP pass, which runs only while a window
@@ -1435,7 +1440,7 @@ sync design.
 | `src/decoder.cpp`      | VAAPI decode and presentation threads, A/V sync controller              |
 | `src/device.cpp`       | VDR device, PES routing, hardware init/teardown, mediaplayer feed       |
 | `src/display.cpp`      | DRM atomic mode-setting, PRIME import, page-flip thread, PIP blending   |
-| `src/filter.cpp`       | FFmpeg filter graph, hardware and software                              |
+| `src/filter.cpp`       | FFmpeg filter graph, hardware and software; VPP jobs outside of it      |
 | `src/hyperion.cpp`     | Ambient light: picture tap, FlatBuffers stream, effects over JSON-RPC   |
 | `src/image.cpp`        | Pictures: decode, orientation, colors, one master, letterboxed canvas   |
 | `src/mediaplayer.cpp`  | libavformat demux, file browser, replay control and bar                 |

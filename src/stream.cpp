@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -28,6 +29,7 @@ extern "C" {
 #include <libavcodec/codec.h>
 #include <libavcodec/codec_id.h>
 #include <libavcodec/defs.h>
+#include <libavutil/buffer.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixfmt.h>
 }
@@ -37,40 +39,66 @@ extern "C" {
 // === BACKEND SELECTION TABLES ===
 // ============================================================================
 
-auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool {
-    return std::ranges::find(STREAM_AUDIO_PASSTHROUGH_TABLE, codec) != STREAM_AUDIO_PASSTHROUGH_TABLE.end();
-}
-
-auto SelectVaapiPixelFormat(AVCodecContext * /*ctx*/, const AVPixelFormat *formats) -> AVPixelFormat {
-    for (const AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
-        if (*format == AV_PIX_FMT_VAAPI) {
-            return AV_PIX_FMT_VAAPI;
-        }
-    }
-    return AV_PIX_FMT_NONE;
-}
-
-auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::* {
-    // MPEG-2 4:2:2 (XDCAM HD422, IMX) has neither a VA-API profile nor an FFmpeg hwaccel.
-    if (info.codecId == AV_CODEC_ID_MPEG2VIDEO && (info.mpeg2Chroma422 || info.profile == AV_PROFILE_MPEG2_422)) {
-        return nullptr;
-    }
-    for (const auto &row : STREAM_VIDEO_BACKEND_TABLE) {
-        if (row.codecId != info.codecId) {
-            continue;
-        }
-        if (row.bitDepth != info.bitDepth) {
-            continue;
-        }
-        if (row.profile != AV_PROFILE_UNKNOWN && row.profile != info.profile) {
-            continue;
-        }
-        return row.flag;
-    }
-    return nullptr;
-}
-
 namespace {
+
+/// One row of STREAM_VIDEO_BACKEND_TABLE. A new codec needs a GpuCaps flag, a row and a case in ProbeGpuCaps().
+struct VideoBackendCap {
+    AVCodecID codecId;   ///< Codec to match
+    int profile;         ///< Profile to match; AV_PROFILE_UNKNOWN = any
+    BitDepth bitDepth;   ///< Bit depth to match
+    bool GpuCaps::*flag; ///< Set by ProbeGpuCaps() when the driver offers this combination
+};
+
+/// Codecs with an IEC61937 wrapper (AC-4 and MPEG-H once FFmpeg's spdif muxer has one). DTS covers DTS-HD, which FFmpeg
+/// tells apart only by profile. AudioSinkCaps::CanDecode() tells what the sink takes.
+constexpr std::array<AVCodecID, 6> STREAM_AUDIO_PASSTHROUGH_TABLE{{
+    AV_CODEC_ID_AC3,
+    AV_CODEC_ID_EAC3,
+    AV_CODEC_ID_DTS,
+    AV_CODEC_ID_TRUEHD,
+    AV_CODEC_ID_AC4,
+    AV_CODEC_ID_MPEGH_3D_AUDIO,
+}};
+
+/// GpuCaps flag per codec, profile and bit depth: the first matching row wins, so the most specific go first.
+constexpr std::array<VideoBackendCap, 11> STREAM_VIDEO_BACKEND_TABLE{{
+    {.codecId = AV_CODEC_ID_MPEG2VIDEO,
+     .profile = AV_PROFILE_UNKNOWN,
+     .bitDepth = BitDepth::k8,
+     .flag = &GpuCaps::hwMpeg2},
+    {.codecId = AV_CODEC_ID_H264,
+     .profile = AV_PROFILE_H264_HIGH_10,
+     .bitDepth = BitDepth::k10,
+     .flag = &GpuCaps::hwH264High10},
+    {.codecId = AV_CODEC_ID_H264, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwH264},
+    {.codecId = AV_CODEC_ID_HEVC,
+     .profile = AV_PROFILE_HEVC_MAIN_10,
+     .bitDepth = BitDepth::k10,
+     .flag = &GpuCaps::hwHevcMain10},
+    {.codecId = AV_CODEC_ID_HEVC, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwHevc},
+    {.codecId = AV_CODEC_ID_AV1,
+     .profile = AV_PROFILE_AV1_MAIN,
+     .bitDepth = BitDepth::k10,
+     .flag = &GpuCaps::hwAv1Main10},
+    {.codecId = AV_CODEC_ID_AV1, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwAv1},
+    {.codecId = AV_CODEC_ID_VP9,
+     .profile = AV_PROFILE_VP9_2,
+     .bitDepth = BitDepth::k10,
+     .flag = &GpuCaps::hwVp9Profile2},
+    {.codecId = AV_CODEC_ID_VP9, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwVp9},
+    {.codecId = AV_CODEC_ID_VVC,
+     .profile = AV_PROFILE_UNKNOWN,
+     .bitDepth = BitDepth::k10,
+     .flag = &GpuCaps::hwVvcMain10},
+    {.codecId = AV_CODEC_ID_VVC, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwVvc},
+}};
+
+// A null flag would silently select software decode.
+static_assert(std::ranges::all_of(STREAM_VIDEO_BACKEND_TABLE,
+                                  [](const VideoBackendCap &c) constexpr noexcept -> bool {
+                                      return c.flag != nullptr;
+                                  }),
+              "STREAM_VIDEO_BACKEND_TABLE has a row with a null GpuCaps flag pointer");
 
 /// True if @p codec decodes on a VAAPI hw_device_ctx.
 [[nodiscard]] auto HasVaapiHwConfig(const AVCodec *codec) noexcept -> bool {
@@ -100,7 +128,58 @@ namespace {
     return nullptr;
 }
 
+/// AVCodecContext::get_format callback: VAAPI surfaces or an error, never software decoding unnoticed.
+[[nodiscard]] auto SelectVaapiPixelFormat(AVCodecContext * /*ctx*/, const AVPixelFormat *formats) -> AVPixelFormat {
+    for (const AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
+        if (*format == AV_PIX_FMT_VAAPI) {
+            return AV_PIX_FMT_VAAPI;
+        }
+    }
+    return AV_PIX_FMT_NONE;
+}
+
+/// The GpuCaps member that gates hardware decode of @p info, read as caps.*(result); nullptr = software decode.
+[[nodiscard]] auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::* {
+    // MPEG-2 4:2:2 (XDCAM HD422, IMX) has neither a VA-API profile nor an FFmpeg hwaccel.
+    if (info.codecId == AV_CODEC_ID_MPEG2VIDEO && (info.mpeg2Chroma422 || info.profile == AV_PROFILE_MPEG2_422)) {
+        return nullptr;
+    }
+    for (const auto &row : STREAM_VIDEO_BACKEND_TABLE) {
+        if (row.codecId != info.codecId) {
+            continue;
+        }
+        if (row.bitDepth != info.bitDepth) {
+            continue;
+        }
+        if (row.profile != AV_PROFILE_UNKNOWN && row.profile != info.profile) {
+            continue;
+        }
+        return row.flag;
+    }
+    return nullptr;
+}
+
 } // namespace
+
+auto CreateVideoDecoder(const VideoDecoderChoice &choice, const AVBufferRef *hwDeviceRef)
+    -> std::unique_ptr<AVCodecContext, FreeAVCodecContext> {
+    std::unique_ptr<AVCodecContext, FreeAVCodecContext> ctx{avcodec_alloc_context3(choice.codec)};
+    if (ctx && choice.hardware) {
+        // The GPU parallelizes the decode itself; slice threads would only contend on the VA driver. In software
+        // thread_count stays at lavc's auto (libdav1d honors it via FF_CODEC_CAP_AUTO_THREADS).
+        ctx->thread_count = 1;
+        ctx->get_format = SelectVaapiPixelFormat;
+        ctx->hw_device_ctx = av_buffer_ref(hwDeviceRef);
+        if (ctx->hw_device_ctx == nullptr) [[unlikely]] {
+            return nullptr;
+        }
+    }
+    return ctx;
+}
+
+auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool {
+    return std::ranges::find(STREAM_AUDIO_PASSTHROUGH_TABLE, codec) != STREAM_AUDIO_PASSTHROUGH_TABLE.end();
+}
 
 auto SelectVideoDecoder(const VideoStreamInfo &info, const GpuCaps &caps) noexcept -> VideoDecoderChoice {
     if (const auto capFlag = SelectVideoBackendCap(info); capFlag != nullptr && caps.*capFlag) {

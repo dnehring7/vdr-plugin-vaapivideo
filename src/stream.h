@@ -15,9 +15,8 @@
 #include "common.h"
 
 // C++ Standard Library
-#include <algorithm>
-#include <array>
 #include <cstdint>
+#include <memory>
 #include <span>
 
 // ============================================================================
@@ -88,79 +87,18 @@ struct VideoStreamInfo {
 // === BACKEND SELECTION TABLES ===
 // ============================================================================
 
-/// One row of STREAM_VIDEO_BACKEND_TABLE. A new codec needs a GpuCaps flag, a row and a case in ProbeGpuCaps().
-struct VideoBackendCap {
-    AVCodecID codecId;   ///< Codec to match
-    int profile;         ///< Profile to match; AV_PROFILE_UNKNOWN = any
-    BitDepth bitDepth;   ///< Bit depth to match
-    bool GpuCaps::*flag; ///< Set by ProbeGpuCaps() when the driver offers this combination
-};
-
-/// GpuCaps flag per codec, profile and bit depth: the first matching row wins, so the most specific go first.
-inline constexpr std::array<VideoBackendCap, 11> STREAM_VIDEO_BACKEND_TABLE{{
-    {.codecId = AV_CODEC_ID_MPEG2VIDEO,
-     .profile = AV_PROFILE_UNKNOWN,
-     .bitDepth = BitDepth::k8,
-     .flag = &GpuCaps::hwMpeg2},
-    {.codecId = AV_CODEC_ID_H264,
-     .profile = AV_PROFILE_H264_HIGH_10,
-     .bitDepth = BitDepth::k10,
-     .flag = &GpuCaps::hwH264High10},
-    {.codecId = AV_CODEC_ID_H264, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwH264},
-    {.codecId = AV_CODEC_ID_HEVC,
-     .profile = AV_PROFILE_HEVC_MAIN_10,
-     .bitDepth = BitDepth::k10,
-     .flag = &GpuCaps::hwHevcMain10},
-    {.codecId = AV_CODEC_ID_HEVC, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwHevc},
-    {.codecId = AV_CODEC_ID_AV1,
-     .profile = AV_PROFILE_AV1_MAIN,
-     .bitDepth = BitDepth::k10,
-     .flag = &GpuCaps::hwAv1Main10},
-    {.codecId = AV_CODEC_ID_AV1, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwAv1},
-    {.codecId = AV_CODEC_ID_VP9,
-     .profile = AV_PROFILE_VP9_2,
-     .bitDepth = BitDepth::k10,
-     .flag = &GpuCaps::hwVp9Profile2},
-    {.codecId = AV_CODEC_ID_VP9, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwVp9},
-    {.codecId = AV_CODEC_ID_VVC,
-     .profile = AV_PROFILE_UNKNOWN,
-     .bitDepth = BitDepth::k10,
-     .flag = &GpuCaps::hwVvcMain10},
-    {.codecId = AV_CODEC_ID_VVC, .profile = AV_PROFILE_UNKNOWN, .bitDepth = BitDepth::k8, .flag = &GpuCaps::hwVvc},
-}};
-
-// A null flag would silently select software decode.
-static_assert(std::ranges::all_of(STREAM_VIDEO_BACKEND_TABLE,
-                                  [](const VideoBackendCap &c) constexpr noexcept -> bool {
-                                      return c.flag != nullptr;
-                                  }),
-              "STREAM_VIDEO_BACKEND_TABLE has a row with a null GpuCaps flag pointer");
-
-/// Codecs with an IEC61937 wrapper (AC-4 and MPEG-H once FFmpeg's spdif muxer has one). DTS covers DTS-HD, which FFmpeg
-/// tells apart only by profile. AudioSinkCaps::CanDecode() tells what the sink takes.
-inline constexpr std::array<AVCodecID, 6> STREAM_AUDIO_PASSTHROUGH_TABLE{{
-    AV_CODEC_ID_AC3,
-    AV_CODEC_ID_EAC3,
-    AV_CODEC_ID_DTS,
-    AV_CODEC_ID_TRUEHD,
-    AV_CODEC_ID_AC4,
-    AV_CODEC_ID_MPEGH_3D_AUDIO,
-}};
-
-/// True iff @p codec is in STREAM_AUDIO_PASSTHROUGH_TABLE; the sink is not asked.
-[[nodiscard]] auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool;
-
-/// AVCodecContext::get_format callback for VAAPI surfaces; without it FFmpeg may silently decode in software.
-[[nodiscard]] auto SelectVaapiPixelFormat(AVCodecContext *ctx, const AVPixelFormat *formats) -> AVPixelFormat;
-
-/// The GpuCaps member that gates hardware decode of @p info, read as caps.*(result); nullptr = software decode.
-[[nodiscard]] auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::*;
-
 /// SelectVideoDecoder() result.
 struct VideoDecoderChoice {
     const AVCodec *codec{}; ///< Null when FFmpeg has no decoder at all
-    bool hardware{};        ///< @c codec runs on the GPU: open it with a hw_device_ctx and SelectVaapiPixelFormat()
+    bool hardware{};        ///< @c codec runs on the GPU
 };
+
+/// A context for @p choice, set up for the GPU where it says so and still to be opened; null when out of memory.
+[[nodiscard]] auto CreateVideoDecoder(const VideoDecoderChoice &choice, const AVBufferRef *hwDeviceRef)
+    -> std::unique_ptr<AVCodecContext, FreeAVCodecContext>;
+
+/// True iff @p codec has an IEC61937 wrapper; the sink is not asked.
+[[nodiscard]] auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool;
 
 /// The FFmpeg decoder for @p info, on the GPU where @p caps and FFmpeg both allow it.
 [[nodiscard]] auto SelectVideoDecoder(const VideoStreamInfo &info, const GpuCaps &caps) noexcept -> VideoDecoderChoice;

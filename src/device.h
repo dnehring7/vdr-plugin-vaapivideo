@@ -16,7 +16,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,9 +45,9 @@ struct VideoStreamInfo;
 
 /// VAAPI hardware context shared with the decoder and display subsystems.
 struct VaapiContext {
-    GpuCaps caps{};             ///< GPU decode and VPP capabilities, filled once per attach
-    int drmFd{-1};              ///< DRM file descriptor, borrowed from cVaapiDevice
-    AVBufferRef *hwDeviceRef{}; ///< VAAPI hardware device (owned)
+    GpuCaps caps{}; ///< GPU decode and VPP capabilities, filled once per attach
+    int drmFd{-1};  ///< DRM file descriptor, borrowed from cVaapiDevice
+    std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDeviceRef; ///< VAAPI hardware device
 };
 
 // ============================================================================
@@ -64,23 +63,6 @@ struct DisplayModeCandidate {
     bool preferred{};          ///< The sink's native timing (DRM_MODE_TYPE_PREFERRED)
     uint32_t refreshMilliHz{}; ///< Exact rate from ModeRefreshMilliHz(), never the truncated vrefresh
     uint32_t width{};          ///< hdisplay (px)
-};
-
-/// Outcome of SelectDisplayMode().
-struct DisplayModeMatch {
-    int index{-1};      ///< Candidate index; < 0: no usable candidate, keep the current mode
-    std::string reason; ///< One-line explanation for the log and SVDRP MODE
-};
-
-/// Snapshot of the mode-switching policy, one per evaluation, so none sees a half-applied setup change.
-struct DisplayModePolicy {
-    uint32_t defaultHeight{};         ///< Height of the fallback mode, the `--resolution` one
-    uint32_t defaultRefreshMilliHz{}; ///< Refresh of the fallback mode
-    uint32_t defaultWidth{};          ///< Width of the fallback mode
-    bool matchRefresh{};              ///< Track the source frame rate
-    bool matchResolution{};           ///< Track the source coded size
-    uint32_t maxRefreshMilliHz{};     ///< Ceiling for the k*source search (k==1 may exceed it)
-    uint32_t minHeight{};             ///< Floor for the resolution search
 };
 
 /// Playback path a request came from; selects the scope switch that gates it.
@@ -102,34 +84,6 @@ struct StreamModeRequest {
     /// False while any field is unknown.
     [[nodiscard]] auto IsValid() const noexcept -> bool { return width > 0 && height > 0 && rateMilliHz > 0; }
 };
-
-/// Digest a connector's raw mode list into the matchable subset.
-///
-/// Drops interlaced modes, 3D twins, picture aspects more than 2% off @p defaultMode's (a stray 4:3 timing would
-/// stretch the picture), CEA/DMT duplicates and pixel-repetition rasters such as 1440x576.
-[[nodiscard]] auto BuildModeCandidates(std::span<const drmModeModeInfo> modes, const drmModeModeInfo &defaultMode)
-    -> std::vector<DisplayModeCandidate>;
-
-/// Label of a PlaybackSource for the log and SVDRP MODE.
-[[nodiscard]] constexpr auto PlaybackSourceName(PlaybackSource source) noexcept -> const char * {
-    switch (source) {
-        case PlaybackSource::LiveTv:
-            return "live";
-        case PlaybackSource::Replay:
-            return "replay";
-        case PlaybackSource::Mediaplayer:
-            return "mediaplayer";
-    }
-    return "?"; // unreachable for a valid value; silences the control-reaches-end warning
-}
-
-/// Pick the connector mode that best serves @p request under @p policy.
-///
-/// Resolution first: the smallest candidate that covers the coded size, never below policy.minHeight (the panel's
-/// native height pins the resolution). Then the HIGHEST integer multiple k*source at or below policy.maxRefreshMilliHz
-/// (k==1 may exceed it), exactly or else within 0.5%: 25p lands on 50 Hz, 24p stays at 24 unless the panel offers 48.
-[[nodiscard]] auto SelectDisplayMode(std::span<const DisplayModeCandidate> candidates, const StreamModeRequest &request,
-                                     const DisplayModePolicy &policy) -> DisplayModeMatch;
 
 // ============================================================================
 // === DRM DEVICES ===
@@ -265,9 +219,9 @@ class cVaapiDevice : public cDevice {
     // === MEDIAPLAYER FEED ===
     // ========================================================================
     // Entry points for the libavformat mediaplayer, which never touches the decoder or audioProcessor itself.
-    /// Heavy flush when an entry closes or fails to open: drops the queues AND the filter chain.
+    /// Flush when an entry closes or fails to open: nothing of it survives.
     auto ClearForMediaplayer() -> void;
-    /// Light flush at a seek: drops the queues but keeps the filter chain (unless it holds an fps filter).
+    /// Flush at a seek inside the entry: the A/V offset survives, see cVaapiDecoder::FlushForSeek().
     auto FlushForSeek() -> void;
     /// Audio master clock in 90 kHz ticks; AV_NOPTS_VALUE until audio anchors and after Clear().
     [[nodiscard]] auto GetAudioClock() const noexcept -> int64_t;
@@ -332,9 +286,6 @@ class cVaapiDevice : public cDevice {
     [[nodiscard]] auto GrabImage(int &Size, bool Jpeg = true, int Quality = -1, int SizeX = -1, int SizeY = -1)
         -> uchar * override;
     [[nodiscard]] auto HasDecoder() const -> bool override; ///< True when a VAAPI codec context is open and ready
-    /// True while the replay carries video, whose I/B/P frames the decoder paces in trick mode. False for an audio-only
-    /// replay, which PlayTrickAudio() paces on VDR's seeking path.
-    [[nodiscard]] auto HasIBPTrickSpeed() -> bool override;
     /// Drop the queued audio tail. Persistent mute is VDR's SetVolumeDevice(0).
     auto Mute() -> void override;
     auto Play() -> void override; ///< Resume normal playback: clear trick speed and unpause
@@ -347,8 +298,10 @@ class cVaapiDevice : public cDevice {
     auto SetVideoDisplayFormat(eVideoDisplayFormat VideoDisplayFormat)
         -> void override; ///< DVD subpicture variant for the display's own shape, not for Setup.VideoFormat's TV
     auto StillPicture(const uchar *Data, int Length)
-        -> void override;                                      ///< Decode and hold one I-frame, TS or PES, as a still
-    auto TrickSpeed(int Speed, bool Forward) -> void override; ///< Enter trick mode at the given VDR speed
+        -> void override; ///< Decode and hold one I-frame, TS or PES, as a still
+    /// Enter trick mode at the given VDR speed. HasIBPTrickSpeed() stays false: VDR then fast-forwards by keyframes and
+    /// Play() restarts at the one shown. With every frame fed, VDR reads ahead, and Play() waits for the next keyframe.
+    auto TrickSpeed(int Speed, bool Forward) -> void override;
 
   protected:
     // ========================================================================

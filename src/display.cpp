@@ -20,6 +20,7 @@
 #include "config.h"
 #include "decoder.h"
 #include "filter.h"
+#include "image.h"
 
 // C++ Standard Library
 #include <algorithm>
@@ -60,7 +61,6 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/hwcontext_vaapi.h>
-#include <libavutil/imgutils.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
@@ -101,6 +101,9 @@ constexpr int DISPLAY_DRAIN_ITERATION_LIMIT = 10; ///< Bound on the event drain 
 constexpr uint32_t DISPLAY_FLIP_COMMIT_FLAGS = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
 /// Force-clears flipPending when the kernel swallowed the page-flip event.
 constexpr uint64_t DISPLAY_FLIP_STUCK_MS = 200;
+/// Longest single wait for that event: above the 41.7 ms between two flips at 23.976 Hz, so each costs one wakeup, and
+/// short enough for Shutdown() and the stuck check.
+constexpr int DISPLAY_FLIP_POLL_MS = 50;
 /// BeginStreamSwitch()'s flip wait: tolerates one missed flip. In VSyncs, as one flip takes 41.7 ms at 23.976 Hz.
 constexpr uint32_t DISPLAY_FLIP_TIMEOUT_VSYNCS = 2;
 /// Display-loop round that counts as a freeze: above the longest modeset, below the ~10 s for which a GPU hang blocks a
@@ -287,9 +290,8 @@ cVaapiDisplay::~cVaapiDisplay() noexcept { Shutdown(); }
     flipPendingSinceMs.store(0, std::memory_order_release);
     stopping.store(false, std::memory_order_release);
 
-    // A local guard until init succeeds: Shutdown(), which drops the reference, returns early after a failed init.
-    std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDeviceGuard{av_buffer_ref(hwDeviceArg)};
-    if (!hwDeviceGuard) {
+    hwDeviceRef.reset(av_buffer_ref(hwDeviceArg));
+    if (!hwDeviceRef) {
         esyslog("vaapivideo/display: failed to reference the VAAPI device");
         return false;
     }
@@ -320,7 +322,6 @@ cVaapiDisplay::~cVaapiDisplay() noexcept { Shutdown(); }
         return false;
     }
 
-    hwDeviceRef = hwDeviceGuard.release();
     initialized.store(true, std::memory_order_release);
     Start();
     return true;
@@ -411,11 +412,9 @@ auto cVaapiDisplay::Shutdown() -> void {
     }
     pipCanvas.reset();
     blankFb = DrmFramebuffer{};
+    hwDeviceRef.reset();
 
     // Blobs only now that the CRTC is disabled: the kernel references the mode blob while ACTIVE=1.
-    if (hwDeviceRef) {
-        av_buffer_unref(&hwDeviceRef);
-    }
     if (modeBlobId != 0 && drmFd >= 0) {
         drmModeDestroyPropertyBlob(drmFd, modeBlobId);
         modeBlobId = 0;
@@ -484,10 +483,8 @@ auto cVaapiDisplay::Shutdown() -> void {
         return nullptr;
     }
 
-    // bufferMutex covers only the new references, never the slow download. The download syncs the surface through the
-    // producing VPP context, which the token keeps alive; declared before `source`, so it is released after it.
-    FilterGraphToken sourceGraphToken;
-    std::unique_ptr<AVFrame, FreeAVFrame> source;
+    // bufferMutex covers only the new reference, never the slow download.
+    std::unique_ptr<VaapiFrame> source;
     {
         const cMutexLock lock(&bufferMutex);
         // A modeset blanks the planes before it drops both buffers.
@@ -508,8 +505,7 @@ auto cVaapiDisplay::Shutdown() -> void {
             dsyslog("vaapivideo/display: cannot grab -- no frame on screen yet");
             return nullptr;
         }
-        source.reset(av_frame_clone(onScreen.frame));
-        sourceGraphToken = onScreen.graphToken;
+        source = onScreen.frame->Ref();
         // Under the lock as well: the next commit may change the HDR state.
         hdrKind = GetActiveHdrKind();
     }
@@ -522,7 +518,7 @@ auto cVaapiDisplay::Shutdown() -> void {
 
     // A download racing the VPP on one VADisplay hangs the driver.
     const cMutexLock vaLock(&vaDriverMutex);
-    if (const int ret = av_hwframe_transfer_data(target.get(), source.get(), 0); ret < 0) [[unlikely]] {
+    if (const int ret = av_hwframe_transfer_data(target.get(), source->avFrame.get(), 0); ret < 0) [[unlikely]] {
         esyslog("vaapivideo/display: av_hwframe_transfer_data failed for the grab: %s", AvErr(ret).data());
         return nullptr;
     }
@@ -545,8 +541,7 @@ auto cVaapiDisplay::Shutdown() -> void {
     }
     shown.serial = commitSerial;
     if (commitSerial != lastSerial) {
-        shown.frame.reset(av_frame_clone(pendingBuffer.frame));
-        shown.graphToken = pendingBuffer.graphToken;
+        shown.frame = pendingBuffer.frame->Ref();
         shown.hdrKind = GetActiveHdrKind();
     }
     return shown;
@@ -701,19 +696,20 @@ namespace {
         return std::format("none: the video plane has no {}", caps.planeSupportsP010 ? "BT.709 encoding" : "P010");
     }
     const char *const none = caps.linkDithers ? "none, the GPU dithers 10-bit frames" : "none";
-    if (!caps.hasMaxBpc || caps.maxBpcSupported < 10) {
+    if (!caps.hasMaxBpc || caps.maxBpcSupported < caps.deepBpc) {
         return std::format("{}: the driver offers no 10 bits on this connector", none);
     }
-    const std::string rgb = caps.sinkDeepColor30 ? std::format("10-bit RGB needs {:.1f}MHz, the display takes {}MHz",
-                                                               modeClockKhz / 800.0, caps.sinkMaxTmdsKhz / 1000U)
-                                                 : "the display takes no 10-bit RGB";
+    const std::string rgb = caps.sinkDeepRgb
+                                ? std::format("{}-bit RGB needs {:.1f}MHz, the display takes {}MHz", caps.deepBpc,
+                                              modeClockKhz * caps.deepBpc / 8000.0, caps.sinkMaxTmdsKhz / 1000U)
+                                : std::format("the display takes no {}-bit RGB", caps.deepBpc);
     const char *yuv420 = "4:2:0 does not fit either";
     if (refused420) {
         yuv420 = "the driver refused 4:2:0";
     } else if (!caps.hasYuv420Format) {
         yuv420 = "the driver offers no 4:2:0";
-    } else if (!caps.sinkDeepColor30Yuv420) {
-        yuv420 = "the display takes no 10-bit 4:2:0";
+    } else if (!caps.sinkDeepYuv420) {
+        yuv420 = "the display takes no deep color in 4:2:0";
     }
     return std::format("{}: {}, {}", none, rgb, yuv420);
 }
@@ -1052,13 +1048,14 @@ auto cVaapiDisplay::RequestDisplayMode(const drmModeModeInfo &mode) -> void {
 
 [[nodiscard]] auto cVaapiDisplay::SelectLinkFormat(DeepLink deepLink, bool hdr, bool deepRequested) const noexcept
     -> LinkFormat {
-    // HDR always asks for 10, as the driver lowers it where needed; SDR only where it fits, to save a retrain. The
-    // clamp serves HDR-only displays with a minimum above 8.
+    // HDR always asks for the deep link, as the driver lowers it where needed; SDR only where it fits, to save a
+    // retrain. The clamp serves HDR-only displays with a minimum above 8.
     const bool deep = hdr || (deepRequested && deepLink != DeepLink::None);
     // The driver signals BT.2020 in the link's format, and this sink does not list it for Y'CbCr.
     const bool rgbOnly = hdr && displayCaps.sinkBt2020Rgb && !displayCaps.sinkBt2020Ycc;
-    return {.bpc = hdrProps.maxBpc != 0 ? std::clamp<uint64_t>(deep ? 10U : 8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax)
-                                        : 0,
+    return {.bpc = hdrProps.maxBpc != 0
+                       ? std::clamp<uint64_t>(deep ? displayCaps.deepBpc : 8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax)
+                       : 0,
             .yuv420 = deep && !rgbOnly && deepLink == DeepLink::Yuv420};
 }
 
@@ -1176,8 +1173,12 @@ auto cVaapiDisplay::GetOutputGeometry(uint32_t &width, uint32_t &height) const n
 
 /// Shared by the display thread and, as their graphToken, the surfaces it drew: the last one frees it.
 struct cVaapiDisplay::PipCanvas {
-    explicit PipCanvas(cMutex &driverMutex) : vaDriverMutex(&driverMutex) {} ///< CreatePipCanvas() fills in the rest
-    ~PipCanvas() noexcept; ///< Frees context, config and surfaces under vaDriverMutex
+    explicit PipCanvas(cMutex &driverMutex) : vaDriverMutex(&driverMutex), vpp(driverMutex) {} ///< Filled in later
+    /// Frees `black` under vaDriverMutex, which `vpp` takes for itself.
+    ~PipCanvas() noexcept {
+        const cMutexLock vaLock(vaDriverMutex);
+        black.reset();
+    }
     ///@{
     PipCanvas(const PipCanvas &) = delete; ///< Owns VA objects: no copies, no moves
     PipCanvas(PipCanvas &&) noexcept = delete;
@@ -1185,50 +1186,29 @@ struct cVaapiDisplay::PipCanvas {
     auto operator=(PipCanvas &&) noexcept -> PipCanvas & = delete;
     ///@}
 
-    bool alphaSupported{};                                   ///< The VPP blends a layer with a global alpha
-    std::unique_ptr<AVFrame, FreeAVFrame> black;             ///< Small surface for the bars around the main picture
-    std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef; ///< Pool of the output surfaces
-    VAConfigID vaConfig{VA_INVALID_ID};                      ///< VideoProc config of vaContext
-    VAContextID vaContext{VA_INVALID_ID};                    ///< VPP context
-    VADisplay vaDisplay{};                                   ///< The device's VADisplay (from framesRef)
-    cMutex *vaDriverMutex;                                   ///< Borrowed from cVaapiDisplay
+    bool alphaSupported{};                       ///< The VPP blends a layer with a global alpha
+    std::unique_ptr<AVFrame, FreeAVFrame> black; ///< Small surface for the bars around the main picture
+    cMutex *vaDriverMutex;                       ///< Borrowed from cVaapiDisplay
+    cVppContext vpp;                             ///< Its output surfaces have the size of the screen
 };
-
-cVaapiDisplay::PipCanvas::~PipCanvas() noexcept {
-    const cMutexLock vaLock(vaDriverMutex);
-    if (vaContext != VA_INVALID_ID) {
-        if (const VAStatus status = vaDestroyContext(vaDisplay, vaContext); status != VA_STATUS_SUCCESS) {
-            esyslog("vaapivideo/display: vaDestroyContext failed: %s", vaErrorStr(status));
-        }
-    }
-    if (vaConfig != VA_INVALID_ID) {
-        if (const VAStatus status = vaDestroyConfig(vaDisplay, vaConfig); status != VA_STATUS_SUCCESS) {
-            esyslog("vaapivideo/display: vaDestroyConfig failed: %s", vaErrorStr(status));
-        }
-    }
-    black.reset(); // the last references destroy the surfaces, which needs the lock too
-    framesRef.reset();
-}
 
 auto cVaapiDisplay::AdvancePipLocked() -> void {
     const auto nowMs = static_cast<int64_t>(cTimeMs::Now());
     // More than one when the window's rate is above the display's, or after a delay.
     while (!pipPictures.empty()) {
-        const auto dueMs = static_cast<int64_t>(pipPictures.front()->dueMs);
+        const int64_t dueMs = pipPictures.front()->dueMs;
         int64_t toleranceMs = 0;
         if (pipShown) {
-            const int64_t durationMs = dueMs - static_cast<int64_t>(pipShown->dueMs);
-            const int64_t heldMs = nowMs - static_cast<int64_t>(pipShownSinceMs);
             const int64_t halfVsyncMs = 500'000 / std::max(GetOutputRefreshMilliHz(), 1U);
-            toleranceMs =
-                heldMs >= durationMs - halfVsyncMs ? DISPLAY_PIP_DUE_TOLERANCE_MS : -DISPLAY_PIP_DUE_TOLERANCE_MS;
+            const bool hadItsTime = nowMs - pipShownSinceMs >= dueMs - pipShown->dueMs - halfVsyncMs;
+            toleranceMs = hadItsTime ? DISPLAY_PIP_DUE_TOLERANCE_MS : -DISPLAY_PIP_DUE_TOLERANCE_MS;
         }
         if (dueMs > nowMs + toleranceMs) {
             return;
         }
         pipShown = std::move(pipPictures.front());
         pipPictures.pop_front();
-        pipShownSinceMs = static_cast<uint64_t>(nowMs);
+        pipShownSinceMs = nowMs;
         pipDirty = true;
     }
 }
@@ -1249,8 +1229,8 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
         return nullptr;
     }
 
-    const AVFrame *mainFrame = mainPicture.avFrame;
-    const AVFrame *pipFrame = pip->frame->avFrame;
+    const AVFrame *mainFrame = mainPicture.avFrame.get();
+    const AVFrame *pipFrame = pip->frame->avFrame.get();
     if (mainFrame == nullptr || mainFrame->format != AV_PIX_FMT_VAAPI || mainFrame->hw_frames_ctx == nullptr)
         [[unlikely]] {
         return nullptr;
@@ -1298,20 +1278,11 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
     const uint32_t pipY = (atTop ? marginY : height - marginY - pipHeight) & ~1U;
 
     const AVPixelFormat swFormat = HwFramesContextOf(mainFrame->hw_frames_ctx)->sw_format;
-    if (const auto *frames = pipCanvas ? HwFramesContextOf(pipCanvas->framesRef.get()) : nullptr;
-        frames == nullptr || std::cmp_not_equal(frames->width, width) || std::cmp_not_equal(frames->height, height) ||
-        frames->sw_format != swFormat) {
+    if (!pipCanvas || !pipCanvas->vpp.HasFormat(swFormat, static_cast<int>(width), static_cast<int>(height))) {
         pipCanvas = CreatePipCanvas(static_cast<int>(width), static_cast<int>(height), swFormat);
         if (!pipCanvas) [[unlikely]] {
             return nullptr;
         }
-    }
-
-    auto blended = std::make_unique<VaapiFrame>();
-    blended->graphToken = pipCanvas;
-    blended->avFrame = av_frame_alloc();
-    if (blended->avFrame == nullptr) [[unlikely]] {
-        return nullptr;
     }
 
     // Neither picture is scaled, and the same color standard in and out leaves their samples alone.
@@ -1326,23 +1297,17 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
                 .width = static_cast<uint16_t>(w),
                 .height = static_cast<uint16_t>(h)};
     };
-    // FFmpeg VAAPI ABI: data[3] carries the VASurfaceID as pointer bits, not an address.
-    const auto surfaceOf = [](const AVFrame *frame) -> VASurfaceID {
-        return static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(frame->data[3]));
-    };
-    // Bars need a layer of their own: Mesa ignores output_background_color, and its new surfaces are green.
-    const bool hasBars = placement.width < width || placement.height < height;
+    const AVFrame *black = pipCanvas->black.get();
     const std::array<Layer, 3> layers{{
         {.dst = rect(0, 0, width, height),
-         .src = rect(0, 0, static_cast<uint32_t>(pipCanvas->black->width),
-                     static_cast<uint32_t>(pipCanvas->black->height)),
-         .surface = surfaceOf(pipCanvas->black.get())},
+         .src = rect(0, 0, static_cast<uint32_t>(black->width), static_cast<uint32_t>(black->height)),
+         .surface = VaSurfaceOf(black)},
         {.dst = rect(placement.dstX, placement.dstY, placement.width, placement.height),
          .src = rect(0, 0, placement.width, placement.height),
-         .surface = surfaceOf(mainFrame)},
+         .surface = VaSurfaceOf(mainFrame)},
         {.dst = rect(pipX, pipY, pipWidth, pipHeight),
          .src = rect(0, 0, pipWidth, pipHeight),
-         .surface = surfaceOf(pipFrame)},
+         .surface = VaSurfaceOf(pipFrame)},
     }};
     // HDR not as VAProcColorStandardBT2020: older iHD (Gen9) then draws all layers but the first black. It goes by the
     // primaries alone, Mesa by the matrix, which must be the true one, as Mesa clips on its way through RGB.
@@ -1353,48 +1318,45 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
     colors.colour_primaries = AVCOL_PRI_BT709;
     colors.transfer_characteristics = AVCOL_TRC_BT709;
     colors.matrix_coefficients = AVCOL_SPC_BT2020_NCL;
-    // The GPU blends it in the pass that draws the window anyway. Must outlive vaEndPicture().
+    std::array<VAProcPipelineParameterBuffer, layers.size()> params{};
+    for (size_t i = 0; i < layers.size(); ++i) {
+        params.at(i).surface = layers.at(i).surface;
+        params.at(i).surface_region = &layers.at(i).src;
+        params.at(i).output_region = &layers.at(i).dst;
+        params.at(i).surface_color_standard = standard;
+        params.at(i).output_color_standard = standard;
+        params.at(i).input_color_properties = colors;
+        params.at(i).output_color_properties = colors;
+    }
+    // The GPU blends the window in the pass that draws it anyway.
     const int opacity = vaapiConfig.pipOpacity.load(std::memory_order_relaxed);
     VABlendState blendState{};
     blendState.flags = VA_BLEND_GLOBAL_ALPHA;
     blendState.global_alpha = static_cast<float>(opacity) / 100.0F;
-    const bool translucent = opacity < CONFIG_PIP_OPACITY_MAX && pipCanvas->alphaSupported;
+    if (opacity < CONFIG_PIP_OPACITY_MAX && pipCanvas->alphaSupported) {
+        params.back().blend_state = &blendState;
+    }
+    // Bars need a layer of their own: Mesa ignores output_background_color, and its new surfaces are green.
+    const bool hasBars = placement.width < width || placement.height < height;
 
-    const cMutexLock vaLock(&vaDriverMutex);
-    if (const int ret = av_hwframe_get_buffer(pipCanvas->framesRef.get(), blended->avFrame, 0); ret < 0) [[unlikely]] {
-        SuspendPip("av_hwframe_get_buffer", AvErr(ret).data());
+    auto blended = std::make_unique<VaapiFrame>();
+    blended->graphToken = pipCanvas;
+    blended->avFrame.reset(av_frame_alloc());
+    if (!blended->avFrame) [[unlikely]] {
         return nullptr;
     }
-    VADisplay va = pipCanvas->vaDisplay;
-    std::array<VABufferID, layers.size()> buffers{VA_INVALID_ID, VA_INVALID_ID, VA_INVALID_ID};
-    VAStatus status = vaBeginPicture(va, pipCanvas->vaContext, surfaceOf(blended->avFrame));
-    if (status == VA_STATUS_SUCCESS) {
-        // One call per layer, as va_vpp.h wants it.
-        for (size_t i = hasBars ? 0 : 1; i < layers.size() && status == VA_STATUS_SUCCESS; ++i) {
-            VAProcPipelineParameterBuffer params{};
-            params.surface = layers.at(i).surface;
-            params.surface_region = &layers.at(i).src;
-            params.output_region = &layers.at(i).dst;
-            params.surface_color_standard = standard;
-            params.output_color_standard = standard;
-            params.input_color_properties = colors;
-            params.output_color_properties = colors;
-            if (translucent && i == layers.size() - 1) { // the window
-                params.blend_state = &blendState;
-            }
-            status = vaCreateBuffer(va, pipCanvas->vaContext, VAProcPipelineParameterBufferType, sizeof(params), 1,
-                                    &params, &buffers.at(i));
-            if (status == VA_STATUS_SUCCESS) {
-                status = vaRenderPicture(va, pipCanvas->vaContext, &buffers.at(i), 1);
-            }
-        }
-        const VAStatus endStatus = vaEndPicture(va, pipCanvas->vaContext);
-        status = status == VA_STATUS_SUCCESS ? endStatus : status;
+    if (const int ret = pipCanvas->vpp.GetSurface(blended->avFrame.get()); ret < 0) [[unlikely]] {
+        SuspendPip("VPP surface", AvErr(ret).data());
+        return nullptr;
     }
-    for (const VABufferID buffer : buffers) {
-        if (buffer != VA_INVALID_ID) {
-            (void)vaDestroyBuffer(va, buffer);
-        }
+    const auto job = std::span{params}.subspan(hasBars ? 0 : 1);
+    VAStatus status = pipCanvas->vpp.Render(blended->avFrame.get(), job);
+    if (status != VA_STATUS_SUCCESS && params.back().blend_state != nullptr) [[unlikely]] {
+        // Perhaps the driver refused just the opacity.
+        dsyslog("vaapivideo/display: VPP blend failed: %s -- trying an opaque window", vaErrorStr(status));
+        params.back().blend_state = nullptr;
+        status = pipCanvas->vpp.Render(blended->avFrame.get(), job);
+        pipCanvas->alphaSupported = status != VA_STATUS_SUCCESS;
     }
     if (status != VA_STATUS_SUCCESS) [[unlikely]] {
         SuspendPip("VPP blend", vaErrorStr(status));
@@ -1410,102 +1372,26 @@ auto cVaapiDisplay::ClearPip() -> void {
     pipShown.reset();
 }
 
-namespace {
-
-/// Uploads a small black picture, which the VPP stretches. Caller holds vaDriverMutex.
-[[nodiscard]] auto CreateBlackSurface(AVBufferRef *hwDeviceRef, AVPixelFormat swFormat,
-                                      std::unique_ptr<AVFrame, FreeAVFrame> &surface) -> int {
-    constexpr int kSize = 64;
-    const std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef{av_hwframe_ctx_alloc(hwDeviceRef)};
-    const std::unique_ptr<AVFrame, FreeAVFrame> samples{av_frame_alloc()};
-    surface.reset(av_frame_alloc());
-    if (!framesRef || !samples || !surface) [[unlikely]] {
-        return AVERROR(ENOMEM);
-    }
-    samples->format = swFormat;
-    samples->width = kSize;
-    samples->height = kSize;
-    if (const int ret = av_frame_get_buffer(samples.get(), 0); ret < 0) [[unlikely]] {
-        return ret;
-    }
-    std::array<ptrdiff_t, 4> linesizes{};
-    std::ranges::copy(samples->linesize, samples->linesize + linesizes.size(), linesizes.begin());
-    if (const int ret = av_image_fill_black(samples->data, linesizes.data(), swFormat, AVCOL_RANGE_MPEG, kSize, kSize);
-        ret < 0) [[unlikely]] {
-        return ret;
-    }
-    auto *frames = HwFramesContextOf(framesRef.get());
-    frames->format = AV_PIX_FMT_VAAPI;
-    frames->sw_format = swFormat;
-    frames->width = kSize;
-    frames->height = kSize;
-    frames->initial_pool_size = 1;
-    if (const int ret = av_hwframe_ctx_init(framesRef.get()); ret < 0) [[unlikely]] {
-        return ret;
-    }
-    if (const int ret = av_hwframe_get_buffer(framesRef.get(), surface.get(), 0); ret < 0) [[unlikely]] {
-        return ret;
-    }
-    return av_hwframe_transfer_data(surface.get(), samples.get(), 0);
-}
-
-} // namespace
-
 [[nodiscard]] auto cVaapiDisplay::CreatePipCanvas(int width, int height, AVPixelFormat swFormat)
     -> std::shared_ptr<PipCanvas> {
     auto canvas = std::make_shared<PipCanvas>(vaDriverMutex);
-    canvas->framesRef.reset(av_hwframe_ctx_alloc(hwDeviceRef));
-    const std::unique_ptr<AVFrame, FreeAVFrame> surface{av_frame_alloc()};
-    if (!canvas->framesRef || !surface) [[unlikely]] {
-        SuspendPip("VPP setup", "out of memory");
+    if (const std::string failure =
+            canvas->vpp.Initialize(hwDeviceRef.get(), swFormat, width, height, DISPLAY_PIP_CANVAS_SURFACES);
+        !failure.empty()) [[unlikely]] {
+        SuspendPip("VPP setup", failure.c_str());
         return nullptr;
     }
-    auto *frames = HwFramesContextOf(canvas->framesRef.get());
-    frames->format = AV_PIX_FMT_VAAPI;
-    frames->sw_format = swFormat;
-    frames->width = width;
-    frames->height = height;
-    frames->initial_pool_size = DISPLAY_PIP_CANVAS_SURFACES;
-    canvas->vaDisplay = static_cast<AVVAAPIDeviceContext *>(frames->device_ctx->hwctx)->display;
-
-    // Frames pool, config, context on one of its surfaces: a VPP context made otherwise on the shared VADisplay breaks
-    // later contexts on iHD (see ProbeGpuCaps()).
-    const cMutexLock vaLock(&vaDriverMutex);
-    if (const int ret = av_hwframe_ctx_init(canvas->framesRef.get()); ret < 0) [[unlikely]] {
-        SuspendPip("surface pool", AvErr(ret).data());
-        return nullptr;
+    {
+        constexpr int kBlackSize = 64; // the VPP stretches it
+        const auto black = AllocateBlackCanvas(kBlackSize, kBlackSize, swFormat);
+        const cMutexLock vaLock(&vaDriverMutex);
+        if (const int ret = black ? UploadFrame(hwDeviceRef.get(), black.get(), canvas->black) : AVERROR(ENOMEM);
+            ret < 0) [[unlikely]] {
+            SuspendPip("black surface", AvErr(ret).data());
+            return nullptr;
+        }
     }
-    if (const int ret = av_hwframe_get_buffer(canvas->framesRef.get(), surface.get(), 0); ret < 0) [[unlikely]] {
-        SuspendPip("surface", AvErr(ret).data());
-        return nullptr;
-    }
-    if (const VAStatus status =
-            vaCreateConfig(canvas->vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &canvas->vaConfig);
-        status != VA_STATUS_SUCCESS) [[unlikely]] {
-        canvas->vaConfig = VA_INVALID_ID;
-        SuspendPip("VPP config", vaErrorStr(status));
-        return nullptr;
-    }
-    auto target = static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(surface->data[3]));
-    if (const VAStatus status = vaCreateContext(canvas->vaDisplay, canvas->vaConfig, width, height, VA_PROGRESSIVE,
-                                                &target, 1, &canvas->vaContext);
-        status != VA_STATUS_SUCCESS) [[unlikely]] {
-        canvas->vaContext = VA_INVALID_ID;
-        SuspendPip("VPP context", vaErrorStr(status));
-        return nullptr;
-    }
-    // Without it, as in Mesa before 26.2, the window stays opaque.
-    VAProcPipelineCaps caps{};
-    if (const VAStatus status = vaQueryVideoProcPipelineCaps(canvas->vaDisplay, canvas->vaContext, nullptr, 0, &caps);
-        status == VA_STATUS_SUCCESS) {
-        canvas->alphaSupported = (caps.blend_flags & VA_BLEND_GLOBAL_ALPHA) != 0;
-    } else {
-        dsyslog("vaapivideo/display: vaQueryVideoProcPipelineCaps failed: %s", vaErrorStr(status));
-    }
-    if (const int ret = CreateBlackSurface(hwDeviceRef, swFormat, canvas->black); ret < 0) [[unlikely]] {
-        SuspendPip("black surface", AvErr(ret).data());
-        return nullptr;
-    }
+    canvas->alphaSupported = canvas->vpp.CanBlendAlpha(); // not in Mesa before 26.2: the window stays opaque
     dsyslog("vaapivideo/display: PIP canvas ready -- %s %dx%d alpha=%s", av_get_pix_fmt_name(swFormat), width, height,
             YesNo(canvas->alphaSupported));
     return canvas;
@@ -1579,18 +1465,8 @@ namespace {
 }
 
 [[nodiscard]] auto cVaapiDisplay::RefMainPictureLocked() const -> std::unique_ptr<VaapiFrame> {
-    const VaapiFrame *unblended = pendingBuffer.mainPicture.get();
-    const AVFrame *source = unblended != nullptr ? unblended->avFrame : pendingBuffer.frame;
-    if (source == nullptr) {
-        return nullptr;
-    }
-    auto picture = std::make_unique<VaapiFrame>();
-    picture->avFrame = av_frame_clone(source);
-    if (picture->avFrame == nullptr) [[unlikely]] {
-        return nullptr;
-    }
-    picture->graphToken = unblended != nullptr ? unblended->graphToken : pendingBuffer.graphToken;
-    return picture;
+    const auto &picture = pendingBuffer.mainPicture ? pendingBuffer.mainPicture : pendingBuffer.frame;
+    return picture ? picture->Ref() : nullptr;
 }
 
 auto cVaapiDisplay::SubmitPip(std::unique_ptr<PipPicture> picture) -> void {
@@ -1624,8 +1500,7 @@ auto cVaapiDisplay::WaitForDecode(const AVFrame *frame) const -> void {
     }
     VADisplay va =
         static_cast<AVVAAPIDeviceContext *>(HwFramesContextOf(frame->hw_frames_ctx)->device_ctx->hwctx)->display;
-    const auto surface = static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(frame->data[3])); // as in BlendPip()
-    if (const VAStatus status = vaSyncSurface(va, surface); status != VA_STATUS_SUCCESS) [[unlikely]] {
+    if (const VAStatus status = vaSyncSurface(va, VaSurfaceOf(frame)); status != VA_STATUS_SUCCESS) [[unlikely]] {
         tsyslog("vaapivideo/display: vaSyncSurface failed: %s", vaErrorStr(status)); // the filter waits by itself then
     }
 }
@@ -1902,6 +1777,14 @@ auto cVaapiDisplay::ProbeHdrCaps() -> void {
     // Cleared first: a re-probe must not inherit bits from the previous sink.
     hdrProps = HdrConnectorProps{};
     displayCaps = DisplayCaps{};
+    // Before display version 11 (Gemini Lake is the last one), Intel runs HDMI at 8 or 12 bpc but not at 10, and "max
+    // bpc" 10 ends at 8. No property tells the version, but XVYU2101010 planes came with it.
+    const std::unique_ptr<drmModeConnector, decltype(&drmModeFreeConnector)> connector{
+        drmModeGetConnectorCurrent(drmFd, connectorId), drmModeFreeConnector};
+    if (!isAmdgpu && !videoProps.supportsXvyu2101010 && connector &&
+        connector->connector_type == DRM_MODE_CONNECTOR_HDMIA) {
+        displayCaps.deepBpc = 12;
+    }
 
     auto connectorProps = std::unique_ptr<drmModeObjectProperties, decltype(&drmModeFreeObjectProperties)>(
         drmModeObjectGetProperties(drmFd, connectorId, DRM_MODE_OBJECT_CONNECTOR), drmModeFreeObjectProperties);
@@ -1985,13 +1868,13 @@ auto cVaapiDisplay::ProbeHdrCaps() -> void {
 
     const std::string maxBpc =
         displayCaps.hasMaxBpc ? std::format("{}..{}", hdrProps.maxBpcMin, hdrProps.maxBpcMax) : std::string{"no"};
-    isyslog("vaapivideo/display: HDR caps -- connector: metadata=%s colorspace=%s max_bpc=%s yuv420=%s "
-            "dither=%s; sink: pq=%s hlg=%s bt2020rgb=%s bt2020ycc=%s deepcolor30=%s deepcolor30_420=%s tmds=%uMHz; "
-            "plane: p010=%s bt2020enc=%s",
+    isyslog("vaapivideo/display: HDR caps -- connector: metadata=%s colorspace=%s max_bpc=%s deep_bpc=%u "
+            "yuv420=%s dither=%s; sink: pq=%s hlg=%s bt2020rgb=%s bt2020ycc=%s deepcolor=%s deepcolor_420=%s "
+            "tmds=%uMHz; plane: p010=%s bt2020enc=%s",
             YesNo(displayCaps.hasHdrOutputMetadata), YesNo(displayCaps.hasColorspaceEnum), maxBpc.c_str(),
-            YesNo(displayCaps.hasYuv420Format), YesNo(displayCaps.linkDithers), YesNo(displayCaps.sinkHdr10Pq),
-            YesNo(displayCaps.sinkHlg), YesNo(displayCaps.sinkBt2020Rgb), YesNo(displayCaps.sinkBt2020Ycc),
-            YesNo(displayCaps.sinkDeepColor30), YesNo(displayCaps.sinkDeepColor30Yuv420),
+            displayCaps.deepBpc, YesNo(displayCaps.hasYuv420Format), YesNo(displayCaps.linkDithers),
+            YesNo(displayCaps.sinkHdr10Pq), YesNo(displayCaps.sinkHlg), YesNo(displayCaps.sinkBt2020Rgb),
+            YesNo(displayCaps.sinkBt2020Ycc), YesNo(displayCaps.sinkDeepRgb), YesNo(displayCaps.sinkDeepYuv420),
             displayCaps.sinkMaxTmdsKhz / 1000U, YesNo(displayCaps.planeSupportsP010),
             YesNo(displayCaps.planeEncodingBt2020));
 }
@@ -2046,14 +1929,10 @@ auto cVaapiDisplay::Action() -> void {
         const auto vsyncMs = refreshHz > 0 ? 1000U / refreshHz : 20U;
         const uint64_t thresholdMs = uint64_t{DISPLAY_UNDERRUN_MIN_VSYNCS} * vsyncMs;
 
-        // Brings flipPending up to date for the gate below.
-        while (DrainDrmEvents(0)) {
-        }
-
-        // VSync gate: no new flip until the previous one's event has arrived (the 5 ms poll avoids busy-spinning). On
-        // the first plane attach over HDMI the kernel can swallow that event (link renegotiation, sink probe failure).
+        // VSync gate: no new flip until the previous one's event has arrived. On the first plane attach over HDMI the
+        // kernel can swallow that event (link renegotiation, sink probe failure).
         if (flipPending.load(std::memory_order_relaxed)) {
-            (void)DrainDrmEvents(5);
+            (void)DrainDrmEvents(DISPLAY_FLIP_POLL_MS);
             const uint64_t sinceMs = flipPendingSinceMs.load(std::memory_order_acquire);
             if (sinceMs != 0 && cTimeMs::Now() - sinceMs > DISPLAY_FLIP_STUCK_MS &&
                 flipPending.load(std::memory_order_relaxed)) {
@@ -2250,56 +2129,24 @@ auto cVaapiDisplay::Action() -> void {
 // ============================================================================
 
 cVaapiDisplay::DrmFramebuffer::DrmFramebuffer(DrmFramebuffer &&other) noexcept
-    : deep(other.deep), drmFd(other.drmFd), fbId(other.fbId), frame(other.frame), gemHandle(other.gemHandle),
-      graphToken(std::move(other.graphToken)), height(other.height), mainPicture(std::move(other.mainPicture)),
-      modifier(other.modifier), width(other.width) {
-    other.drmFd = -1; // or the moved-from destructor releases them again
-    other.fbId = 0;
-    other.gemHandle = 0;
-    other.frame = nullptr;
-}
+    : deep(other.deep), drmFd(other.drmFd), fbId(std::exchange(other.fbId, 0)), frame(std::move(other.frame)),
+      gemHandle(std::exchange(other.gemHandle, 0)), height(other.height), mainPicture(std::move(other.mainPicture)),
+      width(other.width) {}
 
 auto cVaapiDisplay::DrmFramebuffer::operator=(DrmFramebuffer &&other) noexcept -> DrmFramebuffer & {
     if (this != &other) {
-        if (frame) {
-            av_frame_free(&frame);
-        }
-        if (fbId != 0 && drmFd >= 0) {
-            drmModeRmFB(drmFd, fbId);
-        }
-        if (gemHandle != 0 && drmFd >= 0) {
-            drm_gem_close closeArgs{.handle = gemHandle, .pad = 0};
-            drmIoctl(drmFd, DRM_IOCTL_GEM_CLOSE, &closeArgs);
-        }
-        deep = other.deep;
-        drmFd = other.drmFd;
-        fbId = other.fbId;
-        frame = other.frame;
-        gemHandle = other.gemHandle;
-        graphToken = std::move(other.graphToken); // after the releases above: the old token may free its graph
-        height = other.height;
-        mainPicture = std::move(other.mainPicture);
-        modifier = other.modifier;
-        width = other.width;
-        other.drmFd = -1;
-        other.fbId = 0;
-        other.gemHandle = 0;
-        other.frame = nullptr;
+        std::destroy_at(this);
+        std::construct_at(this, std::move(other));
     }
     return *this;
 }
 
 cVaapiDisplay::DrmFramebuffer::~DrmFramebuffer() noexcept {
-    // The order matters: the AVFrame drops the VA surface behind the DMA-BUF, drmModeRmFB() stops the scanout,
-    // GEM_CLOSE frees the imported buffer. Reversed, the scanout reads freed GPU memory. graphToken goes with the
-    // members after this body, as the VPP graph must outlive the surface it rendered into.
-    if (frame) {
-        av_frame_free(&frame);
-    }
-    if (fbId != 0 && drmFd >= 0) {
+    // `frame` goes with the members after this body: back in its pool, the surface may be drawn into again.
+    if (fbId != 0) {
         drmModeRmFB(drmFd, fbId);
     }
-    if (gemHandle != 0 && drmFd >= 0) {
+    if (gemHandle != 0) {
         drm_gem_close closeArgs{.handle = gemHandle, .pad = 0};
         drmIoctl(drmFd, DRM_IOCTL_GEM_CLOSE, &closeArgs);
     }
@@ -2421,6 +2268,9 @@ namespace {
                                 std::memcpy(&planeFormat, base + formatOffset, sizeof(planeFormat));
                                 if (planeFormat == DRM_FORMAT_P010) {
                                     candidateProps.supportsP010 = true;
+                                }
+                                if (planeFormat == DRM_FORMAT_XVYU2101010) {
+                                    candidateProps.supportsXvyu2101010 = true;
                                 }
                                 if (planeFormat == format) {
                                     hasFormatSupport = true;
@@ -2818,28 +2668,25 @@ namespace {
     if (!vaapiFrame || !vaapiFrame->avFrame || vaapiFrame->avFrame->format != AV_PIX_FMT_VAAPI) [[unlikely]] {
         return {};
     }
+    const AVFrame *surface = vaapiFrame->avFrame.get();
 
-    const AVFrame *srcFrame = vaapiFrame->avFrame;
-
-    AVFrame *mappedFrame = av_frame_alloc();
+    const std::unique_ptr<AVFrame, FreeAVFrame> mappedFrame{av_frame_alloc()};
     if (!mappedFrame) [[unlikely]] {
         return {};
     }
-
     mappedFrame->format = AV_PIX_FMT_DRM_PRIME;
     // MAP_DIRECT: the PRIME fd is the VA surface's own memory, without a copy. vaDriverMutex: racing the decoder's VPP
     // fails sporadically with VA_STATUS_ERROR_OPERATION_FAILED.
     int ret = 0;
     {
         const cMutexLock vaLock(&vaDriverMutex);
-        ret = av_hwframe_map(mappedFrame, srcFrame, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+        ret = av_hwframe_map(mappedFrame.get(), surface, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
     }
     if (ret < 0) [[unlikely]] {
         // The VA surface went away in a teardown race, as expected on channel switches.
         if (ret != AVERROR(EIO) && !clearing.load(std::memory_order_relaxed)) {
             dsyslog("vaapivideo/display: av_hwframe_map failed: %s", AvErr(ret).data());
         }
-        av_frame_free(&mappedFrame);
         return {};
     }
 
@@ -2847,90 +2694,52 @@ namespace {
     const auto *desc =
         reinterpret_cast<const AVDRMFrameDescriptor *>( // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
             mappedFrame->data[0]);
-    // Every known stack exports one DMA-BUF object with both planes. Split objects would need a GEM import each, so
-    // they are rejected rather than scanned out with one object's handle and another's offset.
-    if (!desc || desc->nb_objects == 0 || desc->nb_layers == 0 || desc->nb_objects != 1) [[unlikely]] {
-        av_frame_free(&mappedFrame);
-        return {};
-    }
 
-    if (desc->objects[0].fd < 0) [[unlikely]] {
-        esyslog("vaapivideo/display: invalid PRIME FD %d", desc->objects[0].fd);
-        av_frame_free(&mappedFrame);
-        return {};
-    }
-
-    uint32_t gemHandle = 0;
-    if (drmPrimeFDToHandle(drmFd, desc->objects[0].fd, &gemHandle) != 0) [[unlikely]] {
+    DrmFramebuffer fb; // from here it cleans up after a failure
+    fb.drmFd = drmFd;
+    if (drmPrimeFDToHandle(drmFd, desc->objects[0].fd, &fb.gemHandle) != 0) [[unlikely]] {
         esyslog("vaapivideo/display: drmPrimeFDToHandle failed: %s", std::strerror(errno));
-        av_frame_free(&mappedFrame);
+        return {};
+    }
+
+    std::array<uint32_t, 4> handles{};
+    std::array<uint32_t, 4> pitches{};
+    std::array<uint32_t, 4> offsets{};
+    std::array<uint64_t, 4> modifiers{};
+    size_t planeCount = 0;
+    for (const auto &layer : std::span{desc->layers, static_cast<size_t>(desc->nb_layers)}) {
+        for (const auto &plane : std::span{layer.planes, static_cast<size_t>(layer.nb_planes)}) {
+            if (planeCount < handles.size()) [[likely]] {
+                handles.at(planeCount) = fb.gemHandle;
+                pitches.at(planeCount) = static_cast<uint32_t>(plane.pitch);
+                offsets.at(planeCount) = static_cast<uint32_t>(plane.offset);
+                modifiers.at(planeCount) = desc->objects[0].format_modifier;
+            }
+            ++planeCount;
+        }
+    }
+    // Every known stack exports one DMA-BUF object with the Y plane and the interleaved UV plane. Split objects would
+    // need a GEM import each, so they are refused rather than scanned out with one object's handle and another's
+    // offset.
+    if (desc->nb_objects != 1 || planeCount != 2) [[unlikely]] {
+        esyslog("vaapivideo/display: cannot scan out the VA surface -- objects=%d planes=%zu, instead of 1 and 2",
+                desc->nb_objects, planeCount);
         return {};
     }
 
     // The fourcc comes from sw_format, the layout the surface was allocated with. The descriptor's layer[0].format is
     // not reliable: a driver can report one that KMS rejects with the exported modifier (iHD 25.x), even for plain
     // NV12.
-    uint32_t format = DRM_FORMAT_NV12;
-    if (srcFrame->hw_frames_ctx && HwFramesContextOf(srcFrame->hw_frames_ctx)->sw_format == AV_PIX_FMT_P010) {
-        format = DRM_FORMAT_P010;
-    }
-    const auto width = static_cast<uint32_t>(srcFrame->width);
-    const auto height = static_cast<uint32_t>(srcFrame->height);
-
-    std::array<uint32_t, 4> handles{};
-    std::array<uint32_t, 4> pitches{};
-    std::array<uint32_t, 4> offsets{};
-    std::array<uint64_t, 4> modifiers{};
-
-    size_t planeIndex = 0;
-    for (int i = 0; i < desc->nb_layers && planeIndex < handles.size(); ++i) {
-        const auto &layer = desc->layers[i];
-        for (int j = 0; j < layer.nb_planes && planeIndex < handles.size(); ++j) {
-            const auto &plane = layer.planes[j];
-            handles.at(planeIndex) = gemHandle;
-            pitches.at(planeIndex) = static_cast<uint32_t>(plane.pitch);
-            offsets.at(planeIndex) = static_cast<uint32_t>(plane.offset);
-            modifiers.at(planeIndex) = desc->objects[plane.object_index].format_modifier;
-            planeIndex++;
-        }
-    }
-
-    // NV12 and P010 have one Y plane and one interleaved UV plane.
-    if (planeIndex != 2) [[unlikely]] {
-        esyslog("vaapivideo/display: unexpected plane count %zu -- NV12/P010 has 2", planeIndex);
-        drm_gem_close closeArgs{.handle = gemHandle, .pad = 0};
-        drmIoctl(drmFd, DRM_IOCTL_GEM_CLOSE, &closeArgs);
-        av_frame_free(&mappedFrame);
-        return {};
-    }
-
-    uint32_t fbId = 0;
-    if (drmModeAddFB2WithModifiers(drmFd, width, height, format, handles.data(), pitches.data(), offsets.data(),
-                                   modifiers.data(), &fbId, DRM_MODE_FB_MODIFIERS) != 0) {
+    fb.deep = ResolveSwPixelFormat(surface) == AV_PIX_FMT_P010;
+    fb.width = static_cast<uint32_t>(surface->width);
+    fb.height = static_cast<uint32_t>(surface->height);
+    if (drmModeAddFB2WithModifiers(drmFd, fb.width, fb.height, fb.deep ? DRM_FORMAT_P010 : DRM_FORMAT_NV12,
+                                   handles.data(), pitches.data(), offsets.data(), modifiers.data(), &fb.fbId,
+                                   DRM_MODE_FB_MODIFIERS) != 0) [[unlikely]] {
         esyslog("vaapivideo/display: drmModeAddFB2WithModifiers failed: %s", std::strerror(errno));
-        drm_gem_close closeArgs{.handle = gemHandle, .pad = 0};
-        drmIoctl(drmFd, DRM_IOCTL_GEM_CLOSE, &closeArgs);
-        av_frame_free(&mappedFrame);
         return {};
     }
-
-    DrmFramebuffer fb;
-    fb.deep = (format == DRM_FORMAT_P010);
-    fb.drmFd = drmFd;
-    fb.fbId = fbId;
-    fb.gemHandle = gemHandle;
-    fb.width = width;
-    fb.height = height;
-    fb.modifier = modifiers.front();
-    // The framebuffer takes the AVFrame, so the VA surface outlives the scanout; dropped earlier, the driver would
-    // recycle it while the kernel still reads it (garbled frames).
-    fb.frame = vaapiFrame->avFrame;
-    fb.graphToken = std::move(vaapiFrame->graphToken);
-    vaapiFrame->avFrame = nullptr;
-    vaapiFrame->ownsFrame = false;
-
-    av_frame_free(&mappedFrame);
-
+    fb.frame = std::move(vaapiFrame);
     return fb;
 }
 

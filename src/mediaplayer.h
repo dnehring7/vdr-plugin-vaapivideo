@@ -69,12 +69,6 @@ struct PlaylistEntry {
     std::string uri;   ///< Absolute path or URL to open
 };
 
-/// True for a file-browser video extension (case-insensitive) or a URL ("scheme://").
-[[nodiscard]] auto IsMediaUri(std::string_view path) noexcept -> bool;
-
-/// True for a local @c .m3u / @c .m3u8 path (case-insensitive); a URL goes to libavformat instead.
-[[nodiscard]] auto IsPlaylistUri(std::string_view path) noexcept -> bool;
-
 // ============================================================================
 // === BOOKMARKS ===
 // ============================================================================
@@ -134,15 +128,12 @@ struct StagedPlayback {
     int startPositionMs{0};             ///< Position in that entry; 0 = its beginning
 };
 
-/// Open the file browser instead of live TV on VDR's next MainMenuAction(). VDR main thread only.
-auto RequestBrowserReopen() -> void;
-
 /// Check and stage @p request, replacing a start staged before; the hook that launches it ends what plays now. A fault
 /// (logged) changes nothing. Checks only what a local path answers at once: the rest shows when the demux thread opens
 /// the entry. Any thread.
 [[nodiscard]] auto StartPlayback(const PlaybackRequest &request) -> MediaplayerFault;
 
-/// Consume a pending RequestBrowserReopen(); true if there was one.
+/// True once after a playback asked VDR for the file browser instead of live TV.
 [[nodiscard]] auto TakeBrowserReopen() noexcept -> bool;
 
 // ============================================================================
@@ -334,15 +325,14 @@ class cVaapiMediaSource final : public IMediaSource {
     // ========================================================================
     // === DEMUX AND SEEK ===
     // ========================================================================
-    /// Discard the video preroll below @p before90k once: libavcodec decodes it for the references but drops the output
-    /// (AV_PKT_FLAG_DISCARD), so it neither burns VPP work nor replays in slow motion. Ends at the target, with the
-    /// next Seek() or with AV_NOPTS_VALUE.
-    auto DiscardVideoBefore(int64_t before90k) noexcept -> void { discardVideoBefore90k = before90k; }
     /// Why ReadPacket() ended the stream early, an AVERROR; 0 = at its real end. Cleared by Seek().
     [[nodiscard]] auto GetReadError() const noexcept -> int { return readError; }
     /// True when blocking libavformat I/O must end: shutdown or a staged command.
     [[nodiscard]] auto IsIoInterrupted() const noexcept -> bool;
-    [[nodiscard]] auto Seek(int64_t targetPts) -> bool; ///< Seek to the nearest keyframe at or below the target
+    /// After a Seek(): show its preroll. Fast forward and the reverse steps want the keyframe below the target.
+    auto KeepVideoPreroll() noexcept -> void { discardVideoBefore90k = AV_NOPTS_VALUE; }
+    /// Seek to the last keyframe at or below @p targetPts; playback starts at the target itself.
+    [[nodiscard]] auto Seek(int64_t targetPts) -> bool;
 
     // ========================================================================
     // === STREAM INFO ===
@@ -399,6 +389,14 @@ class cVaapiMediaSource final : public IMediaSource {
 
   private:
     // ========================================================================
+    // === DEMUX AND SEEK ===
+    // ========================================================================
+    /// In MPEG-TS and MPEG-PS, which have no index: DTS of the last keyframe at or before @p target, or of the picture
+    /// before it (both in videoTimeBase). A seek there lands on any picture, and the screen would wait for the next
+    /// keyframe. Moves the read position. Else, or without a keyframe near: @p target.
+    [[nodiscard]] auto FindKeyframe(int64_t target) -> int64_t;
+
+    // ========================================================================
     // === STREAM INFO ===
     // ========================================================================
     /// Fill the track tables, pick the initial audio track and the timeline origin, and set what the getters serve.
@@ -430,7 +428,9 @@ class cVaapiMediaSource final : public IMediaSource {
     /// Audio before this seek target is dropped, so the master clock anchors there, not at the earlier keyframe
     /// libavformat lands on.
     int64_t discardAudioBefore90k{AV_NOPTS_VALUE};
-    int64_t discardVideoBefore90k{AV_NOPTS_VALUE}; ///< Video preroll bound; see DiscardVideoBefore()
+    /// Video before this seek target is decoded for the references, but libavcodec drops the output
+    /// (AV_PKT_FLAG_DISCARD): it neither burns VPP work nor replays in slow motion.
+    int64_t discardVideoBefore90k{AV_NOPTS_VALUE};
     bool eofReached{false}; ///< Latched when av_read_frame() returns AVERROR_EOF; cleared by Seek()
     std::unique_ptr<AVFormatContext, FreeAVFormatContext> formatCtx; ///< Open input; null until Open() succeeds
     std::atomic<bool> *interruptFlag{nullptr}; ///< Non-owning; a staged command, polled by the interrupt callback
@@ -710,7 +710,7 @@ class cVaapiPlayer final : public cPlayer, public cThread {
     // === PLAYLIST ENTRIES ===
     // ========================================================================
     /// Move @p step entries (backward stops at the first), skipping those that do not open; playback ends when none is
-    /// left. The entry left gives up its bookmark.
+    /// left. The entry left gives up its bookmark; one that broke off gets one at that position.
     auto AdvancePlaylist(int step) -> void;
     /// Seek the first entry to startPositionMs before its first packet is read; later entries start at 0. Not on a live
     /// source, within 1 s of the end or at a lone song's bookmark. Takes sourceMutex.

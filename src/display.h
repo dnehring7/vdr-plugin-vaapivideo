@@ -120,7 +120,7 @@ class cVaapiDisplay : public cThread {
 
     /// One picture of the picture-in-picture window, already in its size on screen.
     struct PipPicture {
-        uint64_t dueMs{};                          ///< cTimeMs::Now() at which it replaces the previous one
+        int64_t dueMs{};                           ///< cTimeMs::Now() at which it replaces the previous one
         std::unique_ptr<VaapiFrame> frame;         ///< NV12 or P010 surface
         StreamHdrKind hdrKind{StreamHdrKind::Sdr}; ///< Output it was converted for; hidden over any other
         PipPosition position{};                    ///< Corner of the screen
@@ -128,11 +128,9 @@ class cVaapiDisplay : public cThread {
 
     /// RefShownSurface() result.
     struct ShownSurface {
-        /// Keeps the producing VPP graph alive; declared first, so it is released after the frame.
-        FilterGraphToken graphToken;
-        std::unique_ptr<AVFrame, FreeAVFrame> frame; ///< VAAPI surface; null when unchanged or no video
-        StreamHdrKind hdrKind{StreamHdrKind::Sdr};   ///< HDR state the frame is shown with
-        uint64_t serial{};                           ///< Serial of the picture; 0 = no video
+        std::unique_ptr<VaapiFrame> frame;         ///< Null when unchanged or no video
+        StreamHdrKind hdrKind{StreamHdrKind::Sdr}; ///< HDR state the frame is shown with
+        uint64_t serial{};                         ///< Serial of the picture; 0 = no video
     };
 
     // ========================================================================
@@ -149,7 +147,8 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     /// Borrowed DRM fd; cVaapiDevice owns it.
     [[nodiscard]] auto GetDrmFd() const noexcept -> int { return drmFd; }
-    /// Serializes VA-driver calls of display and decoder: one VADisplay may not be driven from two threads at once.
+    /// Serializes VPP, export, transfer and teardown on the shared VADisplay: iHD fails or crashes when a filter pass
+    /// races a surface sync. Decoding stays outside, so the display never waits for it.
     [[nodiscard]] auto GetVaDriverMutex() noexcept -> cMutex & { return vaDriverMutex; }
 
     // ========================================================================
@@ -331,10 +330,10 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     /// Owns a KMS framebuffer backed by a VAAPI PRIME surface or a dumb buffer. Move-only.
     struct DrmFramebuffer {
-        DrmFramebuffer() = default;                      ///< Empty; owns nothing
-        ~DrmFramebuffer() noexcept;                      ///< Releases in the order AVFrame, FB, GEM, graphToken
-        DrmFramebuffer(const DrmFramebuffer &) = delete; ///< Single owner: move only
-        DrmFramebuffer(DrmFramebuffer &&other) noexcept; ///< Leaves @p other empty
+        DrmFramebuffer() = default;                                          ///< Empty; owns nothing
+        ~DrmFramebuffer() noexcept;                                          ///< Releases in the order FB, GEM, frame
+        DrmFramebuffer(const DrmFramebuffer &) = delete;                     ///< Single owner: move only
+        DrmFramebuffer(DrmFramebuffer &&other) noexcept;                     ///< Leaves @p other empty
         auto operator=(const DrmFramebuffer &) -> DrmFramebuffer & = delete; ///< Single owner: move only
         /// Releases its own framebuffer first, in destructor order.
         auto operator=(DrmFramebuffer &&other) noexcept -> DrmFramebuffer &;
@@ -348,18 +347,15 @@ class cVaapiDisplay : public cThread {
         // ====================================================================
         // === STATE ===
         // ====================================================================
-        bool deep{};          ///< P010: the OSD bandwidth rule keys on it, not on HDR
-        int drmFd{-1};        ///< Borrowed DRM fd
-        uint32_t fbId{};      ///< KMS framebuffer ID; 0 = none
-        AVFrame *frame{};     ///< Owned; keeps the VA surface alive for KMS scanout
-        uint32_t gemHandle{}; ///< GEM handle of the imported PRIME fd or the dumb buffer
-        /// Keeps the producing VPP graph alive; released after `frame`.
-        FilterGraphToken graphToken;
-        uint32_t height{}; ///< Surface height
+        bool deep{};                       ///< P010: the OSD bandwidth rule keys on it, not on HDR
+        int drmFd{-1};                     ///< Borrowed DRM fd
+        uint32_t fbId{};                   ///< KMS framebuffer ID; 0 = none
+        std::unique_ptr<VaapiFrame> frame; ///< The picture, kept alive for the scanout; null for a dumb buffer
+        uint32_t gemHandle{};              ///< GEM handle of the imported PRIME fd or the dumb buffer
+        uint32_t height{};                 ///< Surface height
         /// The main picture alone, when `frame` has the window drawn in; else null.
         std::unique_ptr<VaapiFrame> mainPicture;
-        uint64_t modifier{}; ///< DRM format modifier (tiling, compression)
-        uint32_t width{};    ///< Surface width
+        uint32_t width{}; ///< Surface width
     };
 
     /// Cached atomic property IDs of one plane, from BindDrmPlane(); stable for the lifetime of the DRM fd.
@@ -384,6 +380,7 @@ class cVaapiDisplay : public cThread {
         uint32_t srcX{};                       ///< SRC_X prop ID (source X, 16.16 fixed point)
         uint32_t srcY{};                       ///< SRC_Y prop ID (source Y, 16.16 fixed point)
         bool supportsP010{};                   ///< IN_FORMATS lists DRM_FORMAT_P010
+        bool supportsXvyu2101010{};            ///< IN_FORMATS lists DRM_FORMAT_XVYU2101010
         uint32_t type{DRM_PLANE_TYPE_OVERLAY}; ///< DRM_PLANE_TYPE_*
         uint32_t zpos{};                       ///< zpos prop ID; never written (see AppendOsdPlane())
     };
@@ -642,7 +639,7 @@ class cVaapiDisplay : public cThread {
     std::deque<std::unique_ptr<PipPicture>> pipPictures; ///< Not due yet (bufferMutex)
     cTimeMs pipRetryTimer{0};                            ///< Runs while SuspendPip() hides the window (display thread)
     std::shared_ptr<const PipPicture> pipShown;          ///< Picture in the window; null = closed (bufferMutex)
-    uint64_t pipShownSinceMs{};                          ///< When pipShown was picked (bufferMutex)
+    int64_t pipShownSinceMs{};                           ///< When pipShown was picked (bufferMutex)
 
     // ========================================================================
     // === OSD ===
@@ -682,17 +679,17 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === DRM OBJECTS ===
     // ========================================================================
-    uint32_t connectorId{};         ///< DRM connector object ID
-    uint32_t crtcId{};              ///< DRM CRTC object ID
-    int drmFd{-1};                  ///< Borrowed DRM fd; cVaapiDevice owns it
-    drmEventContext eventContext{}; ///< libdrm event dispatch table
-    AVBufferRef *hwDeviceRef{};     ///< Owned reference to the VAAPI device
-    bool isAmdgpu{};                ///< The driver is amdgpu, for quirks no property tells
-    ModesetProps modesetProps{};    ///< CRTC and connector prop IDs for modesets
-    uint32_t osdPlaneId{};          ///< OSD plane object ID; 0 = the hardware has none
-    DrmPlaneProps osdProps{};       ///< Prop IDs of the OSD plane
-    uint32_t videoPlaneId{};        ///< Video plane object ID
-    DrmPlaneProps videoProps{};     ///< Prop IDs of the video plane
+    uint32_t connectorId{};                                    ///< DRM connector object ID
+    uint32_t crtcId{};                                         ///< DRM CRTC object ID
+    int drmFd{-1};                                             ///< Borrowed DRM fd; cVaapiDevice owns it
+    drmEventContext eventContext{};                            ///< libdrm event dispatch table
+    std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDeviceRef; ///< Own reference of the VAAPI device
+    bool isAmdgpu{};                                           ///< The driver is amdgpu, for quirks no property tells
+    ModesetProps modesetProps{};                               ///< CRTC and connector prop IDs for modesets
+    uint32_t osdPlaneId{};                                     ///< OSD plane object ID; 0 = the hardware has none
+    DrmPlaneProps osdProps{};                                  ///< Prop IDs of the OSD plane
+    uint32_t videoPlaneId{};                                   ///< Video plane object ID
+    DrmPlaneProps videoProps{};                                ///< Prop IDs of the video plane
 
     // ========================================================================
     // === PRESENTATION ===

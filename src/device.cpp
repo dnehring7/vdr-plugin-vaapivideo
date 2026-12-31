@@ -19,6 +19,7 @@
 #include "config.h"
 #include "decoder.h"
 #include "display.h"
+#include "filter.h"
 #include "hyperion.h"
 #include "image.h"
 #include "mediaplayer.h"
@@ -32,7 +33,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -81,9 +81,6 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 #pragma GCC diagnostic pop
-
-// VAAPI
-#include <va/va.h>
 
 // VDR
 #pragma GCC diagnostic push
@@ -177,6 +174,23 @@ constexpr uint32_t TRACE_DEVICE_ALL =
 
 namespace {
 
+/// Outcome of SelectDisplayMode().
+struct DisplayModeMatch {
+    int index{-1};      ///< Candidate index; < 0: no usable candidate, keep the current mode
+    std::string reason; ///< One-line explanation for the log and SVDRP MODE
+};
+
+/// Snapshot of the mode-switching policy, one per evaluation, so none sees a half-applied setup change.
+struct DisplayModePolicy {
+    uint32_t defaultHeight{};         ///< Height of the fallback mode, the `--resolution` one
+    uint32_t defaultRefreshMilliHz{}; ///< Refresh of the fallback mode
+    uint32_t defaultWidth{};          ///< Width of the fallback mode
+    bool matchRefresh{};              ///< Track the source frame rate
+    bool matchResolution{};           ///< Track the source coded size
+    uint32_t maxRefreshMilliHz{};     ///< Ceiling for the k*source search (k==1 may exceed it)
+    uint32_t minHeight{};             ///< Floor for the resolution search
+};
+
 /// Timing identity, stricter than IsSameOutputMode(): a CEA and a DMT 1080p60 differ. Compares every programmed field,
 /// as equal totals can still split into a different porch/sync, but not type/name/vrefresh.
 [[nodiscard]] auto IsSameRaster(const drmModeModeInfo &a, const drmModeModeInfo &b, uint32_t ignoredFlags = 0) noexcept
@@ -185,6 +199,119 @@ namespace {
            a.hsync_end == b.hsync_end && a.htotal == b.htotal && a.hskew == b.hskew && a.vdisplay == b.vdisplay &&
            a.vsync_start == b.vsync_start && a.vsync_end == b.vsync_end && a.vtotal == b.vtotal && a.vscan == b.vscan &&
            (a.flags & ~ignoredFlags) == (b.flags & ~ignoredFlags);
+}
+
+/// Digest a connector's raw mode list into the matchable subset.
+///
+/// Drops interlaced modes, 3D twins, picture aspects more than 2% off @p defaultMode's (a stray 4:3 timing would
+/// stretch the picture), CEA/DMT duplicates and pixel-repetition rasters such as 1440x576.
+[[nodiscard]] auto BuildModeCandidates(std::span<const drmModeModeInfo> modes, const drmModeModeInfo &defaultMode)
+    -> std::vector<DisplayModeCandidate> {
+    std::vector<DisplayModeCandidate> candidates;
+    candidates.reserve(modes.size());
+
+    // Aspect gate against stray 4:3 timings. On the PICTURE aspect: a hdisplay/vdisplay test rejects every anamorphic
+    // SD mode on a 16:9 panel, making the 576p minimum act like 720p.
+    const double referenceAspect = (defaultMode.hdisplay > 0 && defaultMode.vdisplay > 0)
+                                       ? ModePictureAspect(defaultMode)
+                                       : CONFIG_DISPLAY_ASPECT_DEFAULT;
+    constexpr double kAspectTolerance = 0.02;
+
+    uint16_t index = 0;
+    for (const auto &mode : modes) {
+        const uint16_t modeIndex = index++;
+        if (mode.hdisplay == 0 || mode.vdisplay == 0) {
+            continue;
+        }
+        // The VPP emits progressive frames, and scanout has no field interleaving. 3D twins: SelectStereoTwinLocked().
+        if ((mode.flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK)) != 0) {
+            continue;
+        }
+        const uint32_t rateMilliHz = ModeRefreshMilliHz(mode);
+        if (rateMilliHz == 0) {
+            continue;
+        }
+        if (std::abs(ModePictureAspect(mode) - referenceAspect) > referenceAspect * kAspectTolerance) {
+            continue;
+        }
+        candidates.push_back({.height = mode.vdisplay,
+                              .index = modeIndex,
+                              .preferred = (mode.type & DRM_MODE_TYPE_PREFERRED) != 0,
+                              .refreshMilliHz = rateMilliHz,
+                              .width = mode.hdisplay});
+    }
+
+    // Second pass: one candidate per distinct output. A connector often lists 1920x1080@60 twice (CEA and DMT rasters),
+    // and IsSameOutputMode() calls the default mode's twin "already there", so ResetDisplayModeLocked() would never
+    // restore the sink's own timing. Keep the default raster, else a PREFERRED one, else the first.
+    const auto rankOf = [modes, &defaultMode](const DisplayModeCandidate &candidate) noexcept -> int {
+        if (IsSameRaster(*std::next(modes.begin(), candidate.index), defaultMode)) {
+            return 2;
+        }
+        return candidate.preferred ? 1 : 0;
+    };
+    std::vector<DisplayModeCandidate> unique;
+    unique.reserve(candidates.size());
+    for (const auto &candidate : candidates) {
+        const auto twin = std::ranges::find_if(unique, [&candidate](const DisplayModeCandidate &kept) noexcept -> bool {
+            return kept.width == candidate.width && kept.height == candidate.height &&
+                   kept.refreshMilliHz == candidate.refreshMilliHz;
+        });
+        if (twin == unique.end()) {
+            unique.push_back(candidate);
+        } else if (rankOf(candidate) > rankOf(*twin)) {
+            *twin = candidate;
+        }
+    }
+    candidates = std::move(unique);
+
+    // Third pass: drop the CEA pixel-repetition rasters (1440x576 is 720x576 with each pixel sent twice), the same
+    // picture at 2x/4x the pixel clock. Redundant means another candidate shares height, rate and EXACT picture aspect
+    // at an integer fraction of the width; the exact aspect keeps 1360x768 and 1366x768 apart.
+    const auto aspectOf = [modes](const DisplayModeCandidate &candidate) noexcept -> AspectRatio {
+        return ModePictureAspectRatio(*std::next(modes.begin(), candidate.index));
+    };
+    // The default mode is exempt: with --resolution 1440x576 the refresh stage would find nothing at its fallback size.
+    const uint32_t defaultRefreshMilliHz = ModeRefreshMilliHz(defaultMode);
+    const auto isDefaultMode = [&](const DisplayModeCandidate &candidate) noexcept -> bool {
+        return candidate.width == defaultMode.hdisplay && candidate.height == defaultMode.vdisplay &&
+               candidate.refreshMilliHz == defaultRefreshMilliHz;
+    };
+    std::vector<DisplayModeCandidate> distinct;
+    distinct.reserve(candidates.size());
+    // A separate vector: erasing in place would show the predicate moved-from candidates.
+    for (const auto &candidate : candidates) {
+        if (isDefaultMode(candidate)) {
+            distinct.push_back(candidate);
+            continue;
+        }
+        const AspectRatio aspect = aspectOf(candidate);
+        const bool repeats = std::ranges::any_of(candidates, [&](const DisplayModeCandidate &base) -> bool {
+            if (base.height != candidate.height || base.refreshMilliHz != candidate.refreshMilliHz ||
+                base.width >= candidate.width || (candidate.width % base.width) != 0) {
+                return false;
+            }
+            const AspectRatio baseAspect = aspectOf(base);
+            return baseAspect.num == aspect.num && baseAspect.den == aspect.den;
+        });
+        if (!repeats) {
+            distinct.push_back(candidate);
+        }
+    }
+    return distinct;
+}
+
+/// Label of a PlaybackSource for the log and SVDRP MODE.
+[[nodiscard]] constexpr auto PlaybackSourceName(PlaybackSource source) noexcept -> const char * {
+    switch (source) {
+        case PlaybackSource::LiveTv:
+            return "live";
+        case PlaybackSource::Replay:
+            return "replay";
+        case PlaybackSource::Mediaplayer:
+            return "mediaplayer";
+    }
+    return "?"; // unreachable for a valid value; silences the control-reaches-end warning
 }
 
 /// Relative difference between two rates in parts per million; UINT32_MAX for a target of 0.
@@ -345,104 +472,11 @@ namespace {
     return fallback; // minHeight excluded everything
 }
 
-} // namespace
-
-[[nodiscard]] auto BuildModeCandidates(std::span<const drmModeModeInfo> modes, const drmModeModeInfo &defaultMode)
-    -> std::vector<DisplayModeCandidate> {
-    std::vector<DisplayModeCandidate> candidates;
-    candidates.reserve(modes.size());
-
-    // Aspect gate against stray 4:3 timings. On the PICTURE aspect: a hdisplay/vdisplay test rejects every anamorphic
-    // SD mode on a 16:9 panel, making the 576p minimum act like 720p.
-    const double referenceAspect = (defaultMode.hdisplay > 0 && defaultMode.vdisplay > 0)
-                                       ? ModePictureAspect(defaultMode)
-                                       : CONFIG_DISPLAY_ASPECT_DEFAULT;
-    constexpr double kAspectTolerance = 0.02;
-
-    uint16_t index = 0;
-    for (const auto &mode : modes) {
-        const uint16_t modeIndex = index++;
-        if (mode.hdisplay == 0 || mode.vdisplay == 0) {
-            continue;
-        }
-        // The VPP emits progressive frames, and scanout has no field interleaving. 3D twins: SelectStereoTwinLocked().
-        if ((mode.flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK)) != 0) {
-            continue;
-        }
-        const uint32_t rateMilliHz = ModeRefreshMilliHz(mode);
-        if (rateMilliHz == 0) {
-            continue;
-        }
-        if (std::abs(ModePictureAspect(mode) - referenceAspect) > referenceAspect * kAspectTolerance) {
-            continue;
-        }
-        candidates.push_back({.height = mode.vdisplay,
-                              .index = modeIndex,
-                              .preferred = (mode.type & DRM_MODE_TYPE_PREFERRED) != 0,
-                              .refreshMilliHz = rateMilliHz,
-                              .width = mode.hdisplay});
-    }
-
-    // Second pass: one candidate per distinct output. A connector often lists 1920x1080@60 twice (CEA and DMT rasters),
-    // and IsSameOutputMode() calls the default mode's twin "already there", so ResetDisplayModeLocked() would never
-    // restore the sink's own timing. Keep the default raster, else a PREFERRED one, else the first.
-    const auto rankOf = [modes, &defaultMode](const DisplayModeCandidate &candidate) noexcept -> int {
-        if (IsSameRaster(*std::next(modes.begin(), candidate.index), defaultMode)) {
-            return 2;
-        }
-        return candidate.preferred ? 1 : 0;
-    };
-    std::vector<DisplayModeCandidate> unique;
-    unique.reserve(candidates.size());
-    for (const auto &candidate : candidates) {
-        const auto twin = std::ranges::find_if(unique, [&candidate](const DisplayModeCandidate &kept) noexcept -> bool {
-            return kept.width == candidate.width && kept.height == candidate.height &&
-                   kept.refreshMilliHz == candidate.refreshMilliHz;
-        });
-        if (twin == unique.end()) {
-            unique.push_back(candidate);
-        } else if (rankOf(candidate) > rankOf(*twin)) {
-            *twin = candidate;
-        }
-    }
-    candidates = std::move(unique);
-
-    // Third pass: drop the CEA pixel-repetition rasters (1440x576 is 720x576 with each pixel sent twice), the same
-    // picture at 2x/4x the pixel clock. Redundant means another candidate shares height, rate and EXACT picture aspect
-    // at an integer fraction of the width; the exact aspect keeps 1360x768 and 1366x768 apart.
-    const auto aspectOf = [modes](const DisplayModeCandidate &candidate) noexcept -> AspectRatio {
-        return ModePictureAspectRatio(*std::next(modes.begin(), candidate.index));
-    };
-    // The default mode is exempt: with --resolution 1440x576 the refresh stage would find nothing at its fallback size.
-    const uint32_t defaultRefreshMilliHz = ModeRefreshMilliHz(defaultMode);
-    const auto isDefaultMode = [&](const DisplayModeCandidate &candidate) noexcept -> bool {
-        return candidate.width == defaultMode.hdisplay && candidate.height == defaultMode.vdisplay &&
-               candidate.refreshMilliHz == defaultRefreshMilliHz;
-    };
-    std::vector<DisplayModeCandidate> distinct;
-    distinct.reserve(candidates.size());
-    // A separate vector: erasing in place would show the predicate moved-from candidates.
-    for (const auto &candidate : candidates) {
-        if (isDefaultMode(candidate)) {
-            distinct.push_back(candidate);
-            continue;
-        }
-        const AspectRatio aspect = aspectOf(candidate);
-        const bool repeats = std::ranges::any_of(candidates, [&](const DisplayModeCandidate &base) -> bool {
-            if (base.height != candidate.height || base.refreshMilliHz != candidate.refreshMilliHz ||
-                base.width >= candidate.width || (candidate.width % base.width) != 0) {
-                return false;
-            }
-            const AspectRatio baseAspect = aspectOf(base);
-            return baseAspect.num == aspect.num && baseAspect.den == aspect.den;
-        });
-        if (!repeats) {
-            distinct.push_back(candidate);
-        }
-    }
-    return distinct;
-}
-
+/// Pick the connector mode that best serves @p request under @p policy.
+///
+/// Resolution first: the smallest candidate that covers the coded size, never below policy.minHeight (the panel's
+/// native height pins the resolution). Then the HIGHEST integer multiple k*source at or below policy.maxRefreshMilliHz
+/// (k==1 may exceed it), exactly or else within 0.5%: 25p lands on 50 Hz, 24p stays at 24 unless the panel offers 48.
 [[nodiscard]] auto SelectDisplayMode(std::span<const DisplayModeCandidate> candidates, const StreamModeRequest &request,
                                      const DisplayModePolicy &policy) -> DisplayModeMatch {
     if (candidates.empty()) [[unlikely]] {
@@ -451,6 +485,8 @@ namespace {
     const auto [targetWidth, targetHeight] = SelectTargetResolution(candidates, request, policy);
     return SelectTargetRefresh(candidates, targetWidth, targetHeight, request, policy);
 }
+
+} // namespace
 
 // ============================================================================
 // === DRM DEVICES ===
@@ -1323,7 +1359,6 @@ auto cVaapiDevice::ClearForMediaplayer() -> void {
 }
 
 auto cVaapiDevice::FlushForSeek() -> void {
-    // Parameters do not change across a seek inside one file, so spare ClearForMediaplayer()'s ~100 ms graph rebuild.
     if (display) [[likely]] {
         display->BeginStreamSwitch();
     }
@@ -1748,17 +1783,13 @@ auto cVaapiDevice::RepaintHeldStill() -> void {
     return display->IsVideoRectOffScreen(rect) ? rect : display->NormalizeVideoRect(rect);
 }
 
-namespace {
-/// Min spacing between Clear() log lines: a scrub clears once per jump, ~80 in a burst.
-constexpr uint64_t DEVICE_CLEAR_LOG_MS = 1000;
-} // namespace
-
 auto cVaapiDevice::Clear() -> void {
+    constexpr uint64_t kClearLogMs = 1000; // a scrub clears once per jump, ~80 in a burst
     // Thread and gap trace callers other than cDvbPlayer::Empty() and cTransfer::Receive() (retries exhausted).
     const uint64_t nowMs = cTimeMs::Now();
     clearsSinceLog.fetch_add(1, std::memory_order_relaxed);
     uint64_t logMs = lastClearLogMs.load(std::memory_order_relaxed);
-    if (nowMs >= logMs + DEVICE_CLEAR_LOG_MS &&
+    if (nowMs >= logMs + kClearLogMs &&
         lastClearLogMs.compare_exchange_strong(logMs, nowMs, std::memory_order_relaxed)) {
         std::array<char, 16> threadName{};
         (void)pthread_getname_np(pthread_self(), threadName.data(), threadName.size());
@@ -2132,13 +2163,6 @@ constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
 [[nodiscard]] auto cVaapiDevice::HasDecoder() const -> bool {
     // IsHardwareReady() first: its acquire makes the `decoder` read safe against an attach on another thread.
     return IsHardwareReady() && decoder && decoder->IsInitialized();
-}
-
-[[nodiscard]] auto cVaapiDevice::HasIBPTrickSpeed() -> bool {
-    // True promises cDvbPlayer a paced contiguous feed, which needs video frames to pace on; false puts it on its
-    // seeking path (~0.4 s of content per frame), which PlayTrickAudio() paces. VDR replays radio under pmAudioVideo
-    // too, so ask IsPlayingVideo(): set on the first video TS packet, and what cDvbPlayer's VideoOnly gate asks.
-    return IsPlayingVideo();
 }
 
 auto cVaapiDevice::Mute() -> void {
@@ -2993,7 +3017,7 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
     // Before Initialize(): its first modeset already programs the link depth, so 10-bit costs no second retrain.
     display->SetDeepColorLink(vaapiContext.caps.vppP010 &&
                               vaapiConfig.deepColor.load(std::memory_order_relaxed) == DeepColorMode::Auto);
-    if (!display->Initialize(drmFd, vaapiContext.hwDeviceRef, crtcId, connectorId, activeMode)) [[unlikely]] {
+    if (!display->Initialize(drmFd, vaapiContext.hwDeviceRef.get(), crtcId, connectorId, activeMode)) [[unlikely]] {
         esyslog("vaapivideo/device: failed to initialize the display");
         display.reset();
         audioProcessor->Shutdown();
@@ -3031,7 +3055,7 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
     decoder->SetAudioProcessor(audioProcessor.get()); // A/V sync clock source
 
     // Optional: without it the ambient light just stays dark.
-    hyperion = std::make_unique<cHyperionClient>(display.get(), vaapiContext.hwDeviceRef);
+    hyperion = std::make_unique<cHyperionClient>(display.get(), vaapiContext.hwDeviceRef.get());
     if (!hyperion->Initialize()) [[unlikely]] {
         hyperion.reset();
     }
@@ -3059,10 +3083,8 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
 }
 
 auto cVaapiDevice::CloseHardware() -> void {
-    if (vaapiContext.hwDeviceRef) {
-        av_buffer_unref(&vaapiContext.hwDeviceRef);
-        vaapiContext.drmFd = -1; // borrowed copy; closed below
-    }
+    vaapiContext.hwDeviceRef.reset();
+    vaapiContext.drmFd = -1; // borrowed copy; closed below
 
     if (drmFd >= 0) {
         close(drmFd);
@@ -3238,14 +3260,12 @@ auto cVaapiDevice::DetachHardware() -> void {
         return false;
     }
 
-    vaapiContext.hwDeviceRef = hwDeviceRef;
+    vaapiContext.hwDeviceRef.reset(hwDeviceRef);
     vaapiContext.drmFd = drmFd;
 
     if (!LoadGpuCaps(renderNode)) [[unlikely]] {
         esyslog("vaapivideo/device: no usable VA-API video processing -- this GPU cannot run the plugin");
-        av_buffer_unref(&vaapiContext.hwDeviceRef);
-        close(drmFd);
-        drmFd = -1;
+        CloseHardware();
         return false;
     }
 
@@ -3301,6 +3321,25 @@ struct CloseFile {
 /// Runtime-PM state of the controller behind ALSA card @p card ("active", "suspended", ...); empty when sysfs has none.
 [[nodiscard]] auto ReadCardPowerState(int card) -> std::string {
     return ReadSysfsLine(std::format("/sys/class/sound/card{}/device/power/runtime_status", card));
+}
+
+/// An idle CRTC for the unlit @p connector, 0 if none is left: taking one in use would turn another display off.
+[[nodiscard]] auto SelectIdleCrtc(int fd, const drmModeRes &resources, const drmModeConnector &connector) -> uint32_t {
+    uint32_t possibleCrtcs = 0;
+    for (const uint32_t encoderId : std::span{connector.encoders, static_cast<size_t>(connector.count_encoders)}) {
+        const std::unique_ptr<drmModeEncoder, FreeDrmEncoder> encoder{drmModeGetEncoder(fd, encoderId)};
+        possibleCrtcs |= encoder ? encoder->possible_crtcs : 0U;
+    }
+    for (int i = 0; i < resources.count_crtcs; ++i) {
+        if ((possibleCrtcs & (1U << i)) == 0) {
+            continue;
+        }
+        const std::unique_ptr<drmModeCrtc, FreeDrmCrtc> crtc{drmModeGetCrtc(fd, resources.crtcs[i])};
+        if (crtc && crtc->mode_valid == 0) {
+            return resources.crtcs[i];
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -3414,29 +3453,6 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
     }
     return false;
 }
-
-namespace {
-
-/// An idle CRTC for the unlit @p connector, 0 if none is left: taking one in use would turn another display off.
-[[nodiscard]] auto SelectIdleCrtc(int fd, const drmModeRes &resources, const drmModeConnector &connector) -> uint32_t {
-    uint32_t possibleCrtcs = 0;
-    for (const uint32_t encoderId : std::span{connector.encoders, static_cast<size_t>(connector.count_encoders)}) {
-        const std::unique_ptr<drmModeEncoder, FreeDrmEncoder> encoder{drmModeGetEncoder(fd, encoderId)};
-        possibleCrtcs |= encoder ? encoder->possible_crtcs : 0U;
-    }
-    for (int i = 0; i < resources.count_crtcs; ++i) {
-        if ((possibleCrtcs & (1U << i)) == 0) {
-            continue;
-        }
-        const std::unique_ptr<drmModeCrtc, FreeDrmCrtc> crtc{drmModeGetCrtc(fd, resources.crtcs[i])};
-        if (crtc && crtc->mode_valid == 0) {
-            return resources.crtcs[i];
-        }
-    }
-    return 0;
-}
-
-} // namespace
 
 // The cached pass (allowModeFallback=false) accepts only an exact --resolution match, so a partial cached mode list
 // cannot lock in PREFERRED/first before the full EDID probe finds the operator's mode.
@@ -3997,53 +4013,24 @@ auto cVaapiDevice::SubmitBlackFrame(std::string_view centerText) -> bool {
 }
 
 auto cVaapiDevice::SubmitSoftwareFrame(const AVFrame *swFrame, const HdrStreamInfo &hdr) -> bool {
-    // A one-shot hw_frames_ctx: these paths run before or without the decoder's frame pool.
     if (!display || !vaapiContext.hwDeviceRef || swFrame == nullptr) [[unlikely]] {
         return false;
     }
 
-    const std::unique_ptr<AVBufferRef, FreeAVBufferRef> framesRef{av_hwframe_ctx_alloc(vaapiContext.hwDeviceRef)};
-    if (!framesRef) [[unlikely]] {
-        esyslog("vaapivideo/device: av_hwframe_ctx_alloc failed for the still frame");
-        return false;
-    }
-    auto *ctx = HwFramesContextOf(framesRef.get());
-    ctx->format = AV_PIX_FMT_VAAPI;
-    ctx->sw_format = static_cast<AVPixelFormat>(swFrame->format);
-    ctx->width = swFrame->width;
-    ctx->height = swFrame->height;
-    ctx->initial_pool_size = 1;
-
-    std::unique_ptr<AVFrame, FreeAVFrame> hwFrame{av_frame_alloc()};
-    if (!hwFrame) [[unlikely]] {
-        esyslog("vaapivideo/device: av_frame_alloc failed for the still frame");
-        return false;
-    }
-
-    // One VADisplay may not be driven from two threads at once (the display and the decoder's VPP share it). Released
-    // before SubmitFrame(): the display thread needs it to drain the queue.
+    // A surface of its own: these paths run before or without the decoder's frame pool.
+    auto frame = std::make_unique<VaapiFrame>();
     {
+        // Released before SubmitFrame(): the display thread needs it to drain the queue.
         const cMutexLock vaLock(&display->GetVaDriverMutex());
-        if (av_hwframe_ctx_init(framesRef.get()) < 0) [[unlikely]] {
-            esyslog("vaapivideo/device: av_hwframe_ctx_init failed for the still frame");
-            return false;
-        }
-        if (av_hwframe_get_buffer(framesRef.get(), hwFrame.get(), 0) < 0) [[unlikely]] {
-            esyslog("vaapivideo/device: av_hwframe_get_buffer failed for the still frame");
-            return false;
-        }
-        if (av_hwframe_transfer_data(hwFrame.get(), swFrame, 0) < 0) [[unlikely]] {
-            esyslog("vaapivideo/device: av_hwframe_transfer_data failed for the still frame");
+        if (const int ret = UploadFrame(vaapiContext.hwDeviceRef.get(), swFrame, frame->avFrame); ret < 0)
+            [[unlikely]] {
+            esyslog("vaapivideo/device: failed to upload the still frame: %s", AvErr(ret).data());
             return false;
         }
     }
 
     // Through the normal display path, so modeset and plane state behave as for a real frame.
-    auto frame = std::make_unique<VaapiFrame>();
-    frame->avFrame = hwFrame.release();
     frame->synthetic = true; // not the stream's first picture: the display keeps its start trace armed
-    // FFmpeg VAAPI ABI: data[3] carries the VASurfaceID as pointer bits, not an address.
-    frame->vaSurfaceId = static_cast<VASurfaceID>(std::bit_cast<uintptr_t>(frame->avFrame->data[3]));
     // This bypasses the decoder's staging, and a connector left in another HDR state would misread the samples. Applied
     // atomically with this frame.
     display->SetHdrOutputState(hdr);

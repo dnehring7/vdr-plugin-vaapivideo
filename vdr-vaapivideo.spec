@@ -8,7 +8,7 @@
 %global __provides_exclude_from ^%{vdr_libdir}/.*\\.so.*$
 
 Name:           vdr-%{pname}
-Version:        1.13.0
+Version:        1.14.0
 Release:        1%{?dist}
 Summary:        VAAPI video plugin for VDR
 
@@ -20,7 +20,7 @@ BuildRequires:  gcc-c++
 BuildRequires:  gettext
 BuildRequires:  make
 BuildRequires:  pkgconfig(alsa)
-BuildRequires:  pkgconfig(libavcodec) >= 61
+BuildRequires:  pkgconfig(libavcodec) >= 61.19.100
 BuildRequires:  pkgconfig(libavfilter)
 BuildRequires:  pkgconfig(libavformat)
 BuildRequires:  pkgconfig(libavutil)

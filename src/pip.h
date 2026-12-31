@@ -219,7 +219,7 @@ class cVaapiPip : public cThread {
     // === PACING ===
     // ========================================================================
     // Pip thread only.
-    uint64_t anchorMs{};               ///< Time at which the picture with anchorPts is due
+    int64_t anchorMs{};                ///< Time at which the picture with anchorPts is due
     int64_t anchorPts{AV_NOPTS_VALUE}; ///< PTS the due times count from
     int64_t lastPts{AV_NOPTS_VALUE};   ///< PTS of the previous decoded picture
 };
