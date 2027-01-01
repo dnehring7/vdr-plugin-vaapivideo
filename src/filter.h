@@ -118,6 +118,7 @@ class cVideoFilterChain {
         // --- Output format ---
         // Resolved by the caller before Build().
         bool deepOutput{false};     ///< SDR as P010 instead of NV12, so the VPP passes keep their in-between values
+        bool deepRgb{false};        ///< deepOutput as XRGB2101010, for a video plane without P010
         HdrStreamInfo hdrInfo{};    ///< Selects the PQ or HLG transfer function
         bool hdrPassthrough{false}; ///< Emit P010 with BT.2020 color options instead of BT.709
         /// PQ or HLG: convert the SDR picture to it, in software, as P010. For a window over HDR video.
@@ -216,6 +217,11 @@ class cVideoFilterChain {
 /// Copy @p swFrame to @p surface, a VAAPI frame of its own; 0 or an AVERROR (VA driver mutex held).
 [[nodiscard]] auto UploadFrame(AVBufferRef *hwDeviceRef, const AVFrame *swFrame,
                                std::unique_ptr<AVFrame, FreeAVFrame> &surface) -> int;
+
+/// VA_SOURCE_RANGE_* of a VAAPI @p frame on its way to the screen: YCbCr is limited range there, RGB full range.
+[[nodiscard]] inline auto VaColorRangeOf(const AVFrame *frame) noexcept -> uint8_t {
+    return ResolveSwPixelFormat(frame) == AV_PIX_FMT_X2RGB10LE ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
+}
 
 /// The surface of a VAAPI @p frame: FFmpeg's ABI carries the ID in data[3] as pointer bits, not as an address.
 [[nodiscard]] inline auto VaSurfaceOf(const AVFrame *frame) noexcept -> VASurfaceID {

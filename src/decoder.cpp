@@ -1886,6 +1886,7 @@ auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrSt
     // The active mode decides, as a bigger one may exceed the link at 10 bpc.
     if (!hdrPassthrough && vaapiConfig.deepColor.load(std::memory_order_relaxed) == DeepColorMode::Auto) {
         params.deepOutput = vaapiContext->caps.vppP010 && display->HasDeepColor();
+        params.deepRgb = params.deepOutput && display->WantsDeepRgb();
         if (!params.deepOutput && !compactLog) {
             dsyslog("vaapivideo/decoder: 10-bit output unsupported at this mode -- NV12 output");
         }
@@ -1920,9 +1921,10 @@ auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrSt
 
     bool built = filterChain.Build(firstFrame, params);
     if (!built && params.deepOutput) {
-        // The P010 probe allocates one small surface; the driver can still refuse the full graph.
+        // The P010 probe allocates one small surface; the driver can still refuse the full graph, or RGB.
         isyslog("vaapivideo/decoder: 10-bit graph failed -- retrying with NV12 output");
         params.deepOutput = false;
+        params.deepRgb = false;
         built = filterChain.Build(firstFrame, params);
     }
     if (built) {

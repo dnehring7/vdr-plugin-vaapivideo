@@ -1698,7 +1698,8 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     }
     PreparePackets();
 
-    // The same color standard in and out keeps the stream's matrix and range for ConvertToRgb().
+    // The same color standard in and out keeps the stream's matrix and range for ConvertToRgb(), which wants YCbCr: a
+    // 10-bit RGB picture is converted here.
     const bool hdr = hdrKind != StreamHdrKind::Sdr;
     const VAProcColorStandardType standard = hdr ? VAProcColorStandardBT2020 : VAProcColorStandardBT709;
     const VARectangle region{
@@ -1709,7 +1710,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     params.surface_color_standard = standard;
     params.output_color_standard = standard;
     params.filter_flags = VA_FILTER_SCALING_FAST;
-    params.input_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
+    params.input_color_properties.color_range = VaColorRangeOf(&frame);
     params.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
 
     if (const VAStatus status = scaler->Render(scaledFrame.get(), {&params, 1}); status != VA_STATUS_SUCCESS)

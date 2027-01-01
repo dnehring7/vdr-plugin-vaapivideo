@@ -164,8 +164,8 @@ class cVaapiDisplay : public cThread {
     /// Time until a frame submitted now is on screen (90 kHz): the next vblank, or the one after once the display has
     /// picked a frame for it. 0 without a flip in the last refresh period.
     [[nodiscard]] auto GetScanoutDelay90k() const noexcept -> int64_t;
-    /// Download the surface on screen as an NV12/P010 AVFrame; @p hdrKind receives the HDR state it is shown with.
-    /// nullptr, and logged, when no frame is on screen (none yet, mode change, window off-screen) or the download
+    /// Download the surface on screen as an NV12/P010/X2RGB10 AVFrame; @p hdrKind receives the HDR state it is shown
+    /// with. nullptr, and logged, when no frame is on screen (none yet, mode change, window off-screen) or the download
     /// fails.
     [[nodiscard]] auto GrabDisplayedFrame(StreamHdrKind &hdrKind) -> std::unique_ptr<AVFrame, FreeAVFrame>;
     /// True from the pop of a submitted frame until its flip has landed; repeats do not count. EOS drains wait for it,
@@ -301,7 +301,7 @@ class cVaapiDisplay : public cThread {
     /// HDR state of the latest commit. GRAB tonemaps by it, as av_hwframe_transfer_data() strips the AVFrame's
     /// color_trc.
     [[nodiscard]] auto GetActiveHdrKind() const noexcept -> StreamHdrKind;
-    /// True if P010 improves SDR in the active mode: the link carries 10 bpc, or the driver dithers down to 8.
+    /// True if 10 bits improve SDR in the active mode: the link carries 10 bpc, or the driver dithers down to 8.
     [[nodiscard]] auto HasDeepColor() const -> bool;
     /// True if KMS stack and sink EDID both support @p kind (HdrMode::Auto); false for Sdr, which needs no passthrough.
     [[nodiscard]] auto HasHdrPassthrough(StreamHdrKind kind) const noexcept -> bool;
@@ -310,6 +310,8 @@ class cVaapiDisplay : public cThread {
     auto SetDeepColorLink(bool enable) -> void;
     /// Stage HDR signaling for the next commit.
     auto SetHdrOutputState(const HdrStreamInfo &info) -> void;
+    /// True if the video plane takes 10-bit SDR only as XRGB2101010.
+    [[nodiscard]] auto WantsDeepRgb() const noexcept -> bool;
 
     // ========================================================================
     // === STREAM-START TRACE ===
@@ -347,7 +349,7 @@ class cVaapiDisplay : public cThread {
         // ====================================================================
         // === STATE ===
         // ====================================================================
-        bool deep{};                       ///< P010: the OSD bandwidth rule keys on it, not on HDR
+        bool deep{};                       ///< P010 or 10-bit RGB: the OSD bandwidth rule keys on it, not on HDR
         int drmFd{-1};                     ///< Borrowed DRM fd
         uint32_t fbId{};                   ///< KMS framebuffer ID; 0 = none
         std::unique_ptr<VaapiFrame> frame; ///< The picture, kept alive for the scanout; null for a dumb buffer
@@ -380,6 +382,7 @@ class cVaapiDisplay : public cThread {
         uint32_t srcX{};                       ///< SRC_X prop ID (source X, 16.16 fixed point)
         uint32_t srcY{};                       ///< SRC_Y prop ID (source Y, 16.16 fixed point)
         bool supportsP010{};                   ///< IN_FORMATS lists DRM_FORMAT_P010
+        bool supportsXrgb2101010{};            ///< IN_FORMATS lists DRM_FORMAT_XRGB2101010
         bool supportsXvyu2101010{};            ///< IN_FORMATS lists DRM_FORMAT_XVYU2101010
         uint32_t type{DRM_PLANE_TYPE_OVERLAY}; ///< DRM_PLANE_TYPE_*
         uint32_t zpos{};                       ///< zpos prop ID; never written (see AppendOsdPlane())

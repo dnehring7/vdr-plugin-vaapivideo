@@ -693,7 +693,8 @@ namespace {
             break;
     }
     if (!caps.CanDriveDeepPlane()) {
-        return std::format("none: the video plane has no {}", caps.planeSupportsP010 ? "BT.709 encoding" : "P010");
+        return std::format("none: the video plane has no {}",
+                           caps.planeSupportsP010 ? "BT.709 encoding" : "10-bit format");
     }
     const char *const none = caps.linkDithers ? "none, the GPU dithers 10-bit frames" : "none";
     if (!caps.hasMaxBpc || caps.maxBpcSupported < caps.deepBpc) {
@@ -1285,11 +1286,12 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
         }
     }
 
-    // Neither picture is scaled, and the same color standard in and out leaves their samples alone.
+    // Neither picture is scaled, and the same color standard in and out leaves their samples alone. Over 10-bit RGB
+    // only the window and the bars are converted.
     struct Layer {
         VARectangle dst{};
+        const AVFrame *frame{};
         VARectangle src{};
-        VASurfaceID surface{VA_INVALID_SURFACE};
     };
     const auto rect = [](uint32_t x, uint32_t y, uint32_t w, uint32_t h) -> VARectangle {
         return {.x = static_cast<int16_t>(x),
@@ -1300,33 +1302,32 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
     const AVFrame *black = pipCanvas->black.get();
     const std::array<Layer, 3> layers{{
         {.dst = rect(0, 0, width, height),
-         .src = rect(0, 0, static_cast<uint32_t>(black->width), static_cast<uint32_t>(black->height)),
-         .surface = VaSurfaceOf(black)},
+         .frame = black,
+         .src = rect(0, 0, static_cast<uint32_t>(black->width), static_cast<uint32_t>(black->height))},
         {.dst = rect(placement.dstX, placement.dstY, placement.width, placement.height),
-         .src = rect(0, 0, placement.width, placement.height),
-         .surface = VaSurfaceOf(mainFrame)},
-        {.dst = rect(pipX, pipY, pipWidth, pipHeight),
-         .src = rect(0, 0, pipWidth, pipHeight),
-         .surface = VaSurfaceOf(pipFrame)},
+         .frame = mainFrame,
+         .src = rect(0, 0, placement.width, placement.height)},
+        {.dst = rect(pipX, pipY, pipWidth, pipHeight), .frame = pipFrame, .src = rect(0, 0, pipWidth, pipHeight)},
     }};
     // HDR not as VAProcColorStandardBT2020: older iHD (Gen9) then draws all layers but the first black. It goes by the
     // primaries alone, Mesa by the matrix, which must be the true one, as Mesa clips on its way through RGB.
     const VAProcColorStandardType standard =
         pip->hdrKind == StreamHdrKind::Sdr ? VAProcColorStandardBT709 : VAProcColorStandardExplicit;
     VAProcColorProperties colors{}; // all but the range only count for Explicit
-    colors.color_range = VA_SOURCE_RANGE_REDUCED;
     colors.colour_primaries = AVCOL_PRI_BT709;
     colors.transfer_characteristics = AVCOL_TRC_BT709;
     colors.matrix_coefficients = AVCOL_SPC_BT2020_NCL;
     std::array<VAProcPipelineParameterBuffer, layers.size()> params{};
     for (size_t i = 0; i < layers.size(); ++i) {
-        params.at(i).surface = layers.at(i).surface;
+        params.at(i).surface = VaSurfaceOf(layers.at(i).frame);
         params.at(i).surface_region = &layers.at(i).src;
         params.at(i).output_region = &layers.at(i).dst;
         params.at(i).surface_color_standard = standard;
         params.at(i).output_color_standard = standard;
         params.at(i).input_color_properties = colors;
         params.at(i).output_color_properties = colors;
+        params.at(i).input_color_properties.color_range = VaColorRangeOf(layers.at(i).frame);
+        params.at(i).output_color_properties.color_range = VaColorRangeOf(mainFrame);
     }
     // The GPU blends the window in the pass that draws it anyway.
     const int opacity = vaapiConfig.pipOpacity.load(std::memory_order_relaxed);
@@ -1383,7 +1384,8 @@ auto cVaapiDisplay::ClearPip() -> void {
     }
     {
         constexpr int kBlackSize = 64; // the VPP stretches it
-        const auto black = AllocateBlackCanvas(kBlackSize, kBlackSize, swFormat);
+        const auto black = AllocateBlackCanvas(kBlackSize, kBlackSize,
+                                               swFormat == AV_PIX_FMT_P010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12);
         const cMutexLock vaLock(&vaDriverMutex);
         if (const int ret = black ? UploadFrame(hwDeviceRef.get(), black.get(), canvas->black) : AVERROR(ENOMEM);
             ret < 0) [[unlikely]] {
@@ -1855,6 +1857,7 @@ auto cVaapiDisplay::ProbeHdrCaps() -> void {
     }
     // From BindDrmPlane(NV12).
     displayCaps.planeSupportsP010 = (videoPlaneId != 0) && videoProps.supportsP010;
+    displayCaps.planeSupportsRgb10 = (videoPlaneId != 0) && videoProps.supportsXrgb2101010;
     displayCaps.planeEncodingBt709 = videoProps.hasEncodingBt709;
     displayCaps.planeEncodingBt2020 = videoProps.hasEncodingBt2020;
     displayCaps.hasHdrOutputMetadata = (hdrProps.hdrOutputMetadata != 0);
@@ -1870,13 +1873,13 @@ auto cVaapiDisplay::ProbeHdrCaps() -> void {
         displayCaps.hasMaxBpc ? std::format("{}..{}", hdrProps.maxBpcMin, hdrProps.maxBpcMax) : std::string{"no"};
     isyslog("vaapivideo/display: HDR caps -- connector: metadata=%s colorspace=%s max_bpc=%s deep_bpc=%u "
             "yuv420=%s dither=%s; sink: pq=%s hlg=%s bt2020rgb=%s bt2020ycc=%s deepcolor=%s deepcolor_420=%s "
-            "tmds=%uMHz; plane: p010=%s bt2020enc=%s",
+            "tmds=%uMHz; plane: p010=%s rgb10=%s bt2020enc=%s",
             YesNo(displayCaps.hasHdrOutputMetadata), YesNo(displayCaps.hasColorspaceEnum), maxBpc.c_str(),
             displayCaps.deepBpc, YesNo(displayCaps.hasYuv420Format), YesNo(displayCaps.linkDithers),
             YesNo(displayCaps.sinkHdr10Pq), YesNo(displayCaps.sinkHlg), YesNo(displayCaps.sinkBt2020Rgb),
             YesNo(displayCaps.sinkBt2020Ycc), YesNo(displayCaps.sinkDeepRgb), YesNo(displayCaps.sinkDeepYuv420),
             displayCaps.sinkMaxTmdsKhz / 1000U, YesNo(displayCaps.planeSupportsP010),
-            YesNo(displayCaps.planeEncodingBt2020));
+            YesNo(displayCaps.planeSupportsRgb10), YesNo(displayCaps.planeEncodingBt2020));
 }
 
 auto cVaapiDisplay::SetDeepColorLink(bool enable) -> void {
@@ -1887,6 +1890,10 @@ auto cVaapiDisplay::SetDeepColorLink(bool enable) -> void {
 auto cVaapiDisplay::SetHdrOutputState(const HdrStreamInfo &info) -> void {
     const cMutexLock lock(&hdrStateMutex);
     stagedHdrState = info;
+}
+
+[[nodiscard]] auto cVaapiDisplay::WantsDeepRgb() const noexcept -> bool {
+    return displayCaps.planeSupportsRgb10 && !(displayCaps.planeSupportsP010 && displayCaps.planeEncodingBt709);
 }
 
 // ============================================================================
@@ -2268,6 +2275,9 @@ namespace {
                                 std::memcpy(&planeFormat, base + formatOffset, sizeof(planeFormat));
                                 if (planeFormat == DRM_FORMAT_P010) {
                                     candidateProps.supportsP010 = true;
+                                }
+                                if (planeFormat == DRM_FORMAT_XRGB2101010) {
+                                    candidateProps.supportsXrgb2101010 = true;
                                 }
                                 if (planeFormat == DRM_FORMAT_XVYU2101010) {
                                     candidateProps.supportsXvyu2101010 = true;
@@ -2718,23 +2728,27 @@ namespace {
             ++planeCount;
         }
     }
-    // Every known stack exports one DMA-BUF object with the Y plane and the interleaved UV plane. Split objects would
-    // need a GEM import each, so they are refused rather than scanned out with one object's handle and another's
-    // offset.
-    if (desc->nb_objects != 1 || planeCount != 2) [[unlikely]] {
-        esyslog("vaapivideo/display: cannot scan out the VA surface -- objects=%d planes=%zu, instead of 1 and 2",
-                desc->nb_objects, planeCount);
+    const AVPixelFormat swFormat = ResolveSwPixelFormat(surface);
+    const bool isRgb = swFormat == AV_PIX_FMT_X2RGB10LE;
+    // Every known stack exports one DMA-BUF object with the Y plane and the interleaved UV plane, or the RGB plane.
+    // Split objects would need a GEM import each, so they are refused rather than scanned out with one object's handle
+    // and another's offset.
+    if (const size_t expectedPlanes = isRgb ? 1 : 2; desc->nb_objects != 1 || planeCount != expectedPlanes)
+        [[unlikely]] {
+        esyslog("vaapivideo/display: cannot scan out the VA surface -- objects=%d planes=%zu, instead of 1 and %zu",
+                desc->nb_objects, planeCount, expectedPlanes);
         return {};
     }
 
     // The fourcc comes from sw_format, the layout the surface was allocated with. The descriptor's layer[0].format is
     // not reliable: a driver can report one that KMS rejects with the exported modifier (iHD 25.x), even for plain
     // NV12.
-    fb.deep = ResolveSwPixelFormat(surface) == AV_PIX_FMT_P010;
+    fb.deep = isRgb || swFormat == AV_PIX_FMT_P010;
+    const uint32_t deepFormat = isRgb ? DRM_FORMAT_XRGB2101010 : DRM_FORMAT_P010;
     fb.width = static_cast<uint32_t>(surface->width);
     fb.height = static_cast<uint32_t>(surface->height);
-    if (drmModeAddFB2WithModifiers(drmFd, fb.width, fb.height, fb.deep ? DRM_FORMAT_P010 : DRM_FORMAT_NV12,
-                                   handles.data(), pitches.data(), offsets.data(), modifiers.data(), &fb.fbId,
+    if (drmModeAddFB2WithModifiers(drmFd, fb.width, fb.height, fb.deep ? deepFormat : DRM_FORMAT_NV12, handles.data(),
+                                   pitches.data(), offsets.data(), modifiers.data(), &fb.fbId,
                                    DRM_MODE_FB_MODIFIERS) != 0) [[unlikely]] {
         esyslog("vaapivideo/display: drmModeAddFB2WithModifiers failed: %s", std::strerror(errno));
         return {};

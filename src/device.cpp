@@ -2075,7 +2075,7 @@ constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
         return nullptr;
     }
 
-    // 1. Snapshot the displayed VAAPI surface to host memory (NV12 or P010).
+    // 1. Snapshot the displayed VAAPI surface to host memory (NV12, P010 or 10-bit RGB).
     StreamHdrKind hdrKind{StreamHdrKind::Sdr};
     auto srcFrame = display->GrabDisplayedFrame(hdrKind);
     if (!srcFrame) [[unlikely]] {
@@ -2083,15 +2083,17 @@ constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
     }
 
     // 2. Re-stamp the color metadata av_hwframe_transfer_data() strips, HDR from the display's state; zscale reads
-    // colorspace and range from the LINK, so they also go to the buffersrc. SDR is the VPP's bt709/tv: left
+    // colorspace and range from the LINK, so they also go to the buffersrc. SDR is the VPP's bt709/tv or RGB: left
     // unspecified, swscale would decode BT.601 and shift the hues.
     const bool isHdr = (hdrKind != StreamHdrKind::Sdr);
     if (isHdr) {
         srcFrame->color_primaries = AVCOL_PRI_BT2020;
         srcFrame->color_trc = (hdrKind == StreamHdrKind::Hlg) ? AVCOL_TRC_ARIB_STD_B67 : AVCOL_TRC_SMPTE2084;
     }
-    srcFrame->colorspace = isHdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
-    srcFrame->color_range = AVCOL_RANGE_MPEG;
+    const bool isRgb = srcFrame->format == AV_PIX_FMT_X2RGB10LE;
+    const AVColorSpace sdrColorspace = isRgb ? AVCOL_SPC_RGB : AVCOL_SPC_BT709;
+    srcFrame->colorspace = isHdr ? AVCOL_SPC_BT2020_NCL : sdrColorspace;
+    srcFrame->color_range = isRgb ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
     // HDR-to-SDR tonemap (zscale needs libzimg); npl=200 is about BT.2408 graphics white, linear samples need RGB.
     //   peak=1 must be EXPLICIT: the default 0 derives the peak from MaxCLL/mastering metadata (~5 for 1000-nit HDR10)
     //     and grays the whites. An integer: FFmpeg's strtod() follows VDR's locale and rejects "1.0" under a decimal

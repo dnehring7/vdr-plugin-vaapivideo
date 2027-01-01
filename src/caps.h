@@ -86,6 +86,7 @@ struct DisplayCaps {
     bool planeEncodingBt2020{}; ///< COLOR_ENCODING offers BT.2020 (HDR)
     bool planeEncodingBt709{};  ///< COLOR_ENCODING offers BT.709 (SDR; required even for HDR)
     bool planeSupportsP010{};   ///< IN_FORMATS of the video plane lists DRM_FORMAT_P010
+    bool planeSupportsRgb10{};  ///< IN_FORMATS of the video plane lists DRM_FORMAT_XRGB2101010
 
     // --- Connector properties ---
     bool colorspaceBt2020Ycc{};  ///< Colorspace offers BT2020_YCC, distinct from Default
@@ -109,7 +110,7 @@ struct DisplayCaps {
     uint32_t sinkMaxTmdsKhz{};
 
     // --- Queries ---
-    /// True if the video plane scans out 10-bit SDR: P010 with BT.709 encoding.
+    /// True if the video plane scans out 10-bit SDR: P010 with BT.709 encoding, or 10-bit RGB.
     [[nodiscard]] auto CanDriveDeepPlane() const noexcept -> bool;
     /// True if every KMS prerequisite of an HDR commit is present; the sink's EDID is left out for HdrMode::On.
     [[nodiscard]] auto CanDriveHdrPlane() const noexcept -> bool;

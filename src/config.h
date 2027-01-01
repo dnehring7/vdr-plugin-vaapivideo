@@ -316,7 +316,7 @@ inline constexpr int CONFIG_HDR_MODE_COUNT = static_cast<int>(HdrMode::Off) + 1;
 /// retrains HDMI.
 enum class DeepColorMode : uint8_t {
     Off = 0,  ///< NV12 output and an 8 bpc link for SDR (the default)
-    Auto = 1, ///< P010 output and a 10 bpc link where video plane, connector and sink EDID allow them
+    Auto = 1, ///< P010 or RGB output and a 10 bpc link where video plane, connector and sink EDID allow them
 };
 
 /// Derived from the last enumerator.

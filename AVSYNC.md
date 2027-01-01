@@ -238,7 +238,8 @@ Bracketed nodes are conditional:
   where it would only copy what the node before it rendered, as with 1080i on a 1080p screen in
   8-bit output; a progressive picture keeps the copy, so that no decoder surface is queued or
   scanned out. In the hybrid domain, a `sw-*` scale or sharpen pulls scaling into the SW segment
-  (`swscale`).
+  (`swscale`); the node then returns only to convert to 10-bit RGB, for a video plane without P010.
+  A `setparams` in front of that conversion tags the primaries, by which iHD picks the matrix.
 - **`[fps]`**: per invariant 3. It only duplicates or drops `AVFrame` references; at the chain tail
   it keeps scale, denoise and sharpen at one execution per *input* frame.
 

@@ -256,6 +256,21 @@ constexpr const char *FILTER_SW_SHARPEN_MEDIUM = "unsharp=5:5:1/2:5:5:0";
     return gpuMode;
 }
 
+/// scale_vaapi to full-range 10-bit RGB. iHD picks the input matrix by the primaries alone, and takes untagged ones for
+/// BT.601, so they are set to fit @p matrix.
+[[nodiscard]] auto RgbScaleFilter(AVColorSpace matrix, uint32_t width, uint32_t height, const char *mode)
+    -> std::string {
+    const char *primaries = "bt470bg";
+    if (matrix == AVCOL_SPC_BT709) {
+        primaries = "bt709";
+    } else if (matrix == AVCOL_SPC_BT2020_NCL) {
+        primaries = "bt2020";
+    }
+    return std::format("setparams=color_primaries={},scale_vaapi=w={}:h={}:mode={}:format=x2rgb10le"
+                       ":out_color_matrix=gbr:out_range=pc",
+                       primaries, width, height, mode);
+}
+
 /// VppDeintMode rank of a user selection for ClampDeintMode().
 [[nodiscard]] auto UserDeintRank(DeintMode mode) noexcept -> int {
     switch (mode) {
@@ -385,7 +400,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // The mode is explicit, as scale_vaapi defaults to hq, which costs too much GPU time at 4K. So is the size: a GPU
     // crop leaves the link size unchanged, to which w/h default. P010 keeps 10 bits through the VPP: HDR needs them,
     // and 10-bit output keeps the scaler's in-between values that NV12 would round to 8-bit steps.
-    const char *pixelFormat = (params.hdrPassthrough || params.deepOutput) ? "p010le" : "nv12";
+    const char *deepFormat = params.deepRgb ? "x2rgb10le" : "p010le";
+    const char *pixelFormat = (params.hdrPassthrough || params.deepOutput) ? deepFormat : "nv12";
     const char *vppScaleMode = (isUhd || params.scale == ScaleMode::HwFast) ? "fast" : "hq";
     std::string scaleFilter =
         std::format("scale_vaapi=w={}:h={}:mode={}:format={}", filterWidth, filterHeight, vppScaleMode, pixelFormat);
@@ -396,6 +412,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         scaleFilter += std::format(":out_color_matrix=bt2020nc:out_color_primaries=bt2020:out_color_transfer={}"
                                    ":out_range=tv",
                                    transfer);
+    } else if (params.deepRgb) {
+        scaleFilter = RgbScaleFilter(firstFrame->colorspace, filterWidth, filterHeight, vppScaleMode);
     } else {
         scaleFilter += ":out_color_matrix=bt709:out_range=tv";
     }
@@ -528,8 +546,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
                                                                          : FILTER_SW_SHARPEN_MILD);
         }
         // -- hwupload --
-        // An 8-bit picture the GPU still scales goes up as NV12, as scale_vaapi widens it. Behind a software scale no
-        // VPP pass follows, so the upload is the final format.
+        // An 8-bit picture the GPU still scales goes up as NV12, as scale_vaapi widens it. Behind a software scale the
+        // upload is the final format, but for RGB.
         const bool uploadP010 = keepDepth || (params.deepOutput && scaleInSw);
         filters.emplace_back(uploadP010 ? "format=p010le,hwupload" : "format=nv12,hwupload");
 
@@ -547,6 +565,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             if (!scaleIsCopy) {
                 filters.push_back(scaleFilter);
             }
+        } else if (params.deepRgb) {
+            filters.push_back(RgbScaleFilter(AVCOL_SPC_BT709, filterWidth, filterHeight, "fast")); // converts only
         }
         if (gpuSharpenLevel > 0) {
             filters.push_back(std::format("sharpness_vaapi=sharpness={}", gpuSharpenLevel));

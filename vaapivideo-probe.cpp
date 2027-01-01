@@ -8,8 +8,8 @@
  * operator can predict which codec/profile/bit-depth combinations hardware-decode on a given GPU.
  *
  * - VAAPI: decode profiles with the surface format each needs, VPP filters, deinterlacers, HDR tone mapping, and one
- *   VPP job each way between P010 and NV12, as an allocation alone does not prove the conversion. The picture in
- *   picture is drawn and read back, as a driver can get it wrong without an error.
+ *   VPP job each way between P010 and NV12 and from both to 10-bit RGB, as an allocation alone does not prove the
+ *   conversion. The picture in picture is drawn and read back, as a driver can get it wrong without an error.
  * - DRM: GPU, driver caps, connectors and planes. The EDID of each display tells its name and size, HDR formats (Dolby
  *   Vision for information only, as VAAPI cannot decode it), refresh rate ranges, audio formats, latency, pixel
  *   formats, deep color and TMDS limits, from which the link format and depth of every mode follow. Root also gets the
@@ -265,10 +265,15 @@ constexpr int PROBE_SURFACE_WIDTH = 64;
            vaCreateImage(display, &*format, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, &image) == VA_STATUS_SUCCESS;
 }
 
-/// Allocate one NV12 or P010 surface, as scale_vaapi and the DRM plane need it. A class-only allocation may get another
-/// layout (YV12, I010).
+/// Allocate one NV12, P010 or X2R10G10B10 surface, as scale_vaapi and the DRM plane need it. A class-only allocation
+/// may get another layout (YV12, I010).
 [[nodiscard]] auto CreateSurfaceFourcc(VADisplay display, uint32_t fourcc, VASurfaceID &surface) -> VAStatus {
-    const unsigned int rtFormat = fourcc == VA_FOURCC_P010 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+    unsigned int rtFormat = VA_RT_FORMAT_YUV420;
+    if (fourcc == VA_FOURCC_P010) {
+        rtFormat = VA_RT_FORMAT_YUV420_10;
+    } else if (fourcc == VA_FOURCC_X2R10G10B10) {
+        rtFormat = VA_RT_FORMAT_RGB32_10;
+    }
     VASurfaceAttrib attrib{.type = VASurfaceAttribPixelFormat,
                            .flags = VA_SURFACE_ATTRIB_SETTABLE,
                            .value = {.type = VAGenericValueTypeInteger, .value = {.i = static_cast<int>(fourcc)}}};
@@ -544,23 +549,38 @@ auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
     }
     PrintYesNo("Video processing (VPP)", true);
 
-    // Each surface is a job's output once, so both are the context's render targets.
-    std::array<VASurfaceID, 2> surfaces{VA_INVALID_SURFACE, VA_INVALID_SURFACE};
-    auto &[nv12, p010] = surfaces;
+    std::array<VASurfaceID, 3> surfaces{VA_INVALID_SURFACE, VA_INVALID_SURFACE, VA_INVALID_SURFACE};
+    auto &[nv12, p010, rgb10] = surfaces;
     const VAStatus nv12Status = CreateSurfaceFourcc(display, VA_FOURCC_NV12, nv12);
     const bool hasP010 = CreateSurfaceFourcc(display, VA_FOURCC_P010, p010) == VA_STATUS_SUCCESS;
+    const bool hasRgb10 = CreateSurfaceFourcc(display, VA_FOURCC_X2R10G10B10, rgb10) == VA_STATUS_SUCCESS;
     PrintYesNo("NV12 surfaces, 8-bit", nv12Status == VA_STATUS_SUCCESS);
     PrintYesNo("P010 surfaces, 10-bit", hasP010);
+    PrintYesNo("XRGB2101010 surfaces, 10-bit", hasRgb10);
+    // Each surface is a job's output once, so all of them are the context's render targets.
+    std::vector<VASurfaceID> targets{nv12};
+    if (hasP010) {
+        targets.push_back(p010);
+    }
+    if (hasRgb10) {
+        targets.push_back(rgb10);
+    }
     VAContextID context = VA_INVALID_ID;
     VAStatus status = nv12Status;
     if (status == VA_STATUS_SUCCESS) {
-        status = vaCreateContext(display, config, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, surfaces.data(),
-                                 hasP010 ? 2 : 1, &context);
+        status = vaCreateContext(display, config, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, targets.data(),
+                                 static_cast<int>(targets.size()), &context);
     }
     if (status == VA_STATUS_SUCCESS) {
         if (hasP010) {
             PrintConversion(display, context, "P010 to NV12", p010, nv12);
             PrintConversion(display, context, "NV12 to P010", nv12, p010);
+        }
+        if (hasRgb10) {
+            PrintConversion(display, context, "NV12 to XRGB2101010", nv12, rgb10);
+        }
+        if (hasP010 && hasRgb10) {
+            PrintConversion(display, context, "P010 to XRGB2101010", p010, rgb10);
         }
         std::array<VAProcFilterType, VAProcFilterCount> buffer{};
         auto count = static_cast<unsigned int>(buffer.size());
@@ -2051,7 +2071,7 @@ auto PrintOutput(int fd, const drmModeConnector &c, const std::vector<PropEntry>
     }
 }
 
-/// Print each plane: the formats the plugin needs and the CRTCs it can serve.
+/// Print each plane: its formats that matter for video and OSD, and the CRTCs it can serve.
 auto ProbePlanes(int fd, const drmModeRes &resources) -> void {
     PrintSection("DRM: planes");
     const DrmPlaneListPtr planes{drmModeGetPlaneResources(fd)};
@@ -2070,9 +2090,11 @@ auto ProbePlanes(int fd, const drmModeRes &resources) -> void {
         const auto lists = [&formats](uint32_t format) -> bool {
             return std::ranges::find(formats, format) != formats.end();
         };
-        // NV12 for 8-bit video, P010 for 10 bits and HDR, ARGB8888 for the OSD.
+        // NV12 for 8-bit video, P010 for 10 bits and HDR, XRGB2101010 for 10-bit SDR on planes without P010 (Intel
+        // before Gemini Lake), ARGB8888 for the OSD.
         std::string text = JoinNames({{lists(DRM_FORMAT_NV12), "NV12"},
                                       {lists(DRM_FORMAT_P010), "P010"},
+                                      {lists(DRM_FORMAT_XRGB2101010), "XRGB2101010"},
                                       {lists(DRM_FORMAT_ARGB8888), "ARGB8888"}});
         text += "; CRTC";
         for (size_t i = 0; i < crtcIds.size(); ++i) {

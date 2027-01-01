@@ -216,16 +216,18 @@ For deeper diagnostics, a standalone probe reports
 
 - the GPU: driver, engine versions and clocks;
 - decode profiles with the maximum picture size, VPP filters, deinterlacers and HDR tone mapping;
-- real 64×64 conversions between P010 and NV12 in both directions, as allocating both surfaces
-  proves neither, and a picture-in-picture window drawn over 8-bit, 10-bit and HDR video, opaque and
-  translucent, and read back, as a driver can draw it wrong without an error;
+- real 64×64 conversions between P010 and NV12 in both directions and from both to 10-bit RGB
+  (XRGB2101010), as allocating the surfaces proves none of them, and a picture-in-picture window
+  drawn over 8-bit, 10-bit and HDR video, opaque and translucent, and read back, as a driver can
+  draw it wrong without an error;
 - every connector with its state, and for a connected one the current mode, the color tables another
   program left on it, the properties the driver offers and the HDMI 3D modes;
 - the display's EDID: name and size, HDR formats and luminance, refresh rate ranges (VESA, FreeSync,
   HDMI 2.1 VRR), audio formats, declared latency, pixel formats, deep color and bandwidth;
 - for an HDMI display, which modes get 10 bpc (12 on older Intel GPUs) in RGB or YCbCr 4:2:0 once
   HDR or 10-bit output asks for it;
-- each DRM plane's formats and CRTCs;
+- each DRM plane's formats and CRTCs; the video plane needs P010 for HDR, and P010 or XRGB2101010
+  for 10-bit output;
 - as root, the lanes and rate of a DisplayPort link and the current link depth, from the kernel's
   debugfs (which Secure Boot blocks on AMD).
 
@@ -436,10 +438,11 @@ filters, as a rebuild would lose the pictures the deinterlacer still holds.
   edges, lifts compression noise, and at native resolution only loses detail. For a crisper look,
   `hardware` runs the GPU sharpener at `Sharpening strength`, `software: light / medium` an
   `unsharp` preset.
-- **10-bit output**: `auto` outputs SDR in 10 bits (P010) and allows the link 10 bpc where the video
-  plane, the connector and the sink's EDID support it in the current mode. That keeps the in-between
-  levels of scaling and debanding, which 8 bits would round back onto the steps of the source; it
-  cannot remove steps the source already has.
+- **10-bit output**: `auto` outputs SDR in 10 bits and allows the link 10 bpc where the video plane,
+  the connector and the sink's EDID support it in the current mode. That keeps the in-between levels
+  of scaling and debanding, which 8 bits would round back onto the steps of the source; it cannot
+  remove steps the source already has. The frames are P010, or 10-bit RGB where the video plane has
+  no P010 (Intel before Gemini Lake), which costs the GPU some more work.
 
 The hardware denoiser and sharpener need a driver that offers them (startup log line
 `VPP -- denoise=… sharpen=…`) and leave UHD alone, where decoding and scaling already load the GPU.
@@ -776,7 +779,7 @@ it defines 4:2:0 for 4K 50/60 Hz only):
 - **Older Intel GPUs** (up to Comet Lake and Gemini Lake) have no 10 bits on a native HDMI port,
   only 8 or 12, so there the plugin asks for 12. That takes 1.5 times the 8-bit clock: 223 MHz in
   1080p 50/60 Hz, 446 MHz in 4K 24/25/30 Hz. Only Gemini Lake has room for the latter, and of these
-  GPUs only it can show 10-bit video.
+  GPUs only it can show HDR; the others have 10-bit output for SDR only.
 - **A film with 24 frames** gets its 10 bits over HDMI 2.0 once `Match refresh rate` switches the
   display to 24 Hz.
 - **HDMI 2.1** has room for 10-bit RGB even at 4K 120 Hz, but only with its new transmission mode
@@ -1392,7 +1395,8 @@ Mediaplayer ──libavformat──▶ AVPacket ──────────�
                                           └────────────┬────────────┘
                                                        ▼
                                                   scale_vaapi
-                                     (SDR: BT.709 NV12; HDR: BT.2020 P010)
+                                     (SDR: BT.709 NV12; HDR: BT.2020 P010;
+                                      10-bit output: BT.709 P010 or RGB)
                                                [sharpness_vaapi]
                                                      [fps]
                                                        │
@@ -1402,7 +1406,7 @@ Mediaplayer ──libavformat──▶ AVPacket ──────────�
                                           ┌────────────┴────────────┐
                                           ▼                         ▼
                                      Video Plane             OSD Plane (ARGB8888)
-                                (NV12 SDR / P010 HDR)
+                              (NV12 / P010 / XRGB2101010)
                                           │                         │
                                           └────────────┬────────────┘
                                                        ▼
