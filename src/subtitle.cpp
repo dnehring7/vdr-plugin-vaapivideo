@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file subtitle.cpp
  * @brief Subtitle decoding and pacing onto the OSD, and DVD subpicture timing. See subtitle.h for the threading model.
@@ -217,8 +217,8 @@ namespace {
         if (std::isxdigit(static_cast<unsigned char>(c)) == 0) {
             break;
         }
-        const int d = (c <= '9') ? (c - '0') : ((AsciiToLower(c) - 'a') + 10);
-        value = (value << 4) | d;
+        const int digit = (c <= '9') ? (c - '0') : ((AsciiToLower(c) - 'a') + 10);
+        value = (value << 4) | digit;
         if (++digits == maxDigits) {
             break;
         }
@@ -229,14 +229,14 @@ namespace {
 /// Color (0xRRGGBB, or -1) that an ASS override @p block sets with `\c&Hbbggrr&` or `\1c&Hbbggrr&`, as FFmpeg's subrip
 /// decoder writes `<font color>`.
 [[nodiscard]] auto ParseAssColor(std::string_view block) -> int32_t {
-    for (size_t p = block.find("c&H"); p != std::string_view::npos; p = block.find("c&H", p + 1)) {
-        const char prev = p > 0 ? block.at(p - 1) : '\0';
+    for (size_t pos = block.find("c&H"); pos != std::string_view::npos; pos = block.find("c&H", pos + 1)) {
+        const char prev = pos > 0 ? block.at(pos - 1) : '\0';
         if (prev != '\\' && prev != '1') {
             continue; // outline (\3c) or shadow (\4c), not the fill color
         }
         // &Hbbggrr& or &Haabbggrr&: the low 24 bits, reordered to 0xRRGGBB.
-        if (const int64_t v = ParseHex(block.substr(p + 3), 8); v >= 0) {
-            const auto bgr = static_cast<uint32_t>(v) & 0xFFFFFFU;
+        if (const int64_t value = ParseHex(block.substr(pos + 3), 8); value >= 0) {
+            const auto bgr = static_cast<uint32_t>(value) & 0xFFFFFFU;
             const uint32_t blue = (bgr >> 16) & 0xFF;
             const uint32_t green = (bgr >> 8) & 0xFF;
             const uint32_t red = bgr & 0xFF;
@@ -293,8 +293,8 @@ namespace {
         return -1;
     }
     if (value.front() == '#') {
-        const int64_t v = ParseHex(value.substr(1));
-        return v >= 0 ? static_cast<int32_t>(v) : -1; // #rrggbb is already 0xRRGGBB
+        const int64_t rgb = ParseHex(value.substr(1));
+        return rgb >= 0 ? static_cast<int32_t>(rgb) : -1; // #rrggbb is already 0xRRGGBB
     }
     return ParseNamedColor(value);
 }
@@ -305,11 +305,11 @@ auto AppendLinesFromMarkup(std::string_view text, std::vector<cSubtitleConverter
     std::string current;
     int32_t currentColor = -1;
     const auto flush = [&out, &current, &currentColor]() -> void {
-        const size_t b = current.find_first_not_of(" \t\r\n");
-        if (b != std::string::npos) {
-            const size_t e = current.find_last_not_of(" \t\r\n");
+        const size_t first = current.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+            const size_t last = current.find_last_not_of(" \t\r\n");
             cSubtitleConverter::Line line;
-            line.text = current.substr(b, e - b + 1);
+            line.text = current.substr(first, last - first + 1);
             if (currentColor >= 0) {
                 line.rgb = static_cast<uint32_t>(currentColor);
                 line.hasColor = true;
@@ -328,8 +328,8 @@ auto AppendLinesFromMarkup(std::string_view text, std::vector<cSubtitleConverter
                 ++i;
                 continue;
             }
-            if (const int32_t col = ParseAssColor(text.substr(i + 1, close - (i + 1))); col >= 0) {
-                currentColor = col;
+            if (const int32_t color = ParseAssColor(text.substr(i + 1, close - (i + 1))); color >= 0) {
+                currentColor = color;
             }
             i = close + 1;
         } else if (c == '<' && IsHtmlTagStart(text, i)) {
@@ -341,19 +341,19 @@ auto AppendLinesFromMarkup(std::string_view text, std::vector<cSubtitleConverter
             }
             const std::string_view tag = text.substr(i + 1, close - (i + 1));
             if (!tag.starts_with('/')) { // a closing tag sets no color, even a malformed "</font color=...>"
-                if (const int32_t col = ParseHtmlColor(tag); col >= 0) {
-                    currentColor = col;
+                if (const int32_t color = ParseHtmlColor(tag); color >= 0) {
+                    currentColor = color;
                 }
             }
             i = close + 1;
         } else if (c == '\\' && i + 1 < text.size()) {
-            const char n = text.at(i + 1);
-            if (n == 'N' || n == 'n') {
+            const char next = text.at(i + 1);
+            if (next == 'N' || next == 'n') {
                 flush();
-            } else if (n == 'h') {
+            } else if (next == 'h') {
                 current.push_back(' ');
             } else {
-                current.push_back(n); // unknown escape: drop the backslash, keep the char
+                current.push_back(next); // unknown escape: drop the backslash, keep the char
             }
             i += 2;
         } else if (c == '\n') {
@@ -371,15 +371,15 @@ auto AppendLinesFromMarkup(std::string_view text, std::vector<cSubtitleConverter
 
 /// Append the text of FFmpeg's ASS event line @p ass: "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text".
 auto AppendAssLines(const char *ass, std::vector<cSubtitleConverter::Line> &out) -> void {
-    const std::string_view s{ass};
+    const std::string_view event{ass};
     size_t pos = 0;
     int commas = 0;
-    for (; pos < s.size() && commas < 8; ++pos) {
-        if (s.at(pos) == ',') {
+    for (; pos < event.size() && commas < 8; ++pos) {
+        if (event.at(pos) == ',') {
             ++commas;
         }
     }
-    AppendLinesFromMarkup(commas == 8 ? s.substr(pos) : s, out);
+    AppendLinesFromMarkup(commas == 8 ? event.substr(pos) : event, out);
 }
 
 // --- Bitmap decode ---

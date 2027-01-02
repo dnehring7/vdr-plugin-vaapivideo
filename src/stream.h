@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file stream.h
  * @brief Elementary stream data model: codec detection, SPS probe, backend selection tables and IMediaSource.

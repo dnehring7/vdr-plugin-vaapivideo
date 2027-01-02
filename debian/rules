@@ -1,6 +1,6 @@
 #!/usr/bin/make -f
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+# Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 
 %:
 	dh $@ --with vdrplugin
@@ -17,3 +17,7 @@ override_dh_auto_install:
 	dh_auto_install
 	install -Dpm 755 vaapivideo-probe \
 	  debian/vdr-plugin-vaapivideo/usr/bin/vaapivideo-probe
+
+# Ready to run, not as .py.gz
+override_dh_compress:
+	dh_compress -Xedid420.py

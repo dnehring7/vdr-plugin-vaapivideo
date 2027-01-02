@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file subtitle.h
  * @brief Subtitles: the mediaplayer's converter and the DVD subpicture decoder.
@@ -51,9 +51,8 @@ class cVaapiDevice;
 /// player; the public API is demux-thread only (see the file header).
 class cSubtitleConverter final : public cThread {
   public:
-    /// Starts the pacing thread, so the first cue already meets the clock; @p deviceArg is borrowed.
-    explicit cSubtitleConverter(cVaapiDevice *deviceArg);
-    ~cSubtitleConverter() noexcept override; ///< Calls Shutdown()
+    explicit cSubtitleConverter(cVaapiDevice *deviceArg); ///< Starts pacing before the first cue; borrows the device
+    ~cSubtitleConverter() noexcept override;              ///< Calls Shutdown()
     ///@{
     cSubtitleConverter(const cSubtitleConverter &) = delete; ///< Owns a thread and an OSD: no copies, no moves
     cSubtitleConverter(cSubtitleConverter &&) noexcept = delete;
@@ -76,19 +75,16 @@ class cSubtitleConverter final : public cThread {
     // === LIFECYCLE ===
     // ========================================================================
     // Called on the demux thread.
-    /// Turn subtitles off: like Clear(), but also frees the decoder. Idempotent.
-    auto Close() -> void;
+    auto Close() -> void; ///< Turn subtitles off: like Clear(), but also frees the decoder. Idempotent.
     /// Switch to the stream of @p codecpar, dropping the old decoder and cues; false when its codec cannot be opened.
     [[nodiscard]] auto Open(const AVCodecParameters *codecpar) -> bool;
-    /// Join Action(), then free the OSD, the decoder and the cues. Idempotent.
-    auto Shutdown() -> void;
+    auto Shutdown() -> void; ///< Join Action(), then free the OSD, the decoder and the cues. Idempotent.
 
     // ========================================================================
     // === CUE INPUT ===
     // ========================================================================
     // Called on the demux thread.
-    /// After a seek: drop the queued cues and hide the overlay, but keep the decoder of the unchanged stream.
-    auto Clear() -> void;
+    auto Clear() -> void; ///< After a seek: drop the cues, hide the overlay, keep the decoder of the unchanged stream
     /// Decode @p packet into a cue and queue it for Action(). Runs inline on the demux thread, as subtitle decode is
     /// cheap and sparse. No-op until Open().
     auto Convert(const AVPacket *packet) -> void;
@@ -129,8 +125,7 @@ class cSubtitleConverter final : public cThread {
     /// Draw bitmap @p cue, its canvas scaled to the OSD, reusing a live OSD of the same geometry. False on a draw
     /// failure, so that Action() retries.
     [[nodiscard]] auto ShowBitmapCue(const Cue &cue) -> bool;
-    /// Draw text @p cue bottom-centered, with the same reuse and result as ShowBitmapCue().
-    [[nodiscard]] auto ShowTextCue(const Cue &cue) -> bool;
+    [[nodiscard]] auto ShowTextCue(const Cue &cue) -> bool; ///< Text, bottom-centered; otherwise as ShowBitmapCue()
 
     // ========================================================================
     // === SYNCHRONIZATION ===
@@ -179,9 +174,8 @@ inline constexpr size_t SUBTITLE_SPU_CLUT_ENTRIES = 16; ///< DVD subpicture colo
 /// goes by the packets it reads, over a second ahead of the display.
 class cVaapiSpuDecoder final : public cDvbSpuDecoder {
   public:
-    /// @p deviceArg is borrowed: it owns this decoder.
-    explicit cVaapiSpuDecoder(cVaapiDevice &deviceArg) : device(deviceArg) {}
-    ~cVaapiSpuDecoder() noexcept override = default; ///< Nothing of its own to free
+    explicit cVaapiSpuDecoder(cVaapiDevice &deviceArg) : device(deviceArg) {} ///< Borrows the device that owns it
+    ~cVaapiSpuDecoder() noexcept override = default;                          ///< Nothing of its own to free
     ///@{
     cVaapiSpuDecoder(const cVaapiSpuDecoder &) = delete; ///< Owned by the device, referenced back: no copies, no moves
     cVaapiSpuDecoder(cVaapiSpuDecoder &&) noexcept = delete;
@@ -213,8 +207,7 @@ class cVaapiSpuDecoder final : public cDvbSpuDecoder {
 
     /// Deleter for a subpicture buffer, which the player allocates with new[].
     struct FreeSpuBuffer {
-        /// Frees @p buffer.
-        auto operator()(const uint8_t *buffer) const noexcept -> void { delete[] buffer; }
+        auto operator()(const uint8_t *buffer) const noexcept -> void { delete[] buffer; } ///< Frees @p buffer
     };
 
     using SpuBuffer = std::unique_ptr<uint8_t, FreeSpuBuffer>; ///< Owns one DVD subpicture buffer

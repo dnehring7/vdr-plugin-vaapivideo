@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file mediaplayer.cpp
  * @brief Integrated mediaplayer: libavformat demux feeding cVaapiDevice directly.
@@ -196,8 +196,7 @@ constexpr size_t MEDIAPLAYER_PLAYLIST_LIMIT_BYTES = size_t{8} * 1024 * 1024;
 
 /// Deleter for the playlist file.
 struct FreeFile {
-    /// It was only read, so an error loses nothing.
-    auto operator()(FILE *file) const noexcept -> void { (void)std::fclose(file); }
+    auto operator()(FILE *file) const noexcept -> void { (void)std::fclose(file); } ///< Only read: an error is harmless
 };
 
 /// An AVERROR as a fault: a caller must tell "gone" from "try again" from "never".
@@ -417,11 +416,11 @@ struct FreeFile {
 /// @p uri (a local song or picture) and its folder's files of that kind in browser order, so an album plays on and
 /// pictures run as a slideshow; else empty. @p uri keeps its spelling, as StartPlayback() looks it up.
 [[nodiscard]] auto ListFolderOfKind(const std::string &uri) -> std::vector<PlaylistEntry> {
-    const bool audio = IsAudioUri(uri);
-    if (HasUrlScheme(uri) || (!audio && !IsPictureUri(uri))) {
+    const bool isAudio = IsAudioUri(uri);
+    if (HasUrlScheme(uri) || (!isAudio && !IsPictureUri(uri))) {
         return {};
     }
-    auto folder = audio ? ListFiles(Dirname(uri), IsAudioUri) : ListFiles(Dirname(uri), IsPictureUri);
+    auto folder = isAudio ? ListFiles(Dirname(uri), IsAudioUri) : ListFiles(Dirname(uri), IsPictureUri);
     const auto selected = std::ranges::find(folder, Basename(uri), &PlaylistEntry::title);
     if (selected == folder.end()) {
         return {};
@@ -510,11 +509,11 @@ struct FreeFile {
     std::string content;
     std::array<char, 4096> chunk{};
     while (std::feof(file.get()) == 0) {
-        const size_t n = std::fread(chunk.data(), 1, chunk.size(), file.get());
+        const size_t count = std::fread(chunk.data(), 1, chunk.size(), file.get());
         if (std::ferror(file.get()) != 0) {
             return ErrnoFault(errno);
         }
-        content.append(chunk.data(), n);
+        content.append(chunk.data(), count);
         if (content.size() > MEDIAPLAYER_PLAYLIST_LIMIT_BYTES) {
             return {.code = MediaplayerError::Unplayable, .text = "playlist too large"};
         }
@@ -1194,12 +1193,12 @@ namespace {
     return av_rescale_q(ctx->start_time, kAvTimeBase, k90kHz);
 }
 
-/// Copy the extradata of @p p into @p storage and point @p infoExtradata and @p infoSize at it: the device keeps the
-/// descriptors for codec reopens.
-auto CopyExtradata(const AVCodecParameters *p, std::vector<uint8_t> &storage, const uint8_t *&infoExtradata,
+/// Copy the extradata of @p codecpar into @p storage and point @p infoExtradata and @p infoSize at it: the device keeps
+/// the descriptors for codec reopens.
+auto CopyExtradata(const AVCodecParameters *codecpar, std::vector<uint8_t> &storage, const uint8_t *&infoExtradata,
                    int &infoSize) noexcept -> void {
-    if (p->extradata != nullptr && p->extradata_size > 0) {
-        storage.assign(p->extradata, p->extradata + p->extradata_size);
+    if (codecpar->extradata != nullptr && codecpar->extradata_size > 0) {
+        storage.assign(codecpar->extradata, codecpar->extradata + codecpar->extradata_size);
         infoExtradata = storage.data();
         infoSize = static_cast<int>(storage.size());
     }
@@ -1227,8 +1226,8 @@ auto InterruptOnStop(void *opaque) -> int {
     if (stream == nullptr || stream->codecpar == nullptr) {
         return false;
     }
-    const AVCodecParameters *p = stream->codecpar;
-    return p->codec_type == AVMEDIA_TYPE_SUBTITLE && IsUsableSubtitleCodec(p->codec_id);
+    const AVCodecParameters *codecpar = stream->codecpar;
+    return codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && IsUsableSubtitleCodec(codecpar->codec_id);
 }
 
 /// Packet clock: PTS, else DTS. TS audio may carry only DTS; the throttle and the post-seek discard would skip it, and
@@ -1290,27 +1289,28 @@ auto InterruptOnStop(void *opaque) -> int {
 ///      STREAM_VIDEO_BACKEND_TABLE row.
 ///
 /// Deeper streams report k10: they match no profile in the table's 10-bit rows (VVC excepted), so they decode in SW.
-[[nodiscard]] auto VideoFormatBitDepth(const AVCodecParameters *p) noexcept -> BitDepth {
-    if (p == nullptr) {
+[[nodiscard]] auto VideoFormatBitDepth(const AVCodecParameters *codecpar) noexcept -> BitDepth {
+    if (codecpar == nullptr) {
         return BitDepth::k8;
     }
-    if (p->format != AV_PIX_FMT_NONE) {
-        if (const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(p->format));
-            desc != nullptr) {
-            return desc->comp[0].depth >= 10 ? BitDepth::k10 : BitDepth::k8;
+    if (codecpar->format != AV_PIX_FMT_NONE) {
+        if (const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(codecpar->format));
+            descriptor != nullptr) {
+            return descriptor->comp[0].depth >= 10 ? BitDepth::k10 : BitDepth::k8;
         }
     }
-    if (p->bits_per_raw_sample >= 10) {
+    if (codecpar->bits_per_raw_sample >= 10) {
         return BitDepth::k10;
     }
-    if (p->codec_id == AV_CODEC_ID_H264 && p->profile == AV_PROFILE_H264_HIGH_10) {
+    if (codecpar->codec_id == AV_CODEC_ID_H264 && codecpar->profile == AV_PROFILE_H264_HIGH_10) {
         return BitDepth::k10;
     }
-    if (p->codec_id == AV_CODEC_ID_HEVC && p->profile == AV_PROFILE_HEVC_MAIN_10) {
+    if (codecpar->codec_id == AV_CODEC_ID_HEVC && codecpar->profile == AV_PROFILE_HEVC_MAIN_10) {
         return BitDepth::k10;
     }
     // Unlike AV1 Profile 0 and VVC Main 10, which cover 8 bit too.
-    if (p->codec_id == AV_CODEC_ID_VP9 && (p->profile == AV_PROFILE_VP9_2 || p->profile == AV_PROFILE_VP9_3)) {
+    if (codecpar->codec_id == AV_CODEC_ID_VP9 &&
+        (codecpar->profile == AV_PROFILE_VP9_2 || codecpar->profile == AV_PROFILE_VP9_3)) {
         return BitDepth::k10;
     }
     return BitDepth::k8;
@@ -1477,9 +1477,9 @@ auto InterruptOnStop(void *opaque) -> int {
 }
 
 [[nodiscard]] auto cVaapiMediaSource::IsIoInterrupted() const noexcept -> bool {
-    const bool stop = stopFlag != nullptr && stopFlag->load(std::memory_order_acquire);
-    const bool command = interruptFlag != nullptr && interruptFlag->load(std::memory_order_acquire);
-    return stop || command;
+    const bool stopped = stopFlag != nullptr && stopFlag->load(std::memory_order_acquire);
+    const bool interrupted = interruptFlag != nullptr && interruptFlag->load(std::memory_order_acquire);
+    return stopped || interrupted;
 }
 
 [[nodiscard]] auto cVaapiMediaSource::Seek(int64_t targetPts) -> bool {
@@ -1599,41 +1599,43 @@ auto cVaapiMediaSource::FillStreamInfo() -> void {
             videoInfo.fpsNum = frameRate.num;
             videoInfo.fpsDen = frameRate.den;
         }
-        const AVCodecParameters *p = stream->codecpar;
-        videoInfo.codecId = p->codec_id;
-        videoInfo.codedWidth = p->width;
-        videoInfo.codedHeight = p->height;
-        videoInfo.profile = p->profile;
-        videoInfo.mpeg2Chroma422 = p->codec_id == AV_CODEC_ID_MPEG2VIDEO && p->format == AV_PIX_FMT_YUV422P;
-        videoInfo.level = p->level;
-        videoInfo.colorPrimaries = p->color_primaries;
-        videoInfo.colorTransfer = p->color_trc;
-        videoInfo.colorspace = p->color_space;
-        videoInfo.colorRange = p->color_range;
+        const AVCodecParameters *codecpar = stream->codecpar;
+        videoInfo.codecId = codecpar->codec_id;
+        videoInfo.codedWidth = codecpar->width;
+        videoInfo.codedHeight = codecpar->height;
+        videoInfo.profile = codecpar->profile;
+        videoInfo.mpeg2Chroma422 =
+            codecpar->codec_id == AV_CODEC_ID_MPEG2VIDEO && codecpar->format == AV_PIX_FMT_YUV422P;
+        videoInfo.level = codecpar->level;
+        videoInfo.colorPrimaries = codecpar->color_primaries;
+        videoInfo.colorTransfer = codecpar->color_trc;
+        videoInfo.colorspace = codecpar->color_space;
+        videoInfo.colorRange = codecpar->color_range;
         // The container's interlace verdict; without one the per-frame flag decides.
-        videoInfo.hasInterlaceInfo = p->field_order != AV_FIELD_UNKNOWN;
-        videoInfo.streamInterlaced = p->field_order != AV_FIELD_UNKNOWN && p->field_order != AV_FIELD_PROGRESSIVE;
+        videoInfo.hasInterlaceInfo = codecpar->field_order != AV_FIELD_UNKNOWN;
+        videoInfo.streamInterlaced =
+            codecpar->field_order != AV_FIELD_UNKNOWN && codecpar->field_order != AV_FIELD_PROGRESSIVE;
         // Decides between HW and SW decode in SelectVideoBackendCap().
-        videoInfo.bitDepth = VideoFormatBitDepth(p);
+        videoInfo.bitDepth = VideoFormatBitDepth(codecpar);
         // The PES path waits for an in-band SPS; here the extradata lets the decoder open at once.
         videoInfo.hasSps = true;
-        CopyExtradata(p, videoExtradataStorage, videoInfo.extradata, videoInfo.extradataSize);
+        CopyExtradata(codecpar, videoExtradataStorage, videoInfo.extradata, videoInfo.extradataSize);
         // VP9 and AV1 carry HDR static metadata in the container only; without it HDR_OUTPUT_METADATA would get zeros.
-        if (const AVPacketSideData *sideData = av_packet_side_data_get(p->coded_side_data, p->nb_coded_side_data,
-                                                                       AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+        if (const AVPacketSideData *sideData = av_packet_side_data_get(
+                codecpar->coded_side_data, codecpar->nb_coded_side_data, AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
             sideData != nullptr && sideData->size >= sizeof(AVMasteringDisplayMetadata)) {
             videoInfo.hasMastering = true;
             std::memcpy(&videoInfo.mastering, sideData->data, sizeof(videoInfo.mastering));
         }
-        if (const AVPacketSideData *sideData =
-                av_packet_side_data_get(p->coded_side_data, p->nb_coded_side_data, AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+        if (const AVPacketSideData *sideData = av_packet_side_data_get(
+                codecpar->coded_side_data, codecpar->nb_coded_side_data, AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
             sideData != nullptr && sideData->size >= sizeof(AVContentLightMetadata)) {
             videoInfo.hasContentLight = true;
             std::memcpy(&videoInfo.contentLight, sideData->data, sizeof(videoInfo.contentLight));
         }
         // 3D only as the file declares it (Matroska StereoMode, MP4 st3d); the TV's own detection handles the rest.
         if (const AVPacketSideData *sideData =
-                av_packet_side_data_get(p->coded_side_data, p->nb_coded_side_data, AV_PKT_DATA_STEREO3D);
+                av_packet_side_data_get(codecpar->coded_side_data, codecpar->nb_coded_side_data, AV_PKT_DATA_STEREO3D);
             sideData != nullptr && sideData->size >= sizeof(AVStereo3D)) {
             AVStereo3D s3d{};
             std::memcpy(&s3d, sideData->data, sizeof(s3d));
@@ -1645,7 +1647,7 @@ auto cVaapiMediaSource::FillStreamInfo() -> void {
         }
         // Dolby Vision has no VAAPI path: only the HEVC base layer decodes, without RPU and enhancement layer.
         if (const AVPacketSideData *sideData =
-                av_packet_side_data_get(p->coded_side_data, p->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
+                av_packet_side_data_get(codecpar->coded_side_data, codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
             sideData != nullptr && sideData->size >= sizeof(AVDOVIDecoderConfigurationRecord)) {
             AVDOVIDecoderConfigurationRecord dovi{};
             std::memcpy(&dovi, sideData->data, sizeof(dovi));
@@ -1719,12 +1721,12 @@ auto cVaapiMediaSource::FillStreamInfo() -> void {
         if (!IsUsableSubtitleStream(stream)) {
             continue;
         }
-        const AVCodecParameters *p = stream->codecpar;
+        const AVCodecParameters *codecpar = stream->codecpar;
         SubtitleTrackInfo track;
         track.streamIndex = static_cast<int>(i);
         track.timeBase = stream->time_base;
-        track.codecId = p->codec_id;
-        track.codecpar = p;
+        track.codecId = codecpar->codec_id;
+        track.codecpar = codecpar;
         if (const AVDictionaryEntry *language = av_dict_get(stream->metadata, "language", nullptr, 0);
             language != nullptr && language->value != nullptr) {
             track.language = language->value;
@@ -1817,23 +1819,24 @@ auto cVaapiMediaSource::ApplyAudioTrack() -> void {
 
 auto cVaapiMediaSource::FillAudioInfo(const AVStream *stream, AudioStreamInfo &info, std::vector<uint8_t> &storage)
     -> void {
-    const AVCodecParameters *p = stream->codecpar;
-    info.codecId = p->codec_id;
+    const AVCodecParameters *codecpar = stream->codecpar;
+    info.codecId = codecpar->codec_id;
     // A rate carried only in-band can stay 0 (raw-ADTS AAC in TS), and ApplyStreamParams() rejects <= 0. The
     // DVB-nominal 48 kHz does no harm: the decoder takes the true rate from each frame and swresample converts
     // (AVSYNC.md invariant 2).
-    info.sampleRate = p->sample_rate > 0 ? p->sample_rate : 48000;
+    info.sampleRate = codecpar->sample_rate > 0 ? codecpar->sample_rate : 48000;
     // The sink picks the PCM layout (SelectOutputChannels()); an unknown count becomes stereo, as <= 0 is rejected too.
-    info.channels = p->ch_layout.nb_channels > 0 ? p->ch_layout.nb_channels : 2;
+    info.channels = codecpar->ch_layout.nb_channels > 0 ? codecpar->ch_layout.nb_channels : 2;
     // Raw PCM, WMA, ADPCM and APE have no in-band layout; a count alone would turn quad into 4.0.
-    info.channelMask =
-        p->ch_layout.order == AV_CHANNEL_ORDER_NATIVE ? av_channel_layout_subset(&p->ch_layout, UINT64_MAX) : 0;
-    info.bitRate = p->bit_rate;
-    info.bitsPerCodedSample = p->bits_per_coded_sample;
-    info.blockAlign = p->block_align;
+    info.channelMask = codecpar->ch_layout.order == AV_CHANNEL_ORDER_NATIVE
+                           ? av_channel_layout_subset(&codecpar->ch_layout, UINT64_MAX)
+                           : 0;
+    info.bitRate = codecpar->bit_rate;
+    info.bitsPerCodedSample = codecpar->bits_per_coded_sample;
+    info.blockAlign = codecpar->block_align;
     // Sizes the passthrough carrier: DTS-HD MA needs 8 channels, its core alone fits stereo.
-    info.profile = p->profile;
-    CopyExtradata(p, storage, info.extradata, info.extradataSize);
+    info.profile = codecpar->profile;
+    CopyExtradata(codecpar, storage, info.extradata, info.extradataSize);
 }
 
 [[nodiscard]] auto cVaapiMediaSource::SelectAudioTrack(int trackIndex) -> bool {
@@ -2289,11 +2292,11 @@ auto cVaapiPlayer::RequestSeek(int64_t deltaMs) -> void {
         return true;
     }
     const PlayMode mode = playMode.load(std::memory_order_acquire);
-    const bool trick = mode == PlayMode::Fast || mode == PlayMode::Slow;
+    const bool inTrick = mode == PlayMode::Fast || mode == PlayMode::Slow;
     Play = mode == PlayMode::Play || mode == PlayMode::Fast;
-    Forward = !trick || trickForward.load(std::memory_order_acquire);
+    Forward = !inTrick || trickForward.load(std::memory_order_acquire);
     Speed = -1;
-    if (trick) {
+    if (inTrick) {
         Speed = Setup.MultiSpeedMode != 0 ? std::abs(trickSpeedIndex.load(std::memory_order_acquire) - VDR_NORMAL_SPEED)
                                           : 0;
     }
@@ -3105,8 +3108,8 @@ namespace {
     if (ms <= 0) {
         return "0:00:00";
     }
-    const int sec = ms / 1000;
-    return cString::sprintf("%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60);
+    const int seconds = ms / 1000;
+    return cString::sprintf("%d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60);
 }
 
 /// The file-info text: one "label: value" line per row, the values aligned after the longest label in characters, not
@@ -3191,9 +3194,9 @@ namespace {
     rows.emplace_back(tr("Duration"), *FormatHms(source->GetDurationMs()));
     if (kind == MediaKind::Video) {
         const auto [w, h] = source->GetVideoCodedSize();
-        const auto &v = source->GetVideoInfo();
+        const auto &videoInfo = source->GetVideoInfo();
         const double fps = source->GetVideoFps();
-        std::string video = std::format("{} {}x{}", avcodec_get_name(v.codecId), w, h);
+        std::string video = std::format("{} {}x{}", avcodec_get_name(videoInfo.codecId), w, h);
         if (fps > 0.0) {
             video += std::format(" @ {:.3f} fps", fps);
         }
@@ -3676,7 +3679,7 @@ auto cVaapiPlayer::StepTrickSpeed(int increment) -> void {
         return false; // a request that came back to it, or a duplicate
     }
     // A failed switch gives the menu the playing track back, unless a newer request took its place.
-    const auto keepPrevious = [this, trackIndex, prev]() noexcept -> void {
+    const auto keepPrev = [this, trackIndex, prev]() noexcept -> void {
         int expected = trackIndex;
         (void)audioSwitch.menuIndex.compare_exchange_strong(expected, prev, std::memory_order_acq_rel);
     };
@@ -3685,7 +3688,7 @@ auto cVaapiPlayer::StepTrickSpeed(int increment) -> void {
 
     if (!source->SelectAudioTrack(trackIndex)) {
         esyslog("vaapivideo/mediaplayer: audio track %d out of range -- keeping the current one", trackIndex);
-        keepPrevious();
+        keepPrev();
         return false;
     }
     if (!vaapiDevice->ReopenMediaplayerAudio(source->GetAudioInfo())) {
@@ -3693,7 +3696,7 @@ auto cVaapiPlayer::StepTrickSpeed(int increment) -> void {
         if (source->SelectAudioTrack(prev)) {
             (void)vaapiDevice->ReopenMediaplayerAudio(source->GetAudioInfo()); // best effort
         }
-        keepPrevious();
+        keepPrev();
         return false;
     }
     (void)SeekToMs(currentMs);
@@ -4492,8 +4495,7 @@ namespace {
 
 /// Deleter for DIR (closedir; also closes the descriptor).
 struct CloseDir {
-    /// An error on a stream that is done with changes nothing.
-    auto operator()(DIR *dir) const noexcept -> void { (void)::closedir(dir); }
+    auto operator()(DIR *dir) const noexcept -> void { (void)::closedir(dir); } ///< Only read: an error is harmless
 };
 
 /// A directory being emptied.
@@ -4574,14 +4576,14 @@ auto RemoveOrEnter(int dirFd, const char *name, std::vector<TreeLevel> &levels, 
 }
 
 /// Remove @p name of @p parentFd with everything below it; returns the entries removed (0: already gone). An error or
-/// @p stopping (ECANCELED) leaves the rest. Iterative, so tree depth costs no stack.
-[[nodiscard]] auto RemoveTreeAt(int parentFd, const char *name, const std::atomic<bool> &stopping, std::error_code &ec)
+/// @p stopFlag (ECANCELED) leaves the rest. Iterative, so tree depth costs no stack.
+[[nodiscard]] auto RemoveTreeAt(int parentFd, const char *name, const std::atomic<bool> &stopFlag, std::error_code &ec)
     -> std::uintmax_t {
     std::uintmax_t removed = 0;
     std::vector<TreeLevel> levels; // @p name down to the directory being emptied
     RemoveOrEnter(parentFd, name, levels, removed, ec);
     while (!ec && !levels.empty()) {
-        if (stopping.load(std::memory_order_acquire)) [[unlikely]] {
+        if (stopFlag.load(std::memory_order_acquire)) [[unlikely]] {
             ec = std::make_error_code(std::errc::operation_canceled);
             break;
         }
@@ -4615,9 +4617,8 @@ class cTreeRemover final : public cThread {
         (void)parent.Open(parentFd);
     }
     ~cTreeRemover() noexcept override { Shutdown(); } ///< Stops the delete between entries and joins
-    /// A running thread: no copies, no moves.
     ///@{
-    cTreeRemover(const cTreeRemover &) = delete;
+    cTreeRemover(const cTreeRemover &) = delete; ///< A running thread: no copies, no moves
     cTreeRemover(cTreeRemover &&) = delete;
     auto operator=(const cTreeRemover &) -> cTreeRemover & = delete;
     auto operator=(cTreeRemover &&) -> cTreeRemover & = delete;
@@ -4693,7 +4694,7 @@ auto ShutdownFolderDelete() -> void { FolderDeleteJob().reset(); }
 
     // First: no browser key may act behind the list or repaint the buttons over it.
     if (HasSubMenu()) {
-        return ProcessBookmarkListKey(Key);
+        return HandleBookmarkListKey(Key);
     }
 
     // NeedsFastResponse makes VDR call in every 10 ms, not every second, so the relist follows the delete at once.
@@ -4754,6 +4755,25 @@ auto ShutdownFolderDelete() -> void { FolderDeleteJob().reset(); }
 // === BOOKMARK LIST ===
 // ============================================================================
 
+[[nodiscard]] auto cVaapiFileBrowser::HandleBookmarkListKey(eKeys Key) -> eOSState {
+    const int row = SubMenu()->Current() - 1; // before the base closes the list on kBack
+    const eOSState state = cOsdMenu::ProcessKey(Key);
+    if (state != osUser1) {
+        return state == osUnknown ? osContinue : state; // keys the list ignores must not reach the browser
+    }
+    if (row < 0 || static_cast<size_t>(row) >= bookmarks.size()) [[unlikely]] {
+        return osContinue;
+    }
+    const std::string uri = bookmarks.at(static_cast<size_t>(row)).uri;
+    CloseSubMenu(false);
+    if (!ShowFile(uri)) {
+        // Offline media (DropMissingBookmarks() keeps it), or a file the browser hides.
+        Display();
+        Skins.Message(mtError, tr("File not found"));
+    }
+    return osContinue;
+}
+
 auto cVaapiFileBrowser::OpenBookmarkList() -> void {
     // Rows return osUser1 on kOk; row i + 1 is bookmarks[i]. Position first, at its pixel width (negative SetCols()),
     // so a long name cannot push it off screen.
@@ -4780,25 +4800,6 @@ auto cVaapiFileBrowser::OpenBookmarkList() -> void {
         list->Add(item);
     }
     AddSubMenu(list); // takes ownership
-}
-
-[[nodiscard]] auto cVaapiFileBrowser::ProcessBookmarkListKey(eKeys Key) -> eOSState {
-    const int row = SubMenu()->Current() - 1; // before the base closes the list on kBack
-    const eOSState state = cOsdMenu::ProcessKey(Key);
-    if (state != osUser1) {
-        return state == osUnknown ? osContinue : state; // keys the list ignores must not reach the browser
-    }
-    if (row < 0 || static_cast<size_t>(row) >= bookmarks.size()) [[unlikely]] {
-        return osContinue;
-    }
-    const std::string uri = bookmarks.at(static_cast<size_t>(row)).uri;
-    CloseSubMenu(false);
-    if (!ShowFile(uri)) {
-        // Offline media (DropMissingBookmarks() keeps it), or a file the browser hides.
-        Display();
-        Skins.Message(mtError, tr("File not found"));
-    }
-    return osContinue;
 }
 
 // ============================================================================
@@ -4830,8 +4831,8 @@ auto cVaapiFileBrowser::LoadFolder(const std::string &dir) -> void {
         listed.push_back({.kind = EntryKind::Parent, .name = ".."});
     }
 
-    DIR *d = ::opendir(listedFolder.c_str());
-    if (d == nullptr) {
+    DIR *stream = ::opendir(listedFolder.c_str());
+    if (stream == nullptr) {
         esyslog("vaapivideo/mediaplayer: opendir('%s') failed: %s", listedFolder.c_str(), std::strerror(errno));
     } else {
         std::vector<BrowserEntry> folders;
@@ -4840,11 +4841,11 @@ auto cVaapiFileBrowser::LoadFolder(const std::string &dir) -> void {
 
         while (true) {
             errno = 0;
-            dirent *de = ::readdir(d);
-            if (de == nullptr) {
+            dirent *child = ::readdir(stream);
+            if (child == nullptr) {
                 break;
             }
-            std::string name = de->d_name;
+            std::string name = child->d_name;
             if (name.empty() || name.front() == '.') {
                 continue;
             }
@@ -4881,7 +4882,7 @@ auto cVaapiFileBrowser::LoadFolder(const std::string &dir) -> void {
         if (errno != 0) {
             esyslog("vaapivideo/mediaplayer: readdir('%s') failed: %s", listedFolder.c_str(), std::strerror(errno));
         }
-        if (::closedir(d) != 0) {
+        if (::closedir(stream) != 0) {
             esyslog("vaapivideo/mediaplayer: closedir('%s') failed: %s", listedFolder.c_str(), std::strerror(errno));
         }
 
@@ -4889,14 +4890,14 @@ auto cVaapiFileBrowser::LoadFolder(const std::string &dir) -> void {
         std::ranges::sort(playlists, {}, &BrowserEntry::name);
         std::ranges::sort(files, {}, &BrowserEntry::name);
 
-        for (auto &e : folders) {
-            listed.push_back(std::move(e));
+        for (auto &entry : folders) {
+            listed.push_back(std::move(entry));
         }
-        for (auto &e : playlists) {
-            listed.push_back(std::move(e));
+        for (auto &entry : playlists) {
+            listed.push_back(std::move(entry));
         }
-        for (auto &e : files) {
-            listed.push_back(std::move(e));
+        for (auto &entry : files) {
+            listed.push_back(std::move(entry));
         }
     }
 
@@ -5008,7 +5009,7 @@ auto cVaapiFileBrowser::RefreshRowHints() -> void {
         helpKeys = keys;
         SetHelp(nullptr, (keys & kRewindKey) != 0 ? trVDR("Button$Rewind") : nullptr,
                 (keys & kDeleteKey) != 0 ? trVDR("Button$Delete") : nullptr,
-                (keys & kBookmarksKey) != 0 ? tr("Button$Bookmarks") : nullptr);
+                (keys & kBookmarksKey) != 0 ? tr("Bookmarks") : nullptr);
     }
     if (const int resumeMs = GetSelectedResumeMs(); resumeMs != statusResumeMs) {
         // Clear first: LCARS saves the area under a message and restores it on clear, so text over text would bring the

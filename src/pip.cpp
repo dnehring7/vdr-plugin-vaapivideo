@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file pip.cpp
  * @brief Picture in picture: receiver, decoder and pacing of the second channel.
@@ -163,10 +163,10 @@ cVaapiPip::~cVaapiPip() noexcept { Detach(); }
 // === LIFECYCLE ===
 // ============================================================================
 
-auto cVaapiPip::Attach(cVaapiDisplay *displayArg, const VaapiContext *context) -> void {
+auto cVaapiPip::Attach(cVaapiDisplay *displayArg, const VaapiContext *vaapiContextArg) -> void {
     const cMutexLock lock(&controlMutex);
     display = displayArg;
-    vaapiContext = context;
+    vaapiContext = vaapiContextArg;
 }
 
 auto cVaapiPip::Detach() -> void {
@@ -285,13 +285,13 @@ auto cVaapiPip::CloseLocked() -> void {
     LOCK_CHANNELS_READ;
     const cMutexLock lock(&controlMutex);
     const bool wasOpen = receiver != nullptr;
-    const cChannel *previous = Channels->GetByChannelID(channelId);
+    const cChannel *prev = Channels->GetByChannelID(windowChannelID);
     if (!wasOpen) {
         ResetPosition();
     }
     const PipResult result = OpenLocked(Channels->GetByChannelID(channelID));
     if (wasOpen && !receiver) {
-        (void)OpenLocked(previous);
+        (void)OpenLocked(prev);
     }
     return result;
 }
@@ -317,7 +317,7 @@ auto cVaapiPip::CloseLocked() -> void {
         return PipResult::NoTuner;
     }
 
-    channelId = channel->GetChannelID();
+    windowChannelID = channel->GetChannelID();
     channelLabel = std::format("{} {}", channel->Number(), channel->Name());
     hasPicture.store(false, std::memory_order_relaxed);
     openedMs = cTimeMs::Now();
@@ -339,7 +339,7 @@ auto cVaapiPip::ResetPosition() -> void {
 
 auto cVaapiPip::Retune(const cChannel &channel) -> void {
     const cMutexLock lock(&controlMutex);
-    if (receiver && channel.GetChannelID() == channelId) {
+    if (receiver && channel.GetChannelID() == windowChannelID) {
         (void)OpenLocked(&channel);
     }
 }
@@ -351,7 +351,7 @@ auto cVaapiPip::Retune(const cChannel &channel) -> void {
         if (!receiver) {
             return PipResult::NotOpen;
         }
-        wanted = channelId;
+        wanted = windowChannelID;
         CloseLocked();
     }
     return SwitchMainChannel(wanted) ? PipResult::Ok : PipResult::NoTuner;
@@ -365,7 +365,7 @@ auto cVaapiPip::Retune(const cChannel &channel) -> void {
     }
     const bool wasOpen = receiver != nullptr;
     const cChannel *start =
-        wasOpen ? Channels->GetByChannelID(channelId) : Channels->GetByNumber(cDevice::CurrentChannel());
+        wasOpen ? Channels->GetByChannelID(windowChannelID) : Channels->GetByNumber(cDevice::CurrentChannel());
     CloseLocked(); // first, as its tuner counts as free then
     if (!wasOpen) {
         ResetPosition();
@@ -383,8 +383,8 @@ auto cVaapiPip::Retune(const cChannel &channel) -> void {
     if (primary->Replaying() && !primary->Transferring()) {
         return PipResult::Replay;
     }
-    tChannelID mainId;
-    tChannelID pipId;
+    tChannelID mainChannelID;
+    tChannelID pipChannelID;
     {
         LOCK_CHANNELS_READ;
         const cMutexLock lock(&controlMutex);
@@ -392,15 +392,15 @@ auto cVaapiPip::Retune(const cChannel &channel) -> void {
             return PipResult::NotOpen;
         }
         if (const cChannel *channel = Channels->GetByNumber(cDevice::CurrentChannel()); channel != nullptr) {
-            mainId = channel->GetChannelID();
+            mainChannelID = channel->GetChannelID();
         }
-        pipId = channelId;
+        pipChannelID = windowChannelID;
         CloseLocked();
     }
-    const bool switched = SwitchMainChannel(pipId);
+    const bool switched = SwitchMainChannel(pipChannelID);
     LOCK_CHANNELS_READ;
     const cMutexLock lock(&controlMutex);
-    const PipResult opened = OpenLocked(Channels->GetByChannelID(switched ? mainId : pipId));
+    const PipResult opened = OpenLocked(Channels->GetByChannelID(switched ? mainChannelID : pipChannelID));
     return switched ? opened : PipResult::NoTuner;
 }
 
@@ -569,13 +569,9 @@ auto cVaapiPip::DecodePes(std::span<const uint8_t> data) -> void {
         .hdrKind = hdrKind,
         .hdrPassthrough = hdrKind != StreamHdrKind::Sdr && ClassifyHdrKind(frame) == hdrKind,
         .interlaced = chainFormat.interlaced || WantsDeinterlace(frame, streamInterlaced),
-        .outputParDen = pixelAspect.den,
-        .outputParNum = pixelAspect.num,
-        .pixelFormat = ResolveSwPixelFormat(frame),
-        .sarDen = frame->sample_aspect_ratio.den,
-        .sarNum = frame->sample_aspect_ratio.num,
-        .sourceHeight = frame->height,
-        .sourceWidth = frame->width,
+        .outputPixelAspectDen = pixelAspect.den,
+        .outputPixelAspectNum = pixelAspect.num,
+        .source = FrameFormatOf(frame),
         .surfacePool = frame->hw_frames_ctx != nullptr ? frame->hw_frames_ctx->data : nullptr,
     };
     if (wanted == chainFormat) [[likely]] {
@@ -599,13 +595,14 @@ auto cVaapiPip::DecodePes(std::span<const uint8_t> data) -> void {
     params.vaDriverMutex = &display->GetVaDriverMutex();
     params.outputWidth = wanted.boxWidth;
     params.outputHeight = wanted.boxHeight;
-    params.outputParNum = wanted.outputParNum;
-    params.outputParDen = wanted.outputParDen;
+    params.outputPixelAspectNum = wanted.outputPixelAspectNum;
+    params.outputPixelAspectDen = wanted.outputPixelAspectDen;
     params.hdrInfo.kind = wanted.hdrKind;
     params.hdrPassthrough = wanted.hdrPassthrough;
     params.sdrToHdr = sdrToHdr;
     params.deintMode = vaapiContext->caps.deintMode;
     params.deintModeMask = vaapiContext->caps.deintModeMask;
+    params.mapsSurfaces = vaapiContext->caps.mapsSurfaces;
     params.trickMode = true; // frame-rate deinterlacing without denoise or sharpening will do for a small picture
     params.compactLog = true;
     return filterChain.Build(frame, params);
@@ -619,7 +616,6 @@ auto cVaapiPip::ShowDecodedFrame() -> void {
     const bool isField = ShowFieldAsFrame(codecCtx->codec_id, frame);
     ApplyColorDefaults(frame, frame->height * (isField ? 2 : 1));
     ContinuePts(frame);
-    display->WaitForDecode(frame);
 
     FilterGraphToken graphToken; // before `pictures`, whose surfaces it has to outlive
     std::vector<std::unique_ptr<AVFrame, FreeAVFrame>> pictures;
@@ -628,20 +624,21 @@ auto cVaapiPip::ShowDecodedFrame() -> void {
         if (!PrepareChain(frame)) [[unlikely]] {
             return;
         }
-        if (const int ret = filterChain.SendFrame(frame); ret < 0) [[unlikely]] {
-            tsyslog("vaapivideo/pip: filter chain refused a picture: %s", AvErr(ret).data());
-            return;
-        }
-        graphToken = filterChain.GetCurrentGraphToken();
-        while (true) {
-            std::unique_ptr<AVFrame, FreeAVFrame> picture{av_frame_alloc()};
-            if (!picture || filterChain.ReceiveFrame(picture.get()) < 0) {
-                break;
-            }
-            pictures.push_back(std::move(picture));
-        }
     }
-    // Without the driver lock, as pacing waits.
+    // Without the driver mutex, which the chain takes by itself.
+    if (const int ret = filterChain.SendFrame(frame); ret < 0) [[unlikely]] {
+        tsyslog("vaapivideo/pip: filter chain refused a picture: %s", AvErr(ret).data());
+        return;
+    }
+    graphToken = filterChain.GetCurrentGraphToken();
+    while (true) {
+        std::unique_ptr<AVFrame, FreeAVFrame> picture{av_frame_alloc()};
+        if (!picture || filterChain.ReceiveFrame(picture.get()) < 0) {
+            break;
+        }
+        pictures.push_back(std::move(picture));
+    }
+    // Only now, as pacing waits and the filters would wait with it.
     for (auto &picture : pictures) {
         QueuePicture(std::move(picture), graphToken);
     }
@@ -702,7 +699,7 @@ auto cVaapiPip::QueuePicture(std::unique_ptr<AVFrame, FreeAVFrame> frame, const 
 
     if (!hasPicture.load(std::memory_order_relaxed)) [[unlikely]] {
         std::string summary = std::format(
-            "{} {}x{}{} {}", avcodec_get_name(codecCtx->codec_id), chainFormat.sourceWidth, chainFormat.sourceHeight,
+            "{} {}x{}{} {}", avcodec_get_name(codecCtx->codec_id), chainFormat.source.width, chainFormat.source.height,
             chainFormat.interlaced ? " interlaced" : "", codecCtx->hw_device_ctx != nullptr ? "hardware" : "software");
         isyslog("vaapivideo/pip: first picture after %llums -- video='%s' window=%dx%d",
                 static_cast<unsigned long long>(cTimeMs::Now() - openedMs), summary.c_str(), width, height);

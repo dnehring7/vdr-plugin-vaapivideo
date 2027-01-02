@@ -57,9 +57,9 @@ domain, so everything downstream behaves identically.
   position math expects.
 - **Mediaplayer** (libavformat) rescales each container timestamp to 90 kHz and subtracts
   `ptsOrigin90k` (`Rebase90k`). That is the later start time of the video and the chosen audio track
-  (`FillStreamInfo` picks the preferred language first), so both begin at rebased PTS 0
-  together. `ReadPacket` drops earlier audio and flags earlier video `AV_PKT_FLAG_DISCARD`: decoded,
-  not shown, since it holds the references of the first visible pictures. Subtitles never seed the
+  (`FillStreamInfo` picks the preferred language first), so both begin at rebased PTS 0 together.
+  `ReadPacket` drops earlier audio and flags earlier video `AV_PKT_FLAG_DISCARD`: decoded, not
+  shown, since it holds the references of the first visible pictures. Subtitles never seed the
   origin, so a stray early cue cannot shift the timeline.
 
   A seek arms `discardAudioBefore90k`, so audio anchors at the requested position and not at the
@@ -111,7 +111,7 @@ Three invariants:
    the channel layout per frame, and a decode that reads it half-reset fails with `EINVAL`.
 
    When a decoded frame implies another PCM channel count than the open device (a broadcast
-   switching stereo↔5.1, or the operator changing **PCM Channels**), `DecodeToPcm()` flags it and
+   switching stereo↔5.1, or the operator changing **PCM channels**), `DecodeToPcm()` flags it and
    the audio thread calls `ReconfigurePcmOutput()`, which reopens ALSA once and resets the clock.
    The triggering frame is dropped, the next packet waits for ALSA and swr, and the decoder's
    no-clock hold (1.5 s) covers the gap. Passthrough is never affected, as stream and sink fix its
@@ -183,8 +183,8 @@ lock handshake. The atomic `clearGen` counts the generations:
 - The decode thread stamps each frame's `producedGen` from it while holding `codecMutex` for the
   producing decode, so the stamp does not depend on the handoff.
 - The present thread snapshots `presentGen = clearGen` once per iteration and drops frames with
-  `producedGen < presentGen`, at the splice and again in a front-purge, however the threads
-  race. Other control changes are applied at the top of `PresentAction` via atomics (such as
+  `producedGen < presentGen`, at the splice and again in a front-purge, however the threads race.
+  Other control changes are applied at the top of `PresentAction` via atomics (such as
   `jitterFlushRequest`), never by reaching into present-thread state.
 
 Lock order is `codecMutex → parserMutex → packetMutex`. `handoffMutex` is a near-leaf: destroying a
@@ -196,29 +196,35 @@ sync controller are private to the present thread.
 ## Filter pipeline
 
 `useSwPost` selects one of two domains for the FFmpeg graph. It is true when a `sw-*` denoise, scale
-or sharpen preset is active, debanding is on for an 8-bit source, or a `sw-*` deinterlacer meets
-interlaced input, but never for HDR passthrough, UHD, or the minimal trick / still chain:
+or sharpen preset is active, debanding is on for an 8-bit source or output, or a `sw-*` deinterlacer
+meets interlaced input, but never for HDR passthrough, UHD, or the minimal trick / still chain:
 
 ```
-GPU VPP domain (default; every auto / off / hardware choice):
-  SW decode: [bwdif|yadif] → format=nv12|p010le → [crop] → hwupload → [denoise_vaapi]
-             → scale_vaapi [→ sharpness_vaapi] [→ fps]
-  HW decode: [deinterlace_vaapi=rate=field] → [denoise_vaapi] → [crop]
+GPU VPP domain (default; every auto / off / (HW) choice):
+  SW decode: [bwdif|yadif] → format=nv12|p010le → [crop] | hwupload → [denoise_vaapi]
+             → [convert] → [scale_vaapi] [→ sharpness_vaapi] [→ fps]
+  HW decode: [deinterlace_vaapi=rate=field] → [denoise_vaapi] → [convert] → [crop]
              → [scale_vaapi] [→ sharpness_vaapi] [→ fps]
 
-Hybrid SW/HW domain (a sw-* preset or debanding is active) — HW decode adds one hwdownload;
+Hybrid SW/HW domain (a sw-* preset or debanding is active) — HW decode adds one download;
 all paths end with one hwupload:
-  [hwdownload (HW decode only)] → [bwdif|w3fdif] → [hqdn3d] → [gradfun] → [crop → swscale]
-             → [unsharp] → hwupload → [denoise_vaapi] → [crop] → [scale_vaapi]
-             [→ sharpness_vaapi] [→ fps]
+  [download (HW decode only)] → [bwdif|w3fdif] → [hqdn3d] → [gradfun] → [crop → swscale]
+             → [unsharp] → format=nv12|p010le | hwupload → [denoise_vaapi] → [convert]
+             → [crop] → [scale_vaapi] [→ sharpness_vaapi] [→ fps]
 ```
+
+The display thread needs `vaDriverMutex` for every picture, so the chain holds it as briefly as it
+can. The filters before `hwupload` form a graph of their own ("|"), which runs without the mutex.
+`SendFrame()` waits for the GPU's decode before it takes the mutex, and `ReceiveFrame()` takes it
+anew for each output picture. The download maps the surface where the driver maps normal memory
+(iHD), and copies it elsewhere.
 
 Frames leave the chain with the filters' own timestamps, rescaled from the sink's time base (halved
 by a field-rate deinterlacer, `1/rate` after `fps`) to 90 kHz. A temporal deinterlacer emits frame N
 only once N+1 has arrived, so the input's PTS would label every 1080i frame one frame late. Slow
 forward keeps the filters' stamps too, as it paces on the distance between them. Only fast and
-reverse trick play stamp synthetically (`sourcePts + i·frameDuration`): they pace on source-PTS
-strides, and their ghost-field drop recognizes the first output by that stamp.
+reverse trick play count up from the source's PTS, as they pace on its strides. Of two outputs they
+keep the second, as the first blends fields of distant pictures (ghosting).
 
 Bracketed nodes are conditional:
 
@@ -233,13 +239,17 @@ Bracketed nodes are conditional:
   All are off by default: removing the grain lets 8-bit gradients band, sharpening rims edges,
   debanding costs the CPU round trip. The VPP pair skips UHD and the trick / still chain, and
   `denoise_vaapi` drops out when scaling runs in software, whose segment then holds its slot.
+- **`[convert]`**: a `scale_vaapi` at source size that turns the BT.601 matrix of SD into BT.709. In
+  a pass that also crops or scales, iHD rounds that matrix so coarsely that it tints the grays.
+  Without either, and for 10-bit RGB output, the scaler converts by itself.
 - **`[crop]`**: only while a manual-zoom preset is active.
 - **`scale_vaapi`**: normalizes pixel format and colorimetry even without a resize. It drops out
-  where it would only copy what the node before it rendered, as with 1080i on a 1080p screen in
-  8-bit output; a progressive picture keeps the copy, so that no decoder surface is queued or
-  scanned out. In the hybrid domain, a `sw-*` scale or sharpen pulls scaling into the SW segment
-  (`swscale`); the node then returns only to convert to 10-bit RGB, for a video plane without P010.
-  A `setparams` in front of that conversion tags the primaries, by which iHD picks the matrix.
+  where it would only copy what the node before it rendered or uploaded, as with 1080i on a 1080p
+  screen in 8-bit output. As the only node it stays, so that no surface of the hardware decoder is
+  queued or scanned out. In the hybrid domain, a `sw-*` scale or sharpen pulls scaling into the SW
+  segment (`swscale`); the node then returns only to convert to 10-bit RGB, for a video plane
+  without P010. Outside HDR passthrough, a `setparams` in front of it tags the primaries to fit the
+  source's matrix, as iHD picks the conversion by them.
 - **`[fps]`**: per invariant 3. It only duplicates or drops `AVFrame` references; at the chain tail
   it keeps scale, denoise and sharpen at one execution per *input* frame.
 
@@ -250,6 +260,10 @@ dereferences it. Freeing a graph while up to ~1.3 s of its frames (reserve and d
 are queued would be a driver use-after-free on the display thread's next PRIME export. A rebuilt
 graph is therefore retired: every frame carries a `FilterGraphToken`, a shared keep-alive on its
 graph, and the last one leaving the pipeline frees the graph under the VA driver mutex.
+
+A picture that differs from the graph's first one in size, aspect ratio, pixel format, matrix or
+range (`FrameFormat`) gets a new graph before it is sent, as the old one would keep its fit and its
+color conversion.
 
 Rebuild *requests* (`ScaleVideo()` resize, zoom preset change) are debounced on the decode thread:
 the rebuild runs once the burst has been quiet for `DECODER_REBUILD_DEBOUNCE_MS` (150 ms), deferred
@@ -377,9 +391,14 @@ it:
 ```
 vaapivideo/decoder: catch-up entered (spike) -- raw=-2738ms
 vaapivideo/decoder: catch-up entered (sustained) -- avg=-118ms raw=-2738ms
-vaapivideo/decoder: catch-up complete -- dropped=143 wall=314ms exit_raw=-38ms follow_up=4
+vaapivideo/decoder: catch-up complete -- dropped=143 wall=314ms exit_raw=-38ms follow_up=3
                     target=+10ms hint=no
 ```
+
+A decoder that is slower than the clock never gets back into the corridor. After
+`DECODER_CATCH_UP_FREEZE_MS` (500 ms) without a picture, a late frame is therefore dropped only when
+a newer one is cached; otherwise it is shown. The picture then runs late at the speed of the
+decoder instead of freezing until the end of the title.
 
 When catch-up *cycles* (such as a VVC SW decode that cannot sustain real time), an entry within 2 s
 of the previous one is not logged. The suppressed cycles fold into a
@@ -397,7 +416,7 @@ On exit the EMA is reset, the frame at hand is submitted normally, and a **follo
 drops via `pendingDrops`) moves the head to `target=`: the seek hint, else half a frame ahead of the
 clock. It runs only when `jitterBuffer` holds more frames than that, as on a drained pipeline the
 drops would gain nothing; the log shows the wanted `follow_up=` either way.
-`DropStaleJitterFrames()` keeps one frame, except while catching up.
+`DropStaleJitterFrames()` keeps one frame, except in the first 500 ms of catching up.
 
 ## Sync bypass
 
@@ -422,15 +441,15 @@ splice: handoffQueue → jitterBuffer, up to DECODER_RESERVE_CAPACITY
 front-purge: drop jitterBuffer heads with producedGen < presentGen
 DropStaleJitterFrames(): bulk-drop heads more than HARD_THRESHOLD behind clock (not paused or trick)
 loop:
-  if devicePaused and not head.stillPicture:    break               // Freeze: hold, clock pinned
-  if display mode change pending:               break               // display refuses frames
-  if trick || freerun || pendingDrops || !ap:   SyncAndSubmitFrame(head)     // due-gate bypassed
-  if stillPicture:                              SyncAndSubmitFrame(head)     // submitted unsynced
+  if devicePaused and not head.stillPicture:     break              // Freeze: hold, clock pinned
+  if display mode change pending:                break              // display refuses frames
+  if trick || freerun || pendingDrops || !audio: SyncAndSubmitFrame(head)    // due-gate bypassed
+  if stillPicture:                               SyncAndSubmitFrame(head)    // submitted unsynced
   clock = GetClock()
   if clock == NOPTS:                                                // audio not yet anchored
       hold ≤ DECODER_NO_CLOCK_HOLD_MS once audio was queued since the Clear()
       (escape if jitterBuffer near cap), else no-clock freerun submit
-  if display queue not empty:                   break               // release into an empty queue
+  if display queue not empty:                    break              // release into an empty queue
   dueIn = headPts − clock − latency
   if dueIn < −frameDuration and jitterBuffer.size() > 1: drop head; continue // over a frame late
   wake  = GetWakeThreshold90k()                                     // half a refresh period
@@ -601,6 +620,9 @@ force `gapStartMs = 0`, so a deliberate hold does not surface as a fake underrun
 `DISPLAY_FLIP_STUCK_MS` (200 ms) watchdog clears `flipPending` if the kernel swallows the
 page-flip event.
 
+While the display thread itself stands still, as in a GPU hang, it counts no gap. Its next round
+logs `picture frozen for Nms` once that took `DISPLAY_FREEZE_LOG_MIN_MS` (3 s).
+
 ### Warmup grace
 
 For `DISPLAY_WARMUP_GRACE_MS` (3 s) after the decoder resumes from idle, the underrun gate is
@@ -717,7 +739,7 @@ the plugin's share to a few tens of milliseconds:
   the first picture one frame period on DVB and a whole delivery burst on IPTV. In a TS the PES
   boundary is the AU boundary, and VDR chunks an oversized picture into PES packets of at least
   0xFFF0 + 6 bytes (remux.c `MAXPESLENGTH` plus the header), so any shorter video PES ends its
-  picture. `PlayVideo` then calls `cVaapiDecoder::ReleasePendingAu()`, which drains the parser and
+  picture. `PlayVideo` then calls `cVaapiDecoder::ReleaseAccessUnit()`, which drains the parser and
   recreates it (a flushed `AVCodecParser` keeps a stale `frame_start_found` and would cut the next
   AU at its first NAL). Replay is excluded, as the pre-TS PES recording format splits a picture
   across many small packets.

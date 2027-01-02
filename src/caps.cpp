@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file caps.cpp
  * @brief Hardware capability derivation (GPU, display, audio sink); stateless.
@@ -69,9 +69,8 @@ class cProbeVaDisplay {
             close(fd);
         }
     }
-    /// Sole owner of the display and its fd: no copies, no moves.
     ///@{
-    cProbeVaDisplay(const cProbeVaDisplay &) = delete;
+    cProbeVaDisplay(const cProbeVaDisplay &) = delete; ///< Sole owner of the display and its fd: no copies, no moves
     cProbeVaDisplay(cProbeVaDisplay &&) = delete;
     auto operator=(const cProbeVaDisplay &) -> cProbeVaDisplay & = delete;
     auto operator=(cProbeVaDisplay &&) -> cProbeVaDisplay & = delete;
@@ -152,9 +151,9 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         auto operator=(const FdGuard &) -> FdGuard & = delete;
         auto operator=(FdGuard &&) -> FdGuard & = delete;
         [[nodiscard]] auto Release() noexcept -> int {
-            const int r = fd;
+            const int released = fd;
             fd = -1;
-            return r;
+            return released;
         }
 
         int fd;
@@ -187,6 +186,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
 
     if (const char *vendorString = vaQueryVendorString(vaDisplay); vendorString != nullptr) {
         caps.vendorName = vendorString;
+        caps.mapsSurfaces = caps.vendorName.find("iHD") != std::string::npos;
     }
     isyslog("vaapivideo/caps: VA-API driver '%s'", caps.vendorName.empty() ? "(unknown)" : caps.vendorName.c_str());
 
@@ -284,8 +284,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
             caps.hwVvc ? "hw" : "sw", caps.hwVvcMain10 ? "hw10" : "sw10");
 
     // vaQueryVideoProcFilters() needs a live context (config + surface + context).
-    VAConfigID configId = VA_INVALID_ID;
-    if (const VAStatus status = vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &configId);
+    VAConfigID vaConfig = VA_INVALID_ID;
+    if (const VAStatus status = vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &vaConfig);
         status != VA_STATUS_SUCCESS) [[unlikely]] {
         esyslog("vaapivideo/caps: vaCreateConfig(VAEntrypointVideoProc) failed: %s", vaErrorStr(status));
         return std::nullopt;
@@ -294,14 +294,14 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // 64x64: a zero size can crash the driver, and some VPP entrypoints reject sizes below a macroblock. NV12 has no
     // fallback: scale_vaapi outputs it on the SDR path and the DRM video plane takes it.
     if (!CanCreateSurfaceFourcc(vaDisplay, VA_RT_FORMAT_YUV420, VA_FOURCC_NV12)) [[unlikely]] {
-        vaDestroyConfig(vaDisplay, configId);
+        vaDestroyConfig(vaDisplay, vaConfig);
         esyslog("vaapivideo/caps: failed to allocate an NV12 surface");
         return std::nullopt;
     }
     VASurfaceID surface = VA_INVALID_SURFACE;
     if (const VAStatus status = vaCreateSurfaces(vaDisplay, VA_RT_FORMAT_YUV420, 64, 64, &surface, 1, nullptr, 0);
         status != VA_STATUS_SUCCESS) [[unlikely]] {
-        vaDestroyConfig(vaDisplay, configId);
+        vaDestroyConfig(vaDisplay, vaConfig);
         esyslog("vaapivideo/caps: vaCreateSurfaces failed: %s", vaErrorStr(status));
         return std::nullopt;
     }
@@ -309,18 +309,18 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // Optional: without P010 there is no HDR passthrough, and scale_vaapi converts 10-bit streams to NV12.
     caps.vppP010 = CanCreateSurfaceFourcc(vaDisplay, VA_RT_FORMAT_YUV420_10, VA_FOURCC_P010);
 
-    VAContextID contextId = VA_INVALID_ID;
-    if (const VAStatus status = vaCreateContext(vaDisplay, configId, 64, 64, 0, &surface, 1, &contextId);
+    VAContextID vaContext = VA_INVALID_ID;
+    if (const VAStatus status = vaCreateContext(vaDisplay, vaConfig, 64, 64, 0, &surface, 1, &vaContext);
         status != VA_STATUS_SUCCESS) [[unlikely]] {
         vaDestroySurfaces(vaDisplay, &surface, 1);
-        vaDestroyConfig(vaDisplay, configId);
+        vaDestroyConfig(vaDisplay, vaConfig);
         esyslog("vaapivideo/caps: vaCreateContext failed: %s", vaErrorStr(status));
         return std::nullopt;
     }
 
     std::array<VAProcFilterType, VAProcFilterCount> filters{};
     auto filterCount = static_cast<unsigned int>(filters.size());
-    if (vaQueryVideoProcFilters(vaDisplay, contextId, filters.data(), &filterCount) != VA_STATUS_SUCCESS) {
+    if (vaQueryVideoProcFilters(vaDisplay, vaContext, filters.data(), &filterCount) != VA_STATUS_SUCCESS) {
         filterCount = 0;
     }
 
@@ -339,7 +339,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     // The best mode feeds deinterlace_vaapi on the HW-decode path; SW decode deinterlaces in software.
     std::array<VAProcFilterCapDeinterlacing, VAProcDeinterlacingCount> deintCaps{};
     auto deintCapCount = static_cast<unsigned int>(deintCaps.size());
-    if (vaQueryVideoProcFilterCaps(vaDisplay, contextId, VAProcFilterDeinterlacing, deintCaps.data(), &deintCapCount) ==
+    if (vaQueryVideoProcFilterCaps(vaDisplay, vaContext, VAProcFilterDeinterlacing, deintCaps.data(), &deintCapCount) ==
         VA_STATUS_SUCCESS) {
         // In quality order; the names come from VppDeintModeArg(), as for ClampDeintMode() and the log.
         struct DeintModeRow {
@@ -368,9 +368,9 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         }
     }
 
-    vaDestroyContext(vaDisplay, contextId);
+    vaDestroyContext(vaDisplay, vaContext);
     vaDestroySurfaces(vaDisplay, &surface, 1);
-    vaDestroyConfig(vaDisplay, configId);
+    vaDestroyConfig(vaDisplay, vaConfig);
 
     // All advertised modes, best first: they explain what ClampDeintMode() picks on limited drivers.
     std::string deintModes;
@@ -493,6 +493,9 @@ auto ParseCtaExtension(std::span<const uint8_t> extension, DisplayCaps &caps) no
                 // Colorimetry Data Block.
                 caps.sinkBt2020Rgb = caps.sinkBt2020Rgb || (payload[1] & EDID_COLORIMETRY_BT2020_RGB) != 0;
                 caps.sinkBt2020Ycc = caps.sinkBt2020Ycc || (payload[1] & EDID_COLORIMETRY_BT2020_YCC) != 0;
+            } else if (extensionTag == 0x0E && payload.size() >= 2) {
+                // YCbCr 4:2:0 Video Data Block: modes without RGB.
+                caps.sinkYuv420Only = true;
             } else if (extensionTag == CEA_EXT_TAG_HF_SCDB) {
                 addForum(payload);
             }
@@ -546,7 +549,11 @@ auto DisplayCaps::SelectDeepLink(uint32_t modeClockKhz) const noexcept -> DeepLi
     if (sinkDeepRgb && (sinkMaxTmdsKhz == 0 || deepClockKhz <= sinkMaxTmdsKhz)) {
         return DeepLink::Rgb;
     }
-    if (hasYuv420Format && sinkDeepYuv420 && deepClockKhz / 2U <= sinkMaxTmdsKhz) {
+    // Without the property the kernel picks 4:2:0 itself, but only where the sink takes not even 8-bit RGB: beyond its
+    // limit, or in a mode listed as 4:2:0 only, which HDMI 2.0 allows for 4K 50/60 Hz alone (59.94 Hz: 593.4 MHz).
+    const bool refusesRgb = modeClockKhz > sinkMaxTmdsKhz || (sinkYuv420Only && modeClockKhz > 593'000);
+    const bool canSendYuv420 = hasYuv420Format || refusesRgb;
+    if (canSendYuv420 && sinkDeepYuv420 && deepClockKhz / 2U <= sinkMaxTmdsKhz) {
         return DeepLink::Yuv420;
     }
     return DeepLink::None;

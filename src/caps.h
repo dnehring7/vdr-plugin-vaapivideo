@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file caps.h
  * @brief Consolidated hardware capability snapshots (GPU, display, audio sink).
@@ -54,12 +54,13 @@ struct GpuCaps {
     // --- VPP filters ---
     std::string deintMode;    ///< Best deinterlacing mode, named for deinterlace_vaapi; "" = none
     unsigned deintModeMask{}; ///< Bit (1u<<VppDeintMode) per advertised mode, for ClampDeintMode()
-    bool vppDenoise{};        ///< VAProcFilterNoiseReduction and FFmpeg's denoise_vaapi available
-    bool vppP010{};           ///< Driver allocates P010 surfaces; HDR passthrough prerequisite
-    bool vppSharpness{};      ///< VAProcFilterSharpening and FFmpeg's sharpness_vaapi available
+    bool mapsSurfaces{}; ///< Mapped surfaces read fast: iHD maps a copy in normal memory, others uncached GPU memory
+    bool vppDenoise{};   ///< VAProcFilterNoiseReduction and FFmpeg's denoise_vaapi available
+    bool vppP010{};      ///< Driver allocates P010 surfaces; HDR passthrough prerequisite
+    bool vppSharpness{}; ///< VAProcFilterSharpening and FFmpeg's sharpness_vaapi available
 
     // --- Diagnostics ---
-    std::string vendorName; ///< vaQueryVendorString(), only logged
+    std::string vendorName; ///< vaQueryVendorString(); logged, and the source of mapsSurfaces
 };
 
 /// Probes decode profiles and VPP filters of @p renderNode on a throwaway VADisplay: on FFmpeg's, destroying the probe
@@ -99,21 +100,20 @@ struct DisplayCaps {
     uint8_t maxBpcSupported{8};  ///< Highest "max bpc" value; clamped to [8, 16] at probe time
 
     // --- EDID sink flags ---
-    bool sinkBt2020Rgb{};  ///< Colorimetry Data Block lists BT.2020 RGB; laptop panels list it alone
-    bool sinkBt2020Ycc{};  ///< Colorimetry Data Block lists BT.2020 Y'CbCr
-    bool sinkDeepRgb{};    ///< Takes #deepBpc as RGB: HDMI VSDB, or without one the EDID 1.4 depth
-    bool sinkDeepYuv420{}; ///< Takes #deepBpc as YCbCr 4:2:0: HF-VSDB or HF-SCDB
-    bool sinkHdmi{};       ///< HDMI VSDB present: its deep-color flags apply, not the EDID 1.4 depth
-    bool sinkHdr10Pq{};    ///< HDR Static Metadata block lists SMPTE ST 2084 (HDR10)
-    bool sinkHlg{};        ///< HDR Static Metadata block lists ARIB STD-B67 (HLG)
-    /// Highest TMDS clock of the HDMI VSDB, HF-VSDB or HF-SCDB in kHz; 0 = none declared (no limit known).
-    uint32_t sinkMaxTmdsKhz{};
+    bool sinkBt2020Rgb{};      ///< Colorimetry Data Block lists BT.2020 RGB; laptop panels list it alone
+    bool sinkBt2020Ycc{};      ///< Colorimetry Data Block lists BT.2020 Y'CbCr
+    bool sinkDeepRgb{};        ///< Takes #deepBpc as RGB: HDMI VSDB, or without one the EDID 1.4 depth
+    bool sinkDeepYuv420{};     ///< Takes #deepBpc as YCbCr 4:2:0: HF-VSDB or HF-SCDB
+    bool sinkHdmi{};           ///< HDMI VSDB present: its deep-color flags apply, not the EDID 1.4 depth
+    bool sinkHdr10Pq{};        ///< HDR Static Metadata block lists SMPTE ST 2084 (HDR10)
+    bool sinkHlg{};            ///< HDR Static Metadata block lists ARIB STD-B67 (HLG)
+    uint32_t sinkMaxTmdsKhz{}; ///< Highest TMDS clock of HDMI VSDB, HF-VSDB or HF-SCDB; 0 = none declared
+    bool sinkYuv420Only{};     ///< Lists modes it takes in YCbCr 4:2:0 only, without RGB
 
     // --- Queries ---
     /// True if the video plane scans out 10-bit SDR: P010 with BT.709 encoding, or 10-bit RGB.
     [[nodiscard]] auto CanDriveDeepPlane() const noexcept -> bool;
-    /// True if every KMS prerequisite of an HDR commit is present; the sink's EDID is left out for HdrMode::On.
-    [[nodiscard]] auto CanDriveHdrPlane() const noexcept -> bool;
+    [[nodiscard]] auto CanDriveHdrPlane() const noexcept -> bool; ///< Without the sink's EDID, for HdrMode::On
     /// True if display hardware and sink support @p kind, for HdrMode::Auto. BT.2020 as Y'CbCr or RGB will do, as
     /// cVaapiDisplay::SelectLinkFormat() picks a matching link.
     [[nodiscard]] auto HasHdrKind(StreamHdrKind kind) const noexcept -> bool;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file vaapivideo.cpp
  * @brief VDR plugin entry point: argument parsing, device lifecycle, and setup-menu registration.
@@ -88,7 +88,7 @@ template <size_t N> using MenuLabels = std::array<const char *, N>;
 /// Hyperion status line of the setup page, with the reason when the client fails.
 [[nodiscard]] auto HyperionStatusLabel() -> std::string {
     const HyperionStatus status = vaapiConfig.GetHyperionStatus();
-    std::string label = std::format("{}\t{}", tr("Status"), tr(HyperionActivityName(status.activity)));
+    std::string label = std::format("  {}:\t{}", tr("Status"), tr(HyperionActivityName(status.activity)));
     if (!status.problem.empty()) {
         label += std::format(" ({})", status.problem);
     }
@@ -154,7 +154,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     // ========================================================================
     // === cMenuSetupPage OVERRIDES (public) ===
     // ========================================================================
-    /// Shows or hides the strength items when their mode changes to or from "hardware", and server and status when
+    /// Shows or hides the strength items when their mode changes to or from "on (HW)", and server and status when
     /// Hyperion is switched. They sit below the edited row, so the cursor index survives the rebuild.
     [[nodiscard]] auto ProcessKey(eKeys key) -> eOSState override {
         const bool denoiseHw = editDenoiseMode == static_cast<int>(DenoiseMode::Hw);
@@ -373,35 +373,37 @@ class cMenuSetupVaapi : public cMenuSetupPage {
             Add(new cOsdItem(*cString::sprintf("--- %s ---", label), osUnknown, false));
         };
 
+        // An item that belongs to the one above and shows only with it.
+        const auto indent = [](const char *label) -> cString { return cString::sprintf("  %s", label); };
+
         // --- Audio ---
         addHeader(tr("Audio"));
-        Add(new cMenuEditStraItem(tr("Audio passthrough"), &editPassthroughMode, kPassthroughCount,
+        Add(new cMenuEditStraItem(tr("Passthrough"), &editPassthroughMode, kPassthroughCount,
                                   passthroughLabels.data()));
         // Ignored while passthrough is active; applies from the next decoded frame.
         Add(new cMenuEditStraItem(tr("PCM channels"), &editPcmChannelMode, kPcmChannelCount, pcmChannelLabels.data()));
-        Add(new cMenuEditIntItem(tr("PCM audio latency (ms)"), &editPcmLatency, CONFIG_AUDIO_LATENCY_MIN_MS,
+        Add(new cMenuEditIntItem(tr("PCM latency (ms)"), &editPcmLatency, CONFIG_AUDIO_LATENCY_MIN_MS,
                                  CONFIG_AUDIO_LATENCY_MAX_MS));
-        Add(new cMenuEditIntItem(tr("Passthrough audio latency (ms)"), &editPassthroughLatency,
-                                 CONFIG_AUDIO_LATENCY_MIN_MS, CONFIG_AUDIO_LATENCY_MAX_MS));
+        Add(new cMenuEditIntItem(tr("Passthrough latency (ms)"), &editPassthroughLatency, CONFIG_AUDIO_LATENCY_MIN_MS,
+                                 CONFIG_AUDIO_LATENCY_MAX_MS));
 
         // --- Video ---
-        // A "software:" choice runs its filter between hwdownload and hwupload (filter.cpp).
         addHeader(tr("Video"));
         Add(new cMenuEditStraItem(tr("Deinterlacing"), &editDeintMode, kDeintCount, deintLabels.data()));
         Add(new cMenuEditStraItem(tr("Denoising"), &editDenoiseMode, kDenoiseCount, denoiseLabels.data()));
         // Only the hardware filter takes a strength.
         if (editDenoiseMode == static_cast<int>(DenoiseMode::Hw)) {
-            Add(new cMenuEditIntItem(tr("Denoising strength"), &editDenoiseLevel, CONFIG_DENOISE_LEVEL_MIN,
+            Add(new cMenuEditIntItem(*indent(tr("Strength")), &editDenoiseLevel, CONFIG_DENOISE_LEVEL_MIN,
                                      CONFIG_DENOISE_LEVEL_MAX));
         }
-        Add(new cMenuEditBoolItem(tr("Debanding"), &editDeband, off, on));
+        Add(new cMenuEditBoolItem(tr("Debanding"), &editDeband, off, tr("on (SW)")));
         Add(new cMenuEditStraItem(tr("Scaling"), &editScaleMode, kScaleCount, scaleLabels.data()));
         Add(new cMenuEditStraItem(tr("Sharpening"), &editSharpenMode, kSharpenCount, sharpenLabels.data()));
         if (editSharpenMode == static_cast<int>(SharpenMode::Hw)) {
-            Add(new cMenuEditIntItem(tr("Sharpening strength"), &editSharpenLevel, CONFIG_SHARPEN_LEVEL_MIN,
+            Add(new cMenuEditIntItem(*indent(tr("Strength")), &editSharpenLevel, CONFIG_SHARPEN_LEVEL_MIN,
                                      CONFIG_SHARPEN_LEVEL_MAX));
         }
-        Add(new cMenuEditStraItem(tr("HDR passthrough"), &editHdrMode, kHdrCount, hdrLabels.data()));
+        Add(new cMenuEditStraItem(tr("HDR"), &editHdrMode, kHdrCount, hdrLabels.data()));
         Add(new cMenuEditStraItem(tr("10-bit output"), &editDeepColor, kDeepColorCount, deepColorLabels.data()));
 
         // --- Display mode ---
@@ -410,9 +412,9 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         addHeader(tr("Display mode"));
         Add(new cMenuEditBoolItem(tr("Match refresh rate"), &editMatchRefreshRate, off, on));
         Add(new cMenuEditBoolItem(tr("Match resolution"), &editMatchResolution, off, on));
-        Add(new cMenuEditStraItem(tr("Minimum resolution"), &editMinResolution, kMinResolutionCount,
+        Add(new cMenuEditStraItem(tr("Min. resolution"), &editMinResolution, kMinResolutionCount,
                                   minResolutionLabels.data()));
-        Add(new cMenuEditStraItem(tr("Maximum refresh rate"), &editMaxRefreshRate, kMaxRefreshCount,
+        Add(new cMenuEditStraItem(tr("Max. refresh rate"), &editMaxRefreshRate, kMaxRefreshCount,
                                   maxRefreshLabels.data()));
         Add(new cMenuEditBoolItem(tr("Switch for live TV"), &editModeSwitchLiveTv, off, on));
         Add(new cMenuEditBoolItem(tr("Switch for recordings"), &editModeSwitchReplay, off, on));
@@ -420,18 +422,17 @@ class cMenuSetupVaapi : public cMenuSetupPage {
 
         // --- Zoom ---
         // Zoom-in factors in tenths of a percent (344 = +34.4%); 0 disables a level.
-        addHeader(tr("Zoom (in 0.1% steps)"));
+        addHeader(tr("Zoom"));
         for (size_t i = 0; i < editZoomLevel.size(); ++i) {
-            Add(new cMenuEditIntItem(*cString::sprintf(tr("Zoom level %d"), static_cast<int>(i) + 1),
+            Add(new cMenuEditIntItem(*cString::sprintf(tr("Level %d (‰)"), static_cast<int>(i) + 1),
                                      &editZoomLevel.at(i), CONFIG_ZOOM_LEVEL_MIN, CONFIG_ZOOM_LEVEL_MAX));
         }
 
         // --- Picture in picture ---
         addHeader(tr("Picture in picture"));
-        Add(new cMenuEditIntItem(tr("Size (% of the screen)"), &editPipSize, CONFIG_PIP_SIZE_MIN, CONFIG_PIP_SIZE_MAX));
+        Add(new cMenuEditIntItem(tr("Size (%)"), &editPipSize, CONFIG_PIP_SIZE_MIN, CONFIG_PIP_SIZE_MAX));
         Add(new cMenuEditStraItem(tr("Position"), &editPipPosition, kPipPositionCount, pipPositionLabels.data()));
-        Add(new cMenuEditIntItem(tr("Margin (% of the screen)"), &editPipMargin, CONFIG_PIP_MARGIN_MIN,
-                                 CONFIG_PIP_MARGIN_MAX));
+        Add(new cMenuEditIntItem(tr("Margin (%)"), &editPipMargin, CONFIG_PIP_MARGIN_MIN, CONFIG_PIP_MARGIN_MAX));
         Add(new cMenuEditIntItem(tr("Opacity (%)"), &editPipOpacity, CONFIG_PIP_OPACITY_MIN, CONFIG_PIP_OPACITY_MAX));
 
         // --- Ambient light ---
@@ -441,7 +442,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         hyperionStatusItem = nullptr;
         if (editHyperion != 0) {
             hyperionServerItem =
-                new cMenuEditStrItem(tr("Hyperion server"), editHyperionServer.data(),
+                new cMenuEditStrItem(*indent(tr("Server")), editHyperionServer.data(),
                                      static_cast<int>(editHyperionServer.size()), kHyperionServerChars);
             Add(hyperionServerItem);
             // Generation first: a change in between shows at the next refresh in ProcessKey().
@@ -452,7 +453,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
 
         // --- General ---
         addHeader(tr("General"));
-        Add(new cMenuEditBoolItem(tr("Clear display on channel switch"), &editClearOnChannelSwitch, off, on));
+        Add(new cMenuEditBoolItem(tr("Black on channel switch"), &editClearOnChannelSwitch, off, on));
         // Anything but off hides the main-menu entry the next time VDR builds that menu, which is on every open.
         Add(new cMenuEditStraItem(tr("Quick action"), &editQuickAction, kQuickActionCount, quickActionLabels.data()));
     }
@@ -602,9 +603,8 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     int editSharpenLevel;
     int editSharpenMode;
     ///@}
-    /// Scratch copy of the Hyperion server, always terminated.
-    std::array<char, CONFIG_HYPERION_SERVER_CAPACITY> editHyperionServer{};
-    std::array<int, CONFIG_ZOOM_PRESET_COUNT> editZoomLevel{}; ///< Per-preset zoom level (tenths-of-%)
+    std::array<char, CONFIG_HYPERION_SERVER_CAPACITY> editHyperionServer{}; ///< Scratch copy, always terminated
+    std::array<int, CONFIG_ZOOM_PRESET_COUNT> editZoomLevel{};              ///< Per-preset zoom level (tenths-of-%)
 
     // ========================================================================
     // === STATE ===
@@ -629,7 +629,7 @@ class cMenuSetupVaapi : public cMenuSetupPage {
     if (pick.mode == AmbientMode::Video) {
         shown = tr("Video");
     } else if (pick.mode == AmbientMode::Off) {
-        shown = tr("Off");
+        shown = tr("off");
     }
     return std::format("{}: {}", tr("Ambient light"), shown);
 }
@@ -711,9 +711,8 @@ class cVaapiHyperionTest : public cOsdObject {
     cVaapiHyperionTest() : cOsdObject(true) {} ///< Fast response: each phase starts on time
     /// Ends the test: the client falls back to the video or effect.
     ~cVaapiHyperionTest() noexcept override { vaapiConfig.hyperionTest.store(0, std::memory_order_release); }
-    /// VDR holds the OSD object by pointer: no copies, no moves.
     ///@{
-    cVaapiHyperionTest(const cVaapiHyperionTest &) = delete;
+    cVaapiHyperionTest(const cVaapiHyperionTest &) = delete; ///< VDR holds it by pointer: no copies, no moves
     cVaapiHyperionTest(cVaapiHyperionTest &&) noexcept = delete;
     auto operator=(const cVaapiHyperionTest &) -> cVaapiHyperionTest & = delete;
     auto operator=(cVaapiHyperionTest &&) noexcept -> cVaapiHyperionTest & = delete;
@@ -1049,9 +1048,8 @@ class cVaapiVideoPlugin : public cPlugin {
   public:
     cVaapiVideoPlugin();                    ///< ALSA "default"; no device until Initialize()
     ~cVaapiVideoPlugin() noexcept override; ///< Trivial: VDR deletes the device
-    /// VDR loads one instance and holds it by pointer: no copies, no moves.
     ///@{
-    cVaapiVideoPlugin(const cVaapiVideoPlugin &) = delete;
+    cVaapiVideoPlugin(const cVaapiVideoPlugin &) = delete; ///< VDR holds it by pointer: no copies, no moves
     cVaapiVideoPlugin(cVaapiVideoPlugin &&) = delete;
     auto operator=(const cVaapiVideoPlugin &) -> cVaapiVideoPlugin & = delete;
     auto operator=(cVaapiVideoPlugin &&) -> cVaapiVideoPlugin & = delete;
@@ -1091,14 +1089,12 @@ class cVaapiVideoPlugin : public cPlugin {
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    cString audioDevice;   ///< ALSA device (-a)
-    cString connectorName; ///< DRM connector (-c); empty = first connected
-    /// Non-owning: cDevice registers itself with VDR on construction, and cDevice::Shutdown() deletes it after every
-    /// Stop().
-    cVaapiDevice *device{nullptr};
-    cString drmPath;           ///< DRM device path (-d); empty = auto-detect
-    cString mediaDir{"/"};     ///< Mediaplayer start directory (-m)
-    bool startDetached{false}; ///< -D: no hardware until ATTA or a primary-device switch
+    cString audioDevice;           ///< ALSA device (-a)
+    cString connectorName;         ///< DRM connector (-c); empty = first connected
+    cVaapiDevice *device{nullptr}; ///< Non-owning: registered with VDR, which deletes it after every Stop()
+    cString drmPath;               ///< DRM device path (-d); empty = auto-detect
+    cString mediaDir{"/"};         ///< Mediaplayer start directory (-m)
+    bool startDetached{false};     ///< -D: no hardware until ATTA or a primary-device switch
 };
 
 cVaapiVideoPlugin::cVaapiVideoPlugin() : audioDevice("default") {}

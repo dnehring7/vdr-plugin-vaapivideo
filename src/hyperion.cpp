@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file hyperion.cpp
  * @brief Hyperion.ng FlatBuffers client: the displayed surface, GPU-scaled, sent as RGB24 over TCP.
@@ -197,8 +197,8 @@ auto cHyperionClient::Shutdown() -> void {
     Disconnect("stopping");
     // An effect would outlive VDR. Its stop must not watch `stopping`, which is set by now.
     if (!appliedEffect.empty()) {
-        const std::atomic<bool> noAbort{false};
-        if (std::string failure; !StopEffect(noAbort, failure)) {
+        const std::atomic<bool> noStop{false};
+        if (std::string failure; !StopEffect(noStop, failure)) {
             esyslog("vaapivideo/hyperion: failed to stop effect '%s': %s", appliedEffect.c_str(), failure.c_str());
         }
     }
@@ -368,14 +368,13 @@ namespace {
 // --- Sockets ---
 /// Deleter for getaddrinfo()'s list.
 struct FreeAddrInfo {
-    /// Frees the whole list.
-    auto operator()(addrinfo *list) const noexcept -> void { freeaddrinfo(list); }
+    auto operator()(addrinfo *list) const noexcept -> void { freeaddrinfo(list); } ///< Frees the whole list
 };
 
-/// ECANCELED once @p abort is set, ETIMEDOUT once @p deadlineMs has passed, else 0. Checked before every send and
+/// ECANCELED once @p stopFlag is set, ETIMEDOUT once @p deadlineMs has passed, else 0. Checked before every send and
 /// receive, as trickled bytes keep WaitForSocket() from timing out.
-[[nodiscard]] auto DeadlineError(uint64_t deadlineMs, const std::atomic<bool> &abort) -> int {
-    if (abort.load(std::memory_order_acquire)) {
+[[nodiscard]] auto DeadlineError(uint64_t deadlineMs, const std::atomic<bool> &stopFlag) -> int {
+    if (stopFlag.load(std::memory_order_acquire)) {
         return ECANCELED;
     }
     return cTimeMs::Now() >= deadlineMs ? ETIMEDOUT : 0;
@@ -383,9 +382,9 @@ struct FreeAddrInfo {
 
 /// Wait for @p events on @p fd. 0 when ready or failed (the next call on the socket reports that), else ECANCELED,
 /// ETIMEDOUT or poll()'s errno.
-[[nodiscard]] auto WaitForSocket(int fd, short events, uint64_t deadlineMs, const std::atomic<bool> &stopping) -> int {
+[[nodiscard]] auto WaitForSocket(int fd, short events, uint64_t deadlineMs, const std::atomic<bool> &stopFlag) -> int {
     pollfd entry{.fd = fd, .events = events, .revents = 0};
-    while (!stopping.load(std::memory_order_acquire)) {
+    while (!stopFlag.load(std::memory_order_acquire)) {
         const uint64_t nowMs = cTimeMs::Now();
         if (nowMs >= deadlineMs) {
             return ETIMEDOUT;
@@ -403,7 +402,7 @@ struct FreeAddrInfo {
 
 /// Non-blocking TCP connection to the host of @p server ("host[:port]"), at @p port unless that is empty; -1 with the
 /// reason in @p failure.
-[[nodiscard]] auto OpenTcp(std::string_view server, std::string_view port, const std::atomic<bool> &abort,
+[[nodiscard]] auto OpenTcp(std::string_view server, std::string_view port, const std::atomic<bool> &stopFlag,
                            std::string &failure) -> int {
     const auto address = ParseHyperionServer(server);
     if (!address) {
@@ -424,7 +423,7 @@ struct FreeAddrInfo {
     const std::unique_ptr<addrinfo, FreeAddrInfo> list{found};
     for (const addrinfo *candidate = list.get(); candidate != nullptr; candidate = candidate->ai_next) {
         // A stop may have come during the lookup.
-        if (abort.load(std::memory_order_acquire)) {
+        if (stopFlag.load(std::memory_order_acquire)) {
             failure = std::strerror(ECANCELED);
             break;
         }
@@ -437,7 +436,7 @@ struct FreeAddrInfo {
         // TCP_NODELAY, or Nagle holds back a request's last segment for a delayed ACK.
         int error = connect(fd, candidate->ai_addr, candidate->ai_addrlen) == 0 ? 0 : errno;
         if (error == EINPROGRESS) {
-            error = WaitForSocket(fd, POLLOUT, cTimeMs::Now() + HYPERION_IO_TIMEOUT_MS, abort);
+            error = WaitForSocket(fd, POLLOUT, cTimeMs::Now() + HYPERION_IO_TIMEOUT_MS, stopFlag);
             socklen_t length = sizeof(error);
             if (error == 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0) {
                 error = errno;
@@ -458,18 +457,18 @@ struct FreeAddrInfo {
 
 /// Send all of @p data on the non-blocking @p fd by @p deadlineMs: 0, else ETIMEDOUT, ECANCELED or send()'s errno.
 template <typename Byte>
-[[nodiscard]] auto SendAll(int fd, std::span<const Byte> data, uint64_t deadlineMs, const std::atomic<bool> &abort)
+[[nodiscard]] auto SendAll(int fd, std::span<const Byte> data, uint64_t deadlineMs, const std::atomic<bool> &stopFlag)
     -> int {
     static_assert(sizeof(Byte) == 1);
     while (!data.empty()) {
-        if (const int error = DeadlineError(deadlineMs, abort); error != 0) {
+        if (const int error = DeadlineError(deadlineMs, stopFlag); error != 0) {
             return error;
         }
         const ssize_t sent = send(fd, data.data(), data.size(), MSG_NOSIGNAL);
         if (sent >= 0) {
             data = data.subspan(static_cast<size_t>(sent));
         } else if (errno == EAGAIN) {
-            if (const int error = WaitForSocket(fd, POLLOUT, deadlineMs, abort); error != 0) {
+            if (const int error = WaitForSocket(fd, POLLOUT, deadlineMs, stopFlag); error != 0) {
                 return error;
             }
         } else if (errno != EINTR) {
@@ -854,9 +853,9 @@ namespace {
             value.remove_suffix(1);
         }
         if (IsEqualIgnoringCase(name, "content-length")) {
-            const auto [end, error] =
+            const auto [end, ec] =
                 std::from_chars(std::to_address(value.begin()), std::to_address(value.end()), contentLength);
-            if (error != std::errc{} || end != std::to_address(value.end()) ||
+            if (ec != std::errc{} || end != std::to_address(value.end()) ||
                 contentLength > HYPERION_JSON_REPLY_MAX_BYTES) {
                 failure = "malformed HTTP answer";
                 return false;
@@ -877,9 +876,10 @@ namespace {
 
 /// Send HTTP @p request and read the answer's @p body by @p deadlineMs. @p answered: an answer byte came (none on a
 /// kept connection the server closed); @p keep: the connection takes another request.
-[[nodiscard]] auto ExchangeHttp(int fd, std::string_view request, uint64_t deadlineMs, const std::atomic<bool> &abort,
-                                std::string &body, std::string &failure, bool &answered, bool &keep) -> bool {
-    if (const int error = SendAll(fd, std::span{request}, deadlineMs, abort); error != 0) {
+[[nodiscard]] auto ExchangeHttp(int fd, std::string_view request, uint64_t deadlineMs,
+                                const std::atomic<bool> &stopFlag, std::string &body, std::string &failure,
+                                bool &answered, bool &keep) -> bool {
+    if (const int error = SendAll(fd, std::span{request}, deadlineMs, stopFlag); error != 0) {
         failure = error == ETIMEDOUT ? "send timed out" : std::strerror(error);
         return false;
     }
@@ -906,7 +906,7 @@ namespace {
             keep = keep && in.size() - bodyStart == contentLength;
             return true;
         }
-        int error = DeadlineError(deadlineMs, abort);
+        int error = DeadlineError(deadlineMs, stopFlag);
         if (error == 0) {
             const ssize_t got = recv(fd, chunk.data(), chunk.size(), 0);
             if (got > 0) {
@@ -920,7 +920,7 @@ namespace {
             }
             error = errno;
             if (error == EAGAIN) {
-                error = WaitForSocket(fd, POLLIN, deadlineMs, abort);
+                error = WaitForSocket(fd, POLLIN, deadlineMs, stopFlag);
             } else if (error == EINTR) {
                 error = 0;
             }
@@ -989,8 +989,7 @@ class cJsonParser {
 
   private:
     // --- Cursor ---
-    /// Peek(), then step past it.
-    [[nodiscard]] auto Next() -> char { return pos < in.size() ? in[pos++] : '\0'; }
+    [[nodiscard]] auto Next() -> char { return pos < in.size() ? in[pos++] : '\0'; } ///< Peek(), then step past it
 
     /// The next character; NUL at the end, as it is never valid in JSON text.
     [[nodiscard]] auto Peek() const -> char { return pos < in.size() ? in[pos] : '\0'; }
@@ -1095,9 +1094,9 @@ class cJsonParser {
             return false;
         }
         const auto hex = in.subspan(pos, 4);
-        const auto [end, error] = std::from_chars(std::to_address(hex.begin()), std::to_address(hex.end()), value, 16);
+        const auto [end, ec] = std::from_chars(std::to_address(hex.begin()), std::to_address(hex.end()), value, 16);
         pos += 4;
-        return error == std::errc{} && end == std::to_address(hex.end());
+        return ec == std::errc{} && end == std::to_address(hex.end());
     }
 
     /// A number, its grammar checked by hand: from_chars alone would also take "inf", "1." or leading zeros.
@@ -1134,10 +1133,9 @@ class cJsonParser {
         }
         out.kind = JsonValue::Kind::Number;
         const auto text = in.subspan(start, pos - start);
-        const auto [end, error] =
-            std::from_chars(std::to_address(text.begin()), std::to_address(text.end()), out.number);
+        const auto [end, ec] = std::from_chars(std::to_address(text.begin()), std::to_address(text.end()), out.number);
         // An out-of-range number is valid JSON, and only small ones matter here.
-        return end == std::to_address(text.end()) && (error == std::errc{} || error == std::errc::result_out_of_range);
+        return end == std::to_address(text.end()) && (ec == std::errc{} || ec == std::errc::result_out_of_range);
     }
 
     /// A string at its opening quote, unescaped into @p out; raw control characters fail it.
@@ -1318,37 +1316,37 @@ template <typename Match>
 } // namespace
 
 [[nodiscard]] auto cHyperionClient::ExchangeJson(std::string_view body, std::string &response, std::string &failure,
-                                                 const std::atomic<bool> &abort) -> bool {
+                                                 const std::atomic<bool> &stopFlag) -> bool {
     const auto address = ParseHyperionServer(server);
     if (!address) {
         failure = "malformed address";
         return false;
     }
-    const bool bracket = address->host.find(':') != std::string_view::npos;
+    const bool isIpv6 = address->host.find(':') != std::string_view::npos;
     const std::string request =
         std::format("POST /json-rpc HTTP/1.1\r\nHost: {}{}{}:{}\r\nContent-Type: "
                     "application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    bracket ? "[" : "", address->host, bracket ? "]" : "", HYPERION_JSON_PORT, body.size(), body);
+                    isIpv6 ? "[" : "", address->host, isIpv6 ? "]" : "", HYPERION_JSON_PORT, body.size(), body);
     const uint64_t deadlineMs = cTimeMs::Now() + HYPERION_JSON_TIMEOUT_MS;
     // Only a kept connection that failed before any answer byte gets a second try.
     for (int attempt = 0; attempt < 2; ++attempt) {
         const bool kept = jsonFd >= 0;
         if (!kept) {
-            jsonFd = OpenTcp(server, HYPERION_JSON_PORT, abort, failure);
+            jsonFd = OpenTcp(server, HYPERION_JSON_PORT, stopFlag, failure);
             if (jsonFd < 0) {
                 return false;
             }
         }
         bool answered = false;
         bool keep = true;
-        if (ExchangeHttp(jsonFd, request, deadlineMs, abort, response, failure, answered, keep)) {
+        if (ExchangeHttp(jsonFd, request, deadlineMs, stopFlag, response, failure, answered, keep)) {
             if (!keep) {
                 DisconnectJson();
             }
             return true;
         }
         DisconnectJson();
-        if (!kept || answered || abort.load(std::memory_order_acquire)) {
+        if (!kept || answered || stopFlag.load(std::memory_order_acquire)) {
             return false;
         }
     }
@@ -1459,14 +1457,14 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t nowMs) -> void
     isyslog("vaapivideo/hyperion: started effect '%s'", name.c_str());
 }
 
-[[nodiscard]] auto cHyperionClient::StopEffect(const std::atomic<bool> &abort, std::string &failure) -> bool {
+[[nodiscard]] auto cHyperionClient::StopEffect(const std::atomic<bool> &stopFlag, std::string &failure) -> bool {
     if (appliedEffect.empty()) {
         return true;
     }
     // Clearing an empty priority succeeds too, which covers an effect gone with a Hyperion restart.
     const std::string clear = std::format(R"({{"command":"clear","priority":{}}})", HYPERION_PRIORITY);
     std::string response;
-    if (!ExchangeJson(clear, response, failure, abort)) {
+    if (!ExchangeJson(clear, response, failure, stopFlag)) {
         return false;
     }
     if (const std::string error = JsonCommandError(response); !error.empty()) {
@@ -1478,12 +1476,12 @@ auto cHyperionClient::RunEffect(const std::string &name, uint64_t nowMs) -> void
         const uint64_t giveUpMs = cTimeMs::Now() + HYPERION_EFFECT_END_TIMEOUT_MS;
         while (scriptRuns && cTimeMs::Now() < giveUpMs) {
             cCondWait::SleepMs(static_cast<int>(HYPERION_EFFECT_SETTLE_MS));
-            if (!ExchangeJson(R"({"command":"serverinfo"})", response, failure, abort)) {
+            if (!ExchangeJson(R"({"command":"serverinfo"})", response, failure, stopFlag)) {
                 return false;
             }
             scriptRuns = IsEffectRunning(response, HYPERION_PRIORITY).value_or(false);
         }
-        if (!ExchangeJson(clear, response, failure, abort)) {
+        if (!ExchangeJson(clear, response, failure, stopFlag)) {
             return false;
         }
         isyslog("vaapivideo/hyperion: stopped effect '%s'", appliedEffect.c_str());
@@ -1700,8 +1698,8 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
 
     // The same color standard in and out keeps the stream's matrix and range for ConvertToRgb(), which wants YCbCr: a
     // 10-bit RGB picture is converted here.
-    const bool hdr = hdrKind != StreamHdrKind::Sdr;
-    const VAProcColorStandardType standard = hdr ? VAProcColorStandardBT2020 : VAProcColorStandardBT709;
+    const bool isHdr = hdrKind != StreamHdrKind::Sdr;
+    const VAProcColorStandardType standard = isHdr ? VAProcColorStandardBT2020 : VAProcColorStandardBT709;
     const VARectangle region{
         .x = 0, .y = 0, .width = static_cast<uint16_t>(frame.width), .height = static_cast<uint16_t>(frame.height)};
     VAProcPipelineParameterBuffer params{};
@@ -1727,7 +1725,7 @@ auto ConvertToRgb(const AVFrame &nv12, const YuvToRgb &matrix, const std::array<
     }
     captureFailing = false;
 
-    ConvertToRgb(*downloadFrame, hdr ? HYPERION_BT2020_TO_RGB : HYPERION_BT709_TO_RGB,
+    ConvertToRgb(*downloadFrame, isHdr ? HYPERION_BT2020_TO_RGB : HYPERION_BT709_TO_RGB,
                  hdrKind == StreamHdrKind::Hdr10 ? PqToSdrLut() : HYPERION_IDENTITY_LUT,
                  std::span{imagePacket}.subspan(imagePixelOffset, HYPERION_RGB_BYTES));
     return true;

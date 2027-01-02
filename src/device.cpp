@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file device.cpp
  * @brief cDevice subclass: PES routing, codec detection, audio-track plumbing, lifecycle.
@@ -542,12 +542,10 @@ namespace {
 /// cControl.
 class cVaapiStatusListener : public cStatus {
   public:
-    /// Registers with VDR's cStatus list, on behalf of @p ownerArg.
-    explicit cVaapiStatusListener(const cVaapiDevice *ownerArg) : owner(ownerArg) {}
-    ~cVaapiStatusListener() noexcept override = default; ///< cStatus unregisters it
-    /// VDR lists it by address in cStatus: no copies, no moves.
+    explicit cVaapiStatusListener(const cVaapiDevice *ownerArg) : owner(ownerArg) {} ///< Joins VDR's cStatus list
+    ~cVaapiStatusListener() noexcept override = default;                             ///< cStatus unregisters it
     ///@{
-    cVaapiStatusListener(const cVaapiStatusListener &) = delete;
+    cVaapiStatusListener(const cVaapiStatusListener &) = delete; ///< Listed by address in cStatus: no copies, no moves
     cVaapiStatusListener(cVaapiStatusListener &&) noexcept = delete;
     auto operator=(const cVaapiStatusListener &) -> cVaapiStatusListener & = delete;
     auto operator=(cVaapiStatusListener &&) noexcept -> cVaapiStatusListener & = delete;
@@ -688,13 +686,13 @@ std::atomic<bool> noVtLogged{false};     ///< "stdin is not a VT" logged once
         return true; // already foreground: skip an ioctl whose CAP_SYS_TTY_CONFIG may be missing
     }
     if (ioctl(STDIN_FILENO, VT_ACTIVATE, vt) != 0) {
-        const int err = errno;
+        const int error = errno;
         if (bool expected = false; vtDenialLogged.compare_exchange_strong(expected, true)) {
             isyslog("vaapivideo/device: VT_ACTIVATE(%d) failed: %s -- no VT auto-management, switch with Ctrl+Alt+F<n> "
                     "(README 'Console and keyboard integration')",
-                    vt, std::strerror(err));
+                    vt, std::strerror(error));
         } else {
-            dsyslog("vaapivideo/device: VT_ACTIVATE(%d) failed: %s", vt, std::strerror(err));
+            dsyslog("vaapivideo/device: VT_ACTIVATE(%d) failed: %s", vt, std::strerror(error));
         }
         return false;
     }
@@ -739,10 +737,10 @@ std::atomic<bool> noVtLogged{false};     ///< "stdin is not a VT" logged once
     }
     int targetVt = (ownVt == 1) ? 2 : 1;
     if (const char *env = std::getenv("VDR_CONSOLE_TTY"); env != nullptr) {
-        char *endp = nullptr;
-        const long n = std::strtol(env, &endp, 10);
-        if (endp != env && *endp == '\0' && n >= 1 && n <= 63 && n != ownVt) {
-            targetVt = static_cast<int>(n);
+        char *end = nullptr;
+        const long number = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && number >= 1 && number <= 63 && number != ownVt) {
+            targetVt = static_cast<int>(number);
         }
     }
     if (!SwitchToVt(targetVt)) {
@@ -1001,11 +999,11 @@ namespace {
     if (candidate.index >= modes.size()) [[unlikely]] {
         return {};
     }
-    const AspectRatio par = ModePixelAspectRatio(*std::next(modes.begin(), candidate.index));
-    if (par.num == par.den) {
+    const AspectRatio pixelAspect = ModePixelAspectRatio(*std::next(modes.begin(), candidate.index));
+    if (pixelAspect.num == pixelAspect.den) {
         return {};
     }
-    return std::format(" (anamorphic {}:{})", par.num, par.den);
+    return std::format(" (anamorphic {}:{})", pixelAspect.num, pixelAspect.den);
 }
 
 /// True when the operator has enabled mode switching for @p source.
@@ -1452,7 +1450,7 @@ auto cVaapiDevice::FlushForSeek() -> void {
     mediaStereo3d.store(video.stereo3d, std::memory_order_relaxed);
 
     // No codec detection: the demuxer reported authoritative codec ids.
-    firstAuReleasePending.store(false, std::memory_order_relaxed); // pre-framed AUs never go through the parser
+    firstReleasePending.store(false, std::memory_order_relaxed); // pre-framed AUs never go through the parser
     audioCandidate.store(AV_CODEC_ID_NONE, std::memory_order_relaxed);
     audioCandidateCount.store(0, std::memory_order_relaxed);
     audioHeldPayload.clear();
@@ -1522,7 +1520,7 @@ auto cVaapiDevice::RequestEosDrain() -> void {
     if (decoder) [[likely]] {
         // The parser withholds the last AU until a start code follows it: queue it before the codec drain, which runs
         // only once the queue is empty.
-        decoder->ReleasePendingAu();
+        decoder->ReleaseAccessUnit();
         decoder->RequestCodecDrain();
     }
     if (audioProcessor) [[likely]] {
@@ -1641,8 +1639,8 @@ auto DrawCenteredLuma(const AVFrame *nv12, std::string_view text, int top = -1) 
     int lineY = top >= 0 ? top : (h - (lineHeight * lineCount)) / 2;
 
     for (size_t start = 0;;) {
-        const size_t nl = text.find('\n', start);
-        const std::string line{text.substr(start, (nl == std::string_view::npos ? text.size() : nl) - start)};
+        const size_t newline = text.find('\n', start);
+        const std::string line{text.substr(start, (newline == std::string_view::npos ? text.size() : newline) - start)};
         if (const int fullWidth = font->Width(line.c_str()); fullWidth > 0) {
             // Clip an over-long line to the frame; DrawText()'s Width cap ends on a whole glyph.
             const int drawWidth = std::min(fullWidth, w);
@@ -1672,10 +1670,10 @@ auto DrawCenteredLuma(const AVFrame *nv12, std::string_view text, int top = -1) 
             }
         }
         lineY += lineHeight;
-        if (nl == std::string_view::npos) {
+        if (newline == std::string_view::npos) {
             break;
         }
-        start = nl + 1;
+        start = newline + 1;
     }
 }
 
@@ -1710,7 +1708,7 @@ auto DrawCenteredLuma(const AVFrame *nv12, std::string_view text, int top = -1) 
     const StillImage *image = stillImage.get();
     const bool hasCaption = !stillCaption.empty();
     // A caption is luma-only NV12 text, so a captioned still is SDR.
-    const bool hdrOutput = image != nullptr && !hasCaption && IsHdrStillAllowed(image->hdr.kind);
+    const bool hdrOutput = image != nullptr && !hasCaption && IsHdrStillAllowed(image->hdrInfo.kind);
     cRect box{0, 0, w, h};
     int captionTop = -1;
     if (hasCaption && image != nullptr) {
@@ -1725,10 +1723,10 @@ auto DrawCenteredLuma(const AVFrame *nv12, std::string_view text, int top = -1) 
         return false;
     }
     DrawCenteredLuma(canvas.get(), stillCaption, captionTop);
-    const bool queued = SubmitSoftwareFrame(canvas.get(), hdrOutput ? image->hdr : HdrStreamInfo{});
+    const bool queued = SubmitSoftwareFrame(canvas.get(), hdrOutput ? image->hdrInfo : HdrStreamInfo{});
     stillGen.store(queued ? gen : DEVICE_STILL_GEN_DIRTY, std::memory_order_release);
     dsyslog("vaapivideo/device: %s still %dx%d %s%s%s", queued ? "queued" : "dropped", w, h,
-            StreamHdrKindName(hdrOutput ? image->hdr.kind : StreamHdrKind::Sdr),
+            StreamHdrKindName(hdrOutput ? image->hdrInfo.kind : StreamHdrKind::Sdr),
             image != nullptr ? "" : " (caption only)", queued ? "" : " -- retried on the next tick");
     return queued;
 }
@@ -1871,8 +1869,10 @@ auto cVaapiDevice::GetOsdSize(int &Width, int &Height, double &PixelAspect) -> v
         double pixelAspect = 1.0;
         for (bool coherent = false; !coherent;) {
             display->GetOutputGeometry(outputWidth, outputHeight);
-            const AspectRatio par = display->GetOutputPixelAspect();
-            pixelAspect = par.den > 0 ? static_cast<double>(par.num) / static_cast<double>(par.den) : 1.0;
+            const AspectRatio outputPixelAspect = display->GetOutputPixelAspect();
+            pixelAspect = outputPixelAspect.den > 0
+                              ? static_cast<double>(outputPixelAspect.num) / static_cast<double>(outputPixelAspect.den)
+                              : 1.0;
             const uint64_t recheck = display->GetModeGen();
             coherent = (recheck == modeGen);
             modeGen = recheck;
@@ -2125,10 +2125,10 @@ constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
     }
 
     // 4. Encode. SizeX/SizeY <= 0 means what the viewer sees: an anamorphic 720x576 scanout widened to square pixels.
-    const AspectRatio grabPar = display->GetOutputPixelAspect();
+    const AspectRatio pixelAspect = display->GetOutputPixelAspect();
     const int squareWidth =
-        (grabPar.den > 0 && grabPar.num != grabPar.den)
-            ? static_cast<int>((static_cast<int64_t>(rgb24->width) * grabPar.num) / grabPar.den) & ~1
+        (pixelAspect.den > 0 && pixelAspect.num != pixelAspect.den)
+            ? static_cast<int>((static_cast<int64_t>(rgb24->width) * pixelAspect.num) / pixelAspect.den) & ~1
             : rgb24->width;
     const int outputWidth = (SizeX > 0) ? SizeX : std::max(squareWidth, 2);
     const int outputHeight = (SizeY > 0) ? SizeY : rgb24->height;
@@ -2459,8 +2459,8 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
     // Id is a substream id only when VDR parsed a DVD substream header; on TS it is the stream id. The header must not
     // reach the decoder; its first byte repeats the id, which checks that ParsePes() found VDR's payload start.
     std::span<const uint8_t> payload{pes.payload, pes.payloadSize};
-    const bool substream = Data[3] == PES_STREAM_ID_PRIVATE && Id != PES_STREAM_ID_PRIVATE;
-    if (substream) {
+    const bool isSubstream = Data[3] == PES_STREAM_ID_PRIVATE && Id != PES_STREAM_ID_PRIVATE;
+    if (isSubstream) {
         if (payload.size() <= PES_DVD_SUBSTREAM_HEADER_BYTES || payload.front() != Id) [[unlikely]] {
             return Length;
         }
@@ -2536,7 +2536,7 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
         }
 
         // Payload first: only AAC-LATM needs the window (DEVICE_AUDIO_DETECT_BYTES).
-        const AVCodecID dvdCodec = substream ? DvdSubstreamCodec(Id) : AV_CODEC_ID_NONE;
+        const AVCodecID dvdCodec = isSubstream ? DvdSubstreamCodec(Id) : AV_CODEC_ID_NONE;
         AudioDetection detected =
             dvdCodec != AV_CODEC_ID_NONE ? AudioDetection{.codecId = dvdCodec} : ::DetectAudioCodec(payload);
         bool detectedFromWindow = false;
@@ -2750,34 +2750,33 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
 
         // Wait for in-band config: H.264/HEVC need the SPS bit depth/profile for backend selection, MPEG-2
         // progressive_sequence for the deinterlace verdict (WantsDeinterlace()). DVB repeats both every GOP.
-        VideoStreamInfo streamInfo;
-        streamInfo.codecId = detectedCodec;
+        VideoStreamInfo info;
+        info.codecId = detectedCodec;
         if (detectedCodec == AV_CODEC_ID_MPEG2VIDEO || detectedCodec == AV_CODEC_ID_H264 ||
             detectedCodec == AV_CODEC_ID_HEVC) {
-            streamInfo = ::ProbeVideoSps(detectedCodec, {pes.payload, pes.payloadSize});
-            if (!streamInfo.hasSps || (detectedCodec == AV_CODEC_ID_MPEG2VIDEO && !streamInfo.hasInterlaceInfo))
-                [[unlikely]] {
+            info = ::ProbeVideoSps(detectedCodec, {pes.payload, pes.payloadSize});
+            if (!info.hasSps || (detectedCodec == AV_CODEC_ID_MPEG2VIDEO && !info.hasInterlaceInfo)) [[unlikely]] {
                 return Length;
             }
         }
 
-        if (!decoder->OpenCodecWithInfo(streamInfo)) [[unlikely]] {
+        if (!decoder->OpenCodecWithInfo(info)) [[unlikely]] {
             esyslog("vaapivideo/device: failed to open video codec %s", avcodec_get_name(detectedCodec));
             return Length;
         }
 
         videoCodecId.store(detectedCodec, std::memory_order_relaxed);
         // Live only: in a pre-TS PES recording a PES end is no access-unit end.
-        firstAuReleasePending.store(live, std::memory_order_relaxed);
+        firstReleasePending.store(live, std::memory_order_relaxed);
         ResetNoVideoMonitors(); // neither no-video screen may repaint over the decoding video
         if (const int64_t traceMs = startTrace.Fire(TRACE_VIDEO_CODEC); traceMs >= 0) [[unlikely]] {
             // As in the decoder's first-frame line; MPEG-2's sequence header carries no profile.
-            const char *profileName = avcodec_profile_name(detectedCodec, streamInfo.profile);
+            const char *profileName = avcodec_profile_name(detectedCodec, info.profile);
             // The header only ever proves "interlaced": its silence says nothing, the first frame does.
             tsyslog("vaapivideo/device: trace +%lldms opened video codec %s -- profile='%s' bits=%d%s pts=%lld",
                     static_cast<long long>(traceMs), avcodec_get_name(detectedCodec),
-                    profileName != nullptr ? profileName : "unknown", streamInfo.bitDepth == BitDepth::k10 ? 10 : 8,
-                    streamInfo.streamInterlaced ? " interlaced=yes" : "", static_cast<long long>(pes.pts));
+                    profileName != nullptr ? profileName : "unknown", info.bitDepth == BitDepth::k10 ? 10 : 8,
+                    info.streamInterlaced ? " interlaced=yes" : "", static_cast<long long>(pes.pts));
         }
     }
 
@@ -2800,16 +2799,16 @@ auto cVaapiDevice::MakePrimaryDevice(bool On) -> void {
     // picture the next PES (a frame period on DVB, a delivery burst on IPTV). In a TS the PES boundary IS the AU
     // boundary, so a PES shorter than VDR_PES_CHUNK_BYTES ends the picture: release now. A PES with a PTS is already
     // the next picture: disarm only.
-    if (firstAuReleasePending.load(std::memory_order_relaxed)) [[unlikely]] {
-        const bool opensAu = pes.pts != AV_NOPTS_VALUE;
-        const bool firstAuPes = currentCodec == AV_CODEC_ID_NONE; // the PES that opened the codec above
-        if (opensAu && !firstAuPes) {
-            firstAuReleasePending.store(false, std::memory_order_relaxed);
+    if (firstReleasePending.load(std::memory_order_relaxed)) [[unlikely]] {
+        const bool opensAccessUnit = pes.pts != AV_NOPTS_VALUE;
+        const bool opensCodec = currentCodec == AV_CODEC_ID_NONE; // the PES that opened the codec above
+        if (opensAccessUnit && !opensCodec) {
+            firstReleasePending.store(false, std::memory_order_relaxed);
         } else {
             decoder->EnqueueData(pes.payload, pes.payloadSize, pes.pts);
             if (Length < VDR_PES_CHUNK_BYTES) {
-                firstAuReleasePending.store(false, std::memory_order_relaxed);
-                decoder->ReleasePendingAu();
+                firstReleasePending.store(false, std::memory_order_relaxed);
+                decoder->ReleaseAccessUnit();
             }
             return Length;
         }
@@ -2883,7 +2882,7 @@ auto cVaapiDevice::SetDigitalAudioDevice(bool On) -> void { HandleAudioTrackChan
             ResetNoVideoMonitors();
             DisarmStartTrace(); // the outgoing stream's milestones must not report against a dead epoch
             videoCodecId.store(AV_CODEC_ID_NONE, std::memory_order_relaxed);
-            firstAuReleasePending.store(false, std::memory_order_relaxed);
+            firstReleasePending.store(false, std::memory_order_relaxed);
             // The next session logs its codec once; scrub Clear()s keep this and stay silent.
             prevAudioCodec.store(AV_CODEC_ID_NONE, std::memory_order_relaxed);
             liveMode.store(false, std::memory_order_relaxed);
@@ -3145,7 +3144,7 @@ auto cVaapiDevice::DetachHardware() -> void {
 
     // Playback state, so the next Attach() re-detects from scratch.
     videoCodecId.store(AV_CODEC_ID_NONE, std::memory_order_relaxed);
-    firstAuReleasePending.store(false, std::memory_order_relaxed);
+    firstReleasePending.store(false, std::memory_order_relaxed);
     // No SetPlayMode() clears them on the DETA path, and a stale flag would fire on the next stream.
     ResetNoVideoMonitors();
     ClearStill(); // the next display starts at mode generation 0, which a held still would take for a change
@@ -3283,8 +3282,7 @@ constexpr uint64_t DEVICE_HDMI_IDLE_TIMEOUT_MS = 4000;
 
 /// Closes a stdio stream that was only read, so a close error loses nothing.
 struct CloseFile {
-    /// Close @p file and ignore the result.
-    auto operator()(std::FILE *file) const noexcept -> void { (void)std::fclose(file); }
+    auto operator()(std::FILE *file) const noexcept -> void { (void)std::fclose(file); } ///< Ignores the result
 };
 
 /// Property id of @p name on DRM object @p objectId, or 0 when the object has no such property.
@@ -4014,7 +4012,7 @@ auto cVaapiDevice::SubmitBlackFrame(std::string_view centerText) -> bool {
     return queued;
 }
 
-auto cVaapiDevice::SubmitSoftwareFrame(const AVFrame *swFrame, const HdrStreamInfo &hdr) -> bool {
+auto cVaapiDevice::SubmitSoftwareFrame(const AVFrame *swFrame, const HdrStreamInfo &hdrInfo) -> bool {
     if (!display || !vaapiContext.hwDeviceRef || swFrame == nullptr) [[unlikely]] {
         return false;
     }
@@ -4035,7 +4033,7 @@ auto cVaapiDevice::SubmitSoftwareFrame(const AVFrame *swFrame, const HdrStreamIn
     frame->synthetic = true; // not the stream's first picture: the display keeps its start trace armed
     // This bypasses the decoder's staging, and a connector left in another HDR state would misread the samples. Applied
     // atomically with this frame.
-    display->SetHdrOutputState(hdr);
+    display->SetHdrOutputState(hdrInfo);
     return display->SubmitFrame(std::move(frame), 100);
 }
 

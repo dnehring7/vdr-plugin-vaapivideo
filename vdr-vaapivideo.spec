@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+# Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 #
 # RPM spec for vdr-vaapivideo
 # Build directly from tarball: rpmbuild -ta vdr-vaapivideo-<version>.tar.gz
@@ -57,7 +57,7 @@ nm -D --defined-only %{buildroot}%{vdr_libdir}/libvdr-%{pname}.so.%{vdr_apiversi
 
 %files -f %{name}.lang
 %license LICENSE
-%doc README.md
+%doc README.md edid420.py
 %{_bindir}/vaapivideo-probe
 %config(noreplace) %{_sysconfdir}/sysconfig/vdr-plugins.d/%{pname}.conf
 %{vdr_libdir}/libvdr-%{pname}.so.%{vdr_apiversion}

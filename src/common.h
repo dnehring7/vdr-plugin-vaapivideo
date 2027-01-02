@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file common.h
  * @brief RAII deleters, version guards, and shared definitions.
@@ -441,7 +441,7 @@ struct FreeAVCodecContext {
 /// Deleter for AVCodecParameters (avcodec_parameters_free)
 struct FreeAVCodecParameters {
     /// Frees the parameters and their extradata.
-    auto operator()(AVCodecParameters *par) const noexcept -> void { avcodec_parameters_free(&par); }
+    auto operator()(AVCodecParameters *codecpar) const noexcept -> void { avcodec_parameters_free(&codecpar); }
 };
 
 /// Deleter for AVCodecParserContext (av_parser_close)

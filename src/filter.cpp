@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file filter.cpp
  * @brief Filter graph construction, frame routing, HDR classification and VPP jobs outside the graphs.
@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -20,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // DRM/KMS
@@ -36,6 +38,7 @@ extern "C" {
 #include <libavfilter/buffersrc.h>
 #include <libavutil/avutil.h>
 #include <libavutil/buffer.h>
+#include <libavutil/common.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
@@ -93,11 +96,11 @@ namespace {
     if (swFormat == AV_PIX_FMT_NONE) [[unlikely]] {
         return false;
     }
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(swFormat);
-    if (!desc || desc->nb_components == 0) [[unlikely]] {
+    const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(swFormat);
+    if (!descriptor || descriptor->nb_components == 0) [[unlikely]] {
         return false;
     }
-    return desc->comp[0].depth >= minBits;
+    return descriptor->comp[0].depth >= minBits;
 }
 
 } // namespace
@@ -140,6 +143,16 @@ auto ExtractHdrInfo(const AVFrame *frame) noexcept -> HdrStreamInfo {
         std::memcpy(&info.contentLight, sideData->data, sizeof(info.contentLight));
     }
     return info;
+}
+
+auto FrameFormatOf(const AVFrame *frame) noexcept -> FrameFormat {
+    return {.colorRange = frame->color_range,
+            .height = frame->height,
+            .matrix = frame->colorspace,
+            .pixelFormat = ResolveSwPixelFormat(frame),
+            .sarDen = frame->sample_aspect_ratio.den,
+            .sarNum = frame->sample_aspect_ratio.num,
+            .width = frame->width};
 }
 
 auto ResolveSwPixelFormat(const AVFrame *frame) noexcept -> AVPixelFormat {
@@ -232,6 +245,18 @@ constexpr const char *FILTER_SW_SHARPEN_MILD = "unsharp=3:3:1/4:3:3:0";
 constexpr const char *FILTER_SW_SHARPEN_MEDIUM = "unsharp=5:5:1/2:5:5:0";
 ///@}
 
+/// Parameters of a graph's source besides its frames context.
+struct SourceFormat {
+    AVColorRange colorRange{AVCOL_RANGE_UNSPECIFIED}; ///< Left out of the graph while unspecified
+    AVColorSpace colorspace{AVCOL_SPC_UNSPECIFIED};   ///< Left out of the graph while unspecified
+    AVRational frameRate{.num = 0, .den = 1};         ///< 0/1 = unknown
+    int height{0};                                    ///< Picture height
+    AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};       ///< AV_PIX_FMT_VAAPI for surfaces
+    AVRational sampleAspect{.num = 1, .den = 1};      ///< Sample aspect ratio
+    AVRational timeBase{.num = 1, .den = PTSTICKS};   ///< Of the frames' PTS
+    int width{0};                                     ///< Picture width
+};
+
 /// Best mode in @p supportedMask that ranks no better than @p limitRank (VppDeintMode values), else the cheapest one
 /// advertised: an unadvertised mode makes VAAPI reject the whole graph. Rank 0 or an empty mask returns @p gpuMode.
 [[nodiscard]] auto ClampDeintMode(std::string_view gpuMode, int limitRank, unsigned supportedMask) -> std::string_view {
@@ -256,19 +281,142 @@ constexpr const char *FILTER_SW_SHARPEN_MEDIUM = "unsharp=5:5:1/2:5:5:0";
     return gpuMode;
 }
 
-/// scale_vaapi to full-range 10-bit RGB. iHD picks the input matrix by the primaries alone, and takes untagged ones for
-/// BT.601, so they are set to fit @p matrix.
-[[nodiscard]] auto RgbScaleFilter(AVColorSpace matrix, uint32_t width, uint32_t height, const char *mode)
-    -> std::string {
+/// Create and configure the graph @p description; null, and logged, on failure. @p hwFramesRef is the frames context of
+/// a source with VAAPI frames, else null. @p threadCount is for software filters, 0 = one per CPU core.
+[[nodiscard]] auto CreateFilterGraph(const std::string &description, const AVBufferRef *hwDeviceRef,
+                                     AVBufferRef *hwFramesRef, int threadCount)
+    -> std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> {
+    std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> graph{avfilter_graph_alloc()};
+    if (!graph) [[unlikely]] {
+        esyslog("vaapivideo/filter: avfilter_graph_alloc failed");
+        return nullptr;
+    }
+    graph->nb_threads = threadCount;
+
+    // Segment API, not avfilter_graph_parse_ptr(), which creates and initializes a filter in one call: the source's
+    // frames context and hwupload's device (FFmpeg 8.0+ fails without them) can only be set in between.
+    AVFilterGraphSegment *parsedSegment = nullptr;
+    int ret = avfilter_graph_segment_parse(graph.get(), description.c_str(), 0, &parsedSegment);
+    const std::unique_ptr<AVFilterGraphSegment, FreeAVFilterGraphSegment> segment{parsedSegment};
+    if (ret < 0) [[unlikely]] {
+        esyslog("vaapivideo/filter: failed to parse graph '%s': %s", description.c_str(), AvErr(ret).data());
+        return nullptr;
+    }
+    ret = avfilter_graph_segment_create_filters(segment.get(), 0);
+    if (ret < 0) [[unlikely]] {
+        esyslog("vaapivideo/filter: failed to create the filters of graph '%s': %s", description.c_str(),
+                AvErr(ret).data());
+        return nullptr;
+    }
+
+    // In the order of the description; only the configuration adds filters of its own.
+    const std::span<AVFilterContext *> graphFilters{graph->filters, graph->nb_filters};
+    AVFilterContext *source = graphFilters.front();
+    if (hwFramesRef != nullptr) {
+        AVBufferSrcParameters *sourceParams = av_buffersrc_parameters_alloc();
+        if (sourceParams == nullptr) [[unlikely]] {
+            esyslog("vaapivideo/filter: av_buffersrc_parameters_alloc failed");
+            return nullptr;
+        }
+        sourceParams->hw_frames_ctx = hwFramesRef; // borrowed: the source takes its own reference
+        ret = av_buffersrc_parameters_set(source, sourceParams);
+        av_free(sourceParams);
+        if (ret < 0) [[unlikely]] {
+            esyslog("vaapivideo/filter: av_buffersrc_parameters_set failed: %s", AvErr(ret).data());
+            return nullptr;
+        }
+    }
+    // Only hwupload needs the device; the VAAPI filters take theirs from the input link's hw_frames_ctx, so the extra
+    // refs are harmless.
+    for (AVFilterContext *filter : graphFilters) {
+        filter->hw_device_ctx = av_buffer_ref(hwDeviceRef);
+        if (filter->hw_device_ctx == nullptr) [[unlikely]] {
+            esyslog("vaapivideo/filter: av_buffer_ref(hwDeviceRef) failed for '%s'", filter->name);
+            return nullptr;
+        }
+    }
+
+    // No pads stay open, as the description has the source and the sink.
+    AVFilterInOut *openInputs = nullptr;
+    AVFilterInOut *openOutputs = nullptr;
+    ret = avfilter_graph_segment_apply(segment.get(), 0, &openInputs, &openOutputs);
+    avfilter_inout_free(&openInputs);
+    avfilter_inout_free(&openOutputs);
+    if (ret < 0) [[unlikely]] {
+        esyslog("vaapivideo/filter: failed to init graph '%s': %s", description.c_str(), AvErr(ret).data());
+        return nullptr;
+    }
+
+    ret = avfilter_graph_config(graph.get(), nullptr);
+    if (ret < 0) [[unlikely]] {
+        esyslog("vaapivideo/filter: failed to configure graph '%s': %s", description.c_str(), AvErr(ret).data());
+        return nullptr;
+    }
+    return graph;
+}
+
+/// The graph "buffer,<filters>,buffersink" as text. pix_fmt as a number, as HW format names differ across FFmpeg
+/// versions. colorspace/range only when tagged: without them, the first tagged frame makes buffersrc warn about
+/// "changing video frame properties on the fly", and scale_vaapi gets no input matrix.
+[[nodiscard]] auto DescribeGraph(const SourceFormat &source, std::span<const std::string> filters) -> std::string {
+    std::string description = std::format(
+        "buffer=video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}:frame_rate={}/{}", source.width,
+        source.height, static_cast<int>(source.pixelFormat), source.timeBase.num, source.timeBase.den,
+        source.sampleAspect.num, source.sampleAspect.den, source.frameRate.num, source.frameRate.den);
+    if (source.colorspace != AVCOL_SPC_UNSPECIFIED) {
+        description += std::format(":colorspace={}", static_cast<int>(source.colorspace));
+    }
+    if (source.colorRange != AVCOL_RANGE_UNSPECIFIED) {
+        description += std::format(":range={}", static_cast<int>(source.colorRange));
+    }
+    for (const auto &filter : filters) {
+        description += ',';
+        description += filter;
+    }
+    return description + ",buffersink";
+}
+
+/// The buffersink of a graph from CreateFilterGraph(), its only filter without an output.
+[[nodiscard]] auto FindSink(const AVFilterGraph *graph) -> AVFilterContext * {
+    const std::span<AVFilterContext *> graphFilters{graph->filters, graph->nb_filters};
+    return *std::ranges::find(graphFilters, 0U, &AVFilterContext::nb_outputs);
+}
+
+/// Bytes from the first to the last plane of a @p mapped surface.
+[[nodiscard]] auto MappedBytes(const AVFrame *mapped) -> size_t {
+    const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(mapped->format));
+    std::ptrdiff_t bytes = 0;
+    for (int plane = 0; plane < av_pix_fmt_count_planes(static_cast<AVPixelFormat>(mapped->format)); ++plane) {
+        const int height = plane == 0 ? mapped->height : AV_CEIL_RSHIFT(mapped->height, descriptor->log2_chroma_h);
+        bytes = std::max(bytes, mapped->data[plane] - mapped->data[0] +
+                                    (static_cast<std::ptrdiff_t>(mapped->linesize[plane]) * height));
+    }
+    return static_cast<size_t>(bytes);
+}
+
+/// scale_vaapi for SDR output: full-range RGB for x2rgb10le, else limited-range BT.709. iHD picks the input matrix by
+/// the primaries alone, and takes untagged ones for BT.601, so they are set to fit @p matrix. BT.709 output names its
+/// own, as it would inherit the input's and shift the colors of SD. A @p width and @p height of 0 keep the input's.
+[[nodiscard]] auto SdrScaleFilter(AVColorSpace matrix, uint32_t width, uint32_t height, std::string_view mode,
+                                  std::string_view pixelFormat) -> std::string {
     const char *primaries = "bt470bg";
     if (matrix == AVCOL_SPC_BT709) {
         primaries = "bt709";
-    } else if (matrix == AVCOL_SPC_BT2020_NCL) {
+    } else if (matrix == AVCOL_SPC_BT2020_NCL || matrix == AVCOL_SPC_BT2020_CL) {
         primaries = "bt2020";
     }
-    return std::format("setparams=color_primaries={},scale_vaapi=w={}:h={}:mode={}:format=x2rgb10le"
-                       ":out_color_matrix=gbr:out_range=pc",
-                       primaries, width, height, mode);
+    return std::format("setparams=color_primaries={},scale_vaapi=w={}:h={}:mode={}:format={}{}", primaries, width,
+                       height, mode, pixelFormat,
+                       pixelFormat == "x2rgb10le" ? ":out_color_matrix=gbr:out_range=pc"
+                                                  : ":out_color_matrix=bt709:out_color_primaries=bt709:out_range=tv");
+}
+
+/// AVBuffer callback: unmap the surface. Locks the VA driver mutex in the frame's opaque, as a software filter drops
+/// the picture while it runs unlocked.
+auto UnmapSurface(void *opaque, uint8_t * /*data*/) -> void {
+    const std::unique_ptr<AVFrame, FreeAVFrame> mapped{static_cast<AVFrame *>(opaque)};
+    const cMutexLock vaLock(static_cast<cMutex *>(mapped->opaque));
+    av_frame_unref(mapped.get());
 }
 
 /// VppDeintMode rank of a user selection for ClampDeintMode().
@@ -283,6 +431,20 @@ constexpr const char *FILTER_SW_SHARPEN_MEDIUM = "unsharp=5:5:1/2:5:5:0";
         default: // Auto, and Sw* where HDR or UHD rules out the software block
             return static_cast<int>(VppDeintMode::MotionCompensated);
     }
+}
+
+/// Wait until the GPU has decoded @p frame, without the VA driver mutex; false if it could not decode all of it. A
+/// filter would wait under the mutex, and the display thread, which needs that for every picture, could miss its VSync.
+/// Mesa besides runs all VPP work in one queue, so scaling an undecoded frame would hold up the blend of a PIP window
+/// behind it.
+[[nodiscard]] auto WaitForDecode(const AVFrame *frame) -> bool {
+    VADisplay vaDisplay =
+        static_cast<AVVAAPIDeviceContext *>(HwFramesContextOf(frame->hw_frames_ctx)->device_ctx->hwctx)->display;
+    const VAStatus status = vaSyncSurface(vaDisplay, VaSurfaceOf(frame));
+    if (status != VA_STATUS_SUCCESS) [[unlikely]] {
+        tsyslog("vaapivideo/filter: vaSyncSurface failed: %s", vaErrorStr(status));
+    }
+    return status == VA_STATUS_SUCCESS;
 }
 
 } // namespace
@@ -353,10 +515,10 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // Source DAR divided by the scanout pixel aspect: the shape in raster pixels that looks right on the panel. On an
     // anamorphic timing (720x576 flagged 16:9) a 16:9 source would otherwise letterbox into 720x405, which the TV
     // stretches to full width, 30% too short.
-    const uint64_t parNum = params.outputParNum > 0 ? params.outputParNum : 1;
-    const uint64_t parDen = params.outputParDen > 0 ? params.outputParDen : 1;
-    uint64_t fitNum = static_cast<uint64_t>(croppedWidth) * static_cast<uint64_t>(sarNum) * parDen;
-    uint64_t fitDen = static_cast<uint64_t>(croppedHeight) * static_cast<uint64_t>(sarDen) * parNum;
+    const uint64_t aspectNum = params.outputPixelAspectNum > 0 ? params.outputPixelAspectNum : 1;
+    const uint64_t aspectDen = params.outputPixelAspectDen > 0 ? params.outputPixelAspectDen : 1;
+    uint64_t fitNum = static_cast<uint64_t>(croppedWidth) * static_cast<uint64_t>(sarNum) * aspectDen;
+    uint64_t fitDen = static_cast<uint64_t>(croppedHeight) * static_cast<uint64_t>(sarDen) * aspectNum;
     // 3D: the TV stretches each half to the screen. Side by side from 2.5:1, or top/bottom under 1.5:1, packs
     // full-resolution eyes: fit one eye, half the frame's aspect on the packed axis.
     if (params.stereo3d == DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF && fitNum * 2 >= fitDen * 5) {
@@ -403,19 +565,25 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const char *deepFormat = params.deepRgb ? "x2rgb10le" : "p010le";
     const char *pixelFormat = (params.hdrPassthrough || params.deepOutput) ? deepFormat : "nv12";
     const char *vppScaleMode = (isUhd || params.scale == ScaleMode::HwFast) ? "fast" : "hq";
-    std::string scaleFilter =
-        std::format("scale_vaapi=w={}:h={}:mode={}:format={}", filterWidth, filterHeight, vppScaleMode, pixelFormat);
+    std::string convertFilter;
+    std::string scaleFilter;
     if (params.hdrPassthrough) {
         // The colorimetry is pinned, as scale_vaapi's default for it depends on the driver and can silently downgrade
         // HDR output to BT.709.
         const char *transfer = (params.hdrInfo.kind == StreamHdrKind::Hlg) ? "arib-std-b67" : "smpte2084";
-        scaleFilter += std::format(":out_color_matrix=bt2020nc:out_color_primaries=bt2020:out_color_transfer={}"
-                                   ":out_range=tv",
-                                   transfer);
-    } else if (params.deepRgb) {
-        scaleFilter = RgbScaleFilter(firstFrame->colorspace, filterWidth, filterHeight, vppScaleMode);
+        scaleFilter = std::format("scale_vaapi=w={}:h={}:mode={}:format={}:out_color_matrix=bt2020nc"
+                                  ":out_color_primaries=bt2020:out_color_transfer={}:out_range=tv",
+                                  filterWidth, filterHeight, vppScaleMode, pixelFormat, transfer);
     } else {
-        scaleFilter += ":out_color_matrix=bt709:out_range=tv";
+        // BT.601 is converted to BT.709 in a small pass ahead of one that crops or scales, as iHD rounds the matrix so
+        // coarsely there that it tints the grays. Its conversion to RGB does not.
+        AVColorSpace matrix = firstFrame->colorspace;
+        if ((matrix == AVCOL_SPC_BT470BG || matrix == AVCOL_SPC_SMPTE170M) && (needsResize || wantsCrop) &&
+            !params.deepRgb) {
+            convertFilter = SdrScaleFilter(matrix, 0, 0, vppScaleMode, pixelFormat);
+            matrix = AVCOL_SPC_BT709;
+        }
+        scaleFilter = SdrScaleFilter(matrix, filterWidth, filterHeight, vppScaleMode, pixelFormat);
     }
     // Nothing to scale, crop or convert: behind a node that rendered the picture anew (a deinterlacer, an upload), the
     // scaler would only copy it, 50 times a second for 1080i on a 1080p screen.
@@ -438,14 +606,16 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         params.userDeintMode == DeintMode::SwBwdif || params.userDeintMode == DeintMode::SwW3fdif;
     const bool swDenoiseRequested =
         params.denoise == DenoiseMode::SwMinimal || params.denoise == DenoiseMode::SwEnhanced;
-    // gradfun is 8-bit only, and a reduced FFmpeg build may lack it: an absent filter fails the whole graph.
-    const bool swDebandRequested =
-        params.deband && !IsFrameBitDepthAtLeast(firstFrame, 9) && avfilter_get_by_name("gradfun") != nullptr;
+    // gradfun is 8-bit only, and a reduced FFmpeg build may lack it: an absent filter fails the whole graph. A deeper
+    // source needs no gradfun, but for 8-bit output the dither of swscale, as the VPP just cuts the low bits off.
+    const bool isDeepSource = IsFrameBitDepthAtLeast(firstFrame, 9);
+    const bool gradfunRequested = params.deband && !isDeepSource && avfilter_get_by_name("gradfun") != nullptr;
+    const bool ditherRequested = params.deband && isDeepSource && !params.deepOutput;
     const bool swSharpenRequested = params.sharpen == SharpenMode::SwMild || params.sharpen == SharpenMode::SwMedium;
     const bool swScaleRequested = params.scale == ScaleMode::SwQuality || params.scale == ScaleMode::SwFast;
     const bool useSwPost = !minimalChain && !params.hdrPassthrough && !isUhd &&
-                           ((swDeintRequested && interlaced) || swDenoiseRequested || swDebandRequested ||
-                            swSharpenRequested || swScaleRequested);
+                           ((swDeintRequested && interlaced) || swDenoiseRequested || gradfunRequested ||
+                            ditherRequested || swSharpenRequested || swScaleRequested);
 
     // DVB streams with variable bit rate may omit the frame rate; 50/1 is the DVB-S/T baseline (25i). It is already a
     // field rate, which fieldRateFactor doubles again: harmless for the fps filter, but fpsDeclared keeps it from the
@@ -483,48 +653,44 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const bool insertFpsFilter = !minimalChain && ratesDiffer;
     const int outputFps = insertFpsFilter ? displayFps : naturalOutputFps;
 
-    // Filter chain (comma-joined; useSwPost picks the domain):
-    //   GPU:    [deinterlace_vaapi], or for SW decode [bwdif|yadif] -> format -> [crop] -> hwupload;
-    //           then [denoise_vaapi] -> [crop] -> [scale_vaapi] -> [sharpness_vaapi] -> [fps]
-    //   Hybrid: [hwdownload] -> [bwdif|w3fdif] -> [hqdn3d] -> [gradfun] -> [crop] -> [scale] -> [unsharp]
-    //           -> format=nv12|p010le,hwupload -> [denoise_vaapi] -> [crop] -> [scale_vaapi] -> [sharpness_vaapi]
-    //           -> [fps]
-    // [crop] is the manual zoom. The final surface is always VAAPI, for KMS scanout.
+    // Filter chain (comma-joined; useSwPost picks the domain). "|" is the cut between the software graph, which runs
+    // without the VA driver mutex, and the GPU graph:
+    //   GPU:    [deinterlace_vaapi], or for SW decode [bwdif|yadif] -> format -> [crop] | hwupload;
+    //           then [denoise_vaapi] -> [convert] -> [crop] -> [scale_vaapi] -> [sharpness_vaapi] -> [fps]
+    //   Hybrid: [bwdif|w3fdif] -> [hqdn3d] -> [gradfun] -> [crop] -> [scale] -> [unsharp] -> format=nv12|p010le
+    //           | hwupload -> [denoise_vaapi] -> [convert] -> [crop] -> [scale_vaapi] -> [sharpness_vaapi] -> [fps]
+    // [convert] is the scale_vaapi for BT.601, [crop] the manual zoom. The final surface is always VAAPI, for KMS
+    // scanout.
+    std::vector<std::string> softwareFilters;
     std::vector<std::string> filters;
     // Set below for each software deinterlacer; see HasFrames().
     bool chainHasFrames = insertFpsFilter;
-    const auto appendCropFilter = [&filters, croppedWidth, croppedHeight, cropOffsetX, cropOffsetY]() -> void {
-        filters.push_back(std::format("crop={}:{}:{}:{}", croppedWidth, croppedHeight, cropOffsetX, cropOffsetY));
-    };
+    const std::string cropFilter =
+        std::format("crop={}:{}:{}:{}", croppedWidth, croppedHeight, cropOffsetX, cropOffsetY);
 
     if (useSwPost) {
-        // --- Software post-processing: one hwdownload, one hwupload ---
-        // One hwdownload and one hwupload: the stages deinterlace, denoise, deband, scale, sharpen run in software up
-        // to the last software one, the rest on the GPU. So the scale stays on the GPU unless a software scale is asked
-        // for or a software sharpen behind it pulls it along.
+        // --- Software post-processing: one download, one hwupload ---
+        // The stages deinterlace, denoise, deband, scale, sharpen run in software up to the last software one, the rest
+        // on the GPU. So the scale stays there unless it is a software one or a software sharpen pulls it along.
         const bool scaleInSw = swScaleRequested || swSharpenRequested;
 
-        // -- hwdownload: a SW-decoded frame is already in system memory --
-        if (!isSoftwareDecode) {
-            filters.emplace_back(keepDepth ? "hwdownload,format=p010le" : "hwdownload,format=nv12");
-        }
         // A HW selection forced into software by another choice lands on bwdif.
         if (interlaced) {
-            filters.emplace_back(params.userDeintMode == DeintMode::SwW3fdif ? FILTER_SW_DEINT_W3FDIF
-                                                                             : FILTER_SW_DEINT_BWDIF);
+            softwareFilters.emplace_back(params.userDeintMode == DeintMode::SwW3fdif ? FILTER_SW_DEINT_W3FDIF
+                                                                                     : FILTER_SW_DEINT_BWDIF);
             chainHasFrames = true;
         }
         if (swDenoiseRequested) {
-            filters.emplace_back(params.denoise == DenoiseMode::SwEnhanced ? FILTER_SW_DENOISE_ENHANCED
-                                                                           : FILTER_SW_DENOISE_MINIMAL);
+            softwareFilters.emplace_back(params.denoise == DenoiseMode::SwEnhanced ? FILTER_SW_DENOISE_ENHANCED
+                                                                                   : FILTER_SW_DENOISE_MINIMAL);
         }
-        if (swDebandRequested) {
-            filters.emplace_back(FILTER_SW_DEBAND);
+        if (gradfunRequested) {
+            softwareFilters.emplace_back(FILTER_SW_DEBAND);
         }
         // swscale only for real work: a resize, a crop, or BT.601 to BT.709 / range normalization.
         if (scaleInSw) {
             if (wantsCrop) {
-                appendCropFilter();
+                softwareFilters.push_back(cropFilter);
             }
             const bool swNeedsScale = needsResize || wantsCrop || firstFrame->colorspace != AVCOL_SPC_BT709 ||
                                       firstFrame->color_range == AVCOL_RANGE_JPEG;
@@ -532,7 +698,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
                 // HwFast gets here only when a software sharpen pulled the scale along; honor its "fast".
                 const bool fastScale = params.scale == ScaleMode::SwFast || params.scale == ScaleMode::HwFast;
                 const char *swScaleFlags = fastScale ? "bilinear" : "lanczos+full_chroma_int+accurate_rnd";
-                filters.push_back(
+                softwareFilters.push_back(
                     std::format("scale=w={}:h={}:flags={}:in_color_matrix=auto:out_color_matrix=bt709:out_range=tv",
                                 filterWidth, filterHeight, swScaleFlags));
             }
@@ -540,16 +706,17 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         if (swSharpenRequested) {
             // 10-bit output: unsharp and the swscale ahead of it keep their in-between values.
             if (params.deepOutput) {
-                filters.emplace_back("format=yuv420p10le");
+                softwareFilters.emplace_back("format=yuv420p10le");
             }
-            filters.emplace_back(params.sharpen == SharpenMode::SwMedium ? FILTER_SW_SHARPEN_MEDIUM
-                                                                         : FILTER_SW_SHARPEN_MILD);
+            softwareFilters.emplace_back(params.sharpen == SharpenMode::SwMedium ? FILTER_SW_SHARPEN_MEDIUM
+                                                                                 : FILTER_SW_SHARPEN_MILD);
         }
         // -- hwupload --
         // An 8-bit picture the GPU still scales goes up as NV12, as scale_vaapi widens it. Behind a software scale the
         // upload is the final format, but for RGB.
         const bool uploadP010 = keepDepth || (params.deepOutput && scaleInSw);
-        filters.emplace_back(uploadP010 ? "format=p010le,hwupload" : "format=nv12,hwupload");
+        softwareFilters.emplace_back(uploadP010 ? "format=p010le" : "format=nv12"); // dithers a deeper picture
+        filters.emplace_back("hwupload");
 
         // -- GPU tail --
         // Denoising belongs before the scale. With the scale in software it would need a second round trip, so it is
@@ -558,15 +725,19 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             filters.push_back(std::format("denoise_vaapi=denoise={}", gpuDenoiseLevel));
         }
         if (!scaleInSw) {
+            if (!convertFilter.empty()) {
+                filters.push_back(convertFilter);
+            }
             // On the GPU, crop only sets metadata, which scale_vaapi applies in the same pass.
             if (wantsCrop) {
-                appendCropFilter();
+                filters.push_back(cropFilter);
             }
             if (!scaleIsCopy) {
                 filters.push_back(scaleFilter);
             }
         } else if (params.deepRgb) {
-            filters.push_back(RgbScaleFilter(AVCOL_SPC_BT709, filterWidth, filterHeight, "fast")); // converts only
+            // Only converts to RGB, as swscale has scaled already.
+            filters.push_back(SdrScaleFilter(AVCOL_SPC_BT709, filterWidth, filterHeight, "fast", pixelFormat));
         }
         if (gpuSharpenLevel > 0) {
             filters.push_back(std::format("sharpness_vaapi=sharpness={}", gpuSharpenLevel));
@@ -577,7 +748,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             if (isSoftwareDecode) {
                 // VAAPI cannot deinterlace a frame in system memory. Normal play: bwdif (2x). Trick:
                 // yadif at 1x, only on frames flagged interlaced.
-                filters.emplace_back(frameRateDeint ? "yadif=deint=interlaced" : FILTER_SW_DEINT_BWDIF);
+                softwareFilters.emplace_back(frameRateDeint ? "yadif=deint=interlaced" : FILTER_SW_DEINT_BWDIF);
                 chainHasFrames = true;
             } else if (frameRateDeint && hasHwDeint) {
                 // Trick: bob at frame rate (1x), clamped to an advertised mode, since an unadvertised one fails the
@@ -597,9 +768,9 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         if (isSoftwareDecode) {
             // Crop before the upload, so zoom adds no GPU readback. An 8-bit source goes up as NV12 even for 10-bit
             // output, as scale_vaapi widens it.
-            filters.push_back(std::format("format={}", (params.hdrPassthrough || keepDepth) ? "p010le" : "nv12"));
+            softwareFilters.emplace_back((params.hdrPassthrough || keepDepth) ? "format=p010le" : "format=nv12");
             if (wantsCrop) {
-                appendCropFilter();
+                softwareFilters.push_back(cropFilter);
             }
             filters.emplace_back("hwupload");
         }
@@ -609,9 +780,13 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             filters.push_back(std::format("denoise_vaapi=denoise={}", gpuDenoiseLevel));
         }
 
+        if (!convertFilter.empty()) {
+            filters.push_back(convertFilter);
+        }
+
         // On a VAAPI surface crop only sets AVFrame::crop_*, which scale_vaapi reads as the VPP surface_region.
         if (wantsCrop && !isSoftwareDecode) {
-            appendCropFilter();
+            filters.push_back(cropFilter);
         }
 
         // Alone, the scaler stays even as a copy, so that neither reserve nor scanout holds the decoder's own surfaces.
@@ -639,97 +814,57 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         filters.push_back(std::format("fps={}/1000", displayRefreshMilliHz));
     }
 
-    // From source to sink. pix_fmt as a number, as HW format names differ across FFmpeg versions. Packet PTS is 90 kHz
-    // (the mediaplayer rebases files). colorspace/range only when tagged: without them, the first tagged frame makes
-    // buffersrc warn about "changing video frame properties on the fly", and scale_vaapi gets no input matrix.
-    std::string description =
-        std::format("buffer=video_size={}x{}:pix_fmt={}:time_base=1/{}:pixel_aspect={}/{}:frame_rate={}/{}", srcWidth,
-                    srcHeight, static_cast<int>(srcPixelFormat), PTSTICKS, sarNum, sarDen, fpsNum, fpsDen);
-    if (firstFrame->colorspace != AVCOL_SPC_UNSPECIFIED) {
-        description += std::format(":colorspace={}", static_cast<int>(firstFrame->colorspace));
+    // Packet PTS is 90 kHz (the mediaplayer rebases files).
+    SourceFormat source{.colorRange = firstFrame->color_range,
+                        .colorspace = firstFrame->colorspace,
+                        .frameRate = {.num = fpsNum, .den = fpsDen},
+                        .height = srcHeight,
+                        .pixelFormat = srcPixelFormat,
+                        .sampleAspect = {.num = sarNum, .den = sarDen},
+                        .width = srcWidth};
+    std::string description;
+    std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> newSoftwareGraph;
+    if (!softwareFilters.empty()) {
+        source.pixelFormat = ResolveSwPixelFormat(firstFrame); // of the picture from DownloadFrame()
+        description = DescribeGraph(source, softwareFilters);
+        newSoftwareGraph = CreateFilterGraph(description, params.hwDeviceRef, nullptr, /*threadCount=*/0);
+        if (!newSoftwareGraph) [[unlikely]] {
+            return false;
+        }
+        const AVFilterContext *softwareSink = FindSink(newSoftwareGraph.get());
+        source = {.colorRange = av_buffersink_get_color_range(softwareSink),
+                  .colorspace = av_buffersink_get_colorspace(softwareSink),
+                  .frameRate = av_buffersink_get_frame_rate(softwareSink),
+                  .height = av_buffersink_get_h(softwareSink),
+                  .pixelFormat = static_cast<AVPixelFormat>(av_buffersink_get_format(softwareSink)),
+                  .sampleAspect = av_buffersink_get_sample_aspect_ratio(softwareSink),
+                  .timeBase = av_buffersink_get_time_base(softwareSink),
+                  .width = av_buffersink_get_w(softwareSink)};
+        description += " | ";
     }
-    if (firstFrame->color_range != AVCOL_RANGE_UNSPECIFIED) {
-        description += std::format(":range={}", static_cast<int>(firstFrame->color_range));
-    }
-    for (const auto &filter : filters) {
-        description += ',';
-        description += filter;
-    }
-    description += ",buffersink";
-
-    // Local until configured: every failure path frees it, and IsBuilt() never sees a half-built chain.
-    std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> newGraph{avfilter_graph_alloc()};
+    const std::string gpuDescription = DescribeGraph(source, filters);
+    description += gpuDescription;
+    // Local until configured: every failure path frees it, and IsBuilt() never sees a half-built chain. Only the
+    // conversion to HDR runs in software here; any other graph would just keep a thread per CPU core idle.
+    std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> newGraph =
+        CreateFilterGraph(gpuDescription, params.hwDeviceRef, newSoftwareGraph ? nullptr : firstFrame->hw_frames_ctx,
+                          /*threadCount=*/params.sdrToHdr == StreamHdrKind::Sdr ? 1 : 0);
     if (!newGraph) [[unlikely]] {
-        esyslog("vaapivideo/filter: avfilter_graph_alloc failed");
-        return false;
-    }
-    // No nb_threads/thread_type: by default the SW filters already slice-thread across all cores.
-
-    // Segment API, not avfilter_graph_parse_ptr(), which creates and initializes a filter in one call: the source's
-    // frames context and hwupload's device (FFmpeg 8.0+ fails without them) can only be set in between.
-    AVFilterGraphSegment *parsedSegment = nullptr;
-    int ret = avfilter_graph_segment_parse(newGraph.get(), description.c_str(), 0, &parsedSegment);
-    const std::unique_ptr<AVFilterGraphSegment, FreeAVFilterGraphSegment> segment{parsedSegment};
-    if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to parse graph '%s': %s", description.c_str(), AvErr(ret).data());
-        return false;
-    }
-    ret = avfilter_graph_segment_create_filters(segment.get(), 0);
-    if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to create the filters of graph '%s': %s", description.c_str(),
-                AvErr(ret).data());
-        return false;
-    }
-
-    // In the order of the description; only the configuration adds filters of its own.
-    const std::span<AVFilterContext *> graphFilters{newGraph->filters, newGraph->nb_filters};
-    AVFilterContext *source = graphFilters.front();
-    AVFilterContext *sink = graphFilters.back();
-    if (!isSoftwareDecode) {
-        AVBufferSrcParameters *sourceParams = av_buffersrc_parameters_alloc();
-        if (sourceParams == nullptr) [[unlikely]] {
-            esyslog("vaapivideo/filter: av_buffersrc_parameters_alloc failed");
-            return false;
-        }
-        sourceParams->hw_frames_ctx = firstFrame->hw_frames_ctx; // borrowed: the source takes its own reference
-        ret = av_buffersrc_parameters_set(source, sourceParams);
-        av_free(sourceParams);
-        if (ret < 0) [[unlikely]] {
-            esyslog("vaapivideo/filter: av_buffersrc_parameters_set failed: %s", AvErr(ret).data());
-            return false;
-        }
-    }
-    // Only hwupload needs the device; the VAAPI filters take theirs from the input link's hw_frames_ctx, so the extra
-    // refs are harmless.
-    for (AVFilterContext *filter : graphFilters) {
-        filter->hw_device_ctx = av_buffer_ref(params.hwDeviceRef);
-        if (filter->hw_device_ctx == nullptr) [[unlikely]] {
-            esyslog("vaapivideo/filter: av_buffer_ref(hwDeviceRef) failed for '%s'", filter->name);
-            return false;
-        }
-    }
-
-    // No pads stay open, as the description has the source and the sink.
-    AVFilterInOut *openInputs = nullptr;
-    AVFilterInOut *openOutputs = nullptr;
-    ret = avfilter_graph_segment_apply(segment.get(), 0, &openInputs, &openOutputs);
-    avfilter_inout_free(&openInputs);
-    avfilter_inout_free(&openOutputs);
-    if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to init graph '%s': %s", description.c_str(), AvErr(ret).data());
-        return false;
-    }
-
-    ret = avfilter_graph_config(newGraph.get(), nullptr);
-    if (ret < 0) [[unlikely]] {
-        esyslog("vaapivideo/filter: failed to configure graph '%s': %s", description.c_str(), AvErr(ret).data());
         return false;
     }
 
     // Committed only once the graph is configured: the reverse-trick flush decides on hasFrames, which must not
     // describe a failed chain.
-    bufferSrcCtx = source;
-    bufferSinkCtx = sink;
+    bufferSrcCtx = newGraph->filters[0];
+    bufferSinkCtx = FindSink(newGraph.get());
+    if (newSoftwareGraph) {
+        softwareSrcCtx = newSoftwareGraph->filters[0];
+        softwareSinkCtx = FindSink(newSoftwareGraph.get());
+        softwareGraph = std::move(newSoftwareGraph);
+    }
+    inputFormat = FrameFormatOf(firstFrame);
+    mapsSurfaces = params.mapsSurfaces;
+    vaDriverMutex = params.vaDriverMutex;
     hasFrames = chainHasFrames;
     outputFrameMs = outputFps > 0 ? std::max(1, 1000 / outputFps) : 20; // 50 fps fallback
     // Only a declared frame rate reaches the mode matcher: for an interlaced stream the 50/1 fallback would report 100
@@ -788,6 +923,9 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
 auto cVideoFilterChain::Reset() noexcept -> void {
     bufferSrcCtx = nullptr;
     bufferSinkCtx = nullptr;
+    softwareSrcCtx = nullptr;
+    softwareSinkCtx = nullptr;
+    softwareGraph.reset(); // not part of the token: its pictures are in system memory
     hasFrames = false;
     outputFrameMs = 20;
     naturalRateMilliHz.store(0, std::memory_order_relaxed);
@@ -799,11 +937,71 @@ auto cVideoFilterChain::Reset() noexcept -> void {
 // === FRAME I/O ===
 // ============================================================================
 
+auto cVideoFilterChain::DownloadFrame(const AVFrame *frame) -> std::unique_ptr<AVFrame, FreeAVFrame> {
+    std::unique_ptr<AVFrame, FreeAVFrame> picture{av_frame_alloc()};
+    if (!picture) [[unlikely]] {
+        return nullptr;
+    }
+    const cMutexLock vaLock(vaDriverMutex);
+    if (mapsSurfaces) {
+        std::unique_ptr<AVFrame, FreeAVFrame> mapping{av_frame_alloc()};
+        const int ret = mapping ? av_hwframe_map(mapping.get(), frame, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT)
+                                : AVERROR(ENOMEM);
+        if (ret >= 0) [[likely]] {
+            AVFrame *mapped = mapping.release(); // UnmapSurface() owns it now
+            mapped->opaque = vaDriverMutex;
+            picture->format = mapped->format;
+            picture->width = mapped->width;
+            picture->height = mapped->height;
+            std::ranges::copy(mapped->data, picture->data);
+            std::ranges::copy(mapped->linesize, picture->linesize);
+            // Read-only, so that no filter works in place on the decoder's reference picture.
+            picture->buf[0] =
+                av_buffer_create(mapped->data[0], MappedBytes(mapped), UnmapSurface, mapped, AV_BUFFER_FLAG_READONLY);
+            if (picture->buf[0] == nullptr) [[unlikely]] {
+                UnmapSurface(mapped, nullptr);
+                return nullptr;
+            }
+        } else {
+            dsyslog("vaapivideo/filter: av_hwframe_map failed: %s -- copying the pictures", AvErr(ret).data());
+            mapsSurfaces = false;
+        }
+    }
+    if (!mapsSurfaces) {
+        if (const int ret = av_hwframe_transfer_data(picture.get(), frame, 0); ret < 0) [[unlikely]] {
+            dsyslog("vaapivideo/filter: av_hwframe_transfer_data failed: %s", AvErr(ret).data());
+            return nullptr;
+        }
+    }
+    // Last, as av_hwframe_transfer_data() overwrites the whole frame.
+    return av_frame_copy_props(picture.get(), frame) < 0 ? nullptr : std::move(picture);
+}
+
 auto cVideoFilterChain::ReceiveFrame(AVFrame *out) noexcept -> int {
     if (!graph || !bufferSinkCtx) [[unlikely]] {
         return AVERROR(EINVAL);
     }
-    const int ret = av_buffersink_get_frame(bufferSinkCtx, out);
+    int ret = 0;
+    while (true) {
+        {
+            const cMutexLock vaLock(vaDriverMutex);
+            ret = av_buffersink_get_frame(bufferSinkCtx, out);
+        }
+        if (ret != AVERROR(EAGAIN) || !softwareGraph) {
+            break;
+        }
+        // Without the mutex, as the software filters run in this call, for one picture.
+        ret = av_buffersink_get_frame(softwareSinkCtx, out);
+        if (ret < 0 && ret != AVERROR_EOF) {
+            break;
+        }
+        // This only queues, so it needs no mutex either: hwupload runs in the next round. nullptr passes the EOS on.
+        ret = av_buffersrc_add_frame_flags(bufferSrcCtx, ret == AVERROR_EOF ? nullptr : out, 0);
+        if (ret < 0) [[unlikely]] {
+            av_frame_unref(out); // a refused picture is still ours
+            break;
+        }
+    }
     if (ret < 0) {
         return ret;
     }
@@ -821,14 +1019,27 @@ auto cVideoFilterChain::ReceiveFrame(AVFrame *out) noexcept -> int {
     return ret;
 }
 
-auto cVideoFilterChain::SendFrame(AVFrame *frame) noexcept -> int {
+auto cVideoFilterChain::SendFrame(AVFrame *frame) -> int {
     if (!graph || !bufferSrcCtx) [[unlikely]] {
         return AVERROR(EINVAL);
     }
-    // KEEP_REF: the caller keeps its frame. EOS (nullptr) passes 0, as buffersrc hands the flags to
-    // av_buffersrc_close().
-    const int flags = (frame != nullptr) ? AV_BUFFERSRC_FLAG_KEEP_REF : 0;
-    return av_buffersrc_add_frame_flags(bufferSrcCtx, frame, flags);
+    // Both graphs only queue, so this needs no mutex: their filters run in ReceiveFrame().
+    AVFilterContext *src = softwareGraph ? softwareSrcCtx : bufferSrcCtx;
+    if (frame == nullptr) {
+        return av_buffersrc_add_frame_flags(src, nullptr, 0); // EOS: buffersrc hands the flags to av_buffersrc_close()
+    }
+    if (frame->format == AV_PIX_FMT_VAAPI) {
+        const bool intact = WaitForDecode(frame);
+        if (softwareGraph) {
+            // The driver does not hand out a picture damaged in transmission. Leave it out and keep the graph.
+            if (!intact) [[unlikely]] {
+                return 0;
+            }
+            const auto picture = DownloadFrame(frame);
+            return picture ? av_buffersrc_add_frame_flags(src, picture.get(), 0) : AVERROR_EXTERNAL;
+        }
+    }
+    return av_buffersrc_add_frame_flags(src, frame, AV_BUFFERSRC_FLAG_KEEP_REF); // the caller keeps its frame
 }
 
 // ============================================================================
@@ -872,7 +1083,7 @@ auto UploadFrame(AVBufferRef *hwDeviceRef, const AVFrame *swFrame, std::unique_p
     return av_hwframe_transfer_data(surface.get(), swFrame, 0);
 }
 
-cVppContext::cVppContext(cMutex &driverMutex) : vaDriverMutex(&driverMutex) {}
+cVppContext::cVppContext(cMutex &vaDriverMutexArg) : vaDriverMutex(&vaDriverMutexArg) {}
 
 cVppContext::~cVppContext() noexcept {
     const cMutexLock lock(vaDriverMutex);

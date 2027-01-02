@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file config.h
  * @brief Plugin configuration: resolution parsing and setup.conf load/store.
@@ -47,8 +47,7 @@ struct DisplayConfig {
     uint32_t outputWidth{CONFIG_DISPLAY_WIDTH_DEFAULT};    ///< Output width (px)
     uint32_t refreshHz{CONFIG_DISPLAY_REFRESH_DEFAULT_HZ}; ///< Output refresh rate (Hz)
 
-    /// Width/height ratio; CONFIG_DISPLAY_ASPECT_DEFAULT for a zero height.
-    [[nodiscard]] auto GetAspectRatio() const noexcept -> double;
+    [[nodiscard]] auto GetAspectRatio() const noexcept -> double; ///< Width/height; the default one for a zero height
     [[nodiscard]] auto GetHeight() const noexcept -> uint32_t { return outputHeight; } ///< Height (px)
     [[nodiscard]] auto GetRefreshHz() const noexcept -> uint32_t { return refreshHz; } ///< Refresh rate (Hz)
     [[nodiscard]] auto GetWidth() const noexcept -> uint32_t { return outputWidth; }   ///< Width (px)
@@ -73,9 +72,10 @@ enum class PassthroughMode : uint8_t {
 inline constexpr int CONFIG_PASSTHROUGH_MODE_COUNT = static_cast<int>(PassthroughMode::Off) + 1;
 
 /// Lowercase label for a PassthroughMode. The *ModeName() functions are the one source for log lines (English) and,
-/// through TranslateLabel(), for the setup menu and OSD. Every word is trNOOP()-marked for xgettext except the bare
-/// "auto", which VDR's catalog translates well. "on" and "off" are the plugin's own, as VDR leaves them English in
-/// Italian and Spanish, and its feminine French forms mismatch "Zoom" and "Passthrough".
+/// through TranslateLabel(), for the setup menu and OSD. trNOOP() marks them for xgettext, except filter names, which
+/// need no translation, and "auto", which VDR's catalog translates well. "on" and "off" are the plugin's own, as VDR
+/// leaves them English in Italian and Spanish, and its feminine French forms mismatch "Zoom" and "Passthrough". A
+/// filter says where it runs: "(HW)" on the GPU, "(SW)" on the CPU.
 [[nodiscard]] constexpr auto PassthroughModeName(PassthroughMode mode) noexcept -> const char * {
     switch (mode) {
         case PassthroughMode::Auto:
@@ -121,7 +121,7 @@ inline constexpr int CONFIG_AUDIO_LATENCY_MAX_MS = 200;  ///< Upper bound of the
 // === VIDEO ===
 // ============================================================================
 
-// Four independent post-processing policies. A Sw* value runs its filter inside one hwdownload->[SW filters]->hwupload
+// Four independent post-processing policies. A Sw* value runs its filter inside one download->[SW filters]->hwupload
 // block (filter.cpp); Auto/Off/Hw* keep the frame on the GPU. Every mode of this section is stored by number in
 // setup.conf: do not renumber.
 
@@ -143,21 +143,21 @@ enum class DeintMode : uint8_t {
 /// Derived from the last enumerator.
 inline constexpr int CONFIG_DEINT_MODE_COUNT = static_cast<int>(DeintMode::SwW3fdif) + 1;
 
-/// Label for a DeintMode; see PassthroughModeName().
+/// Lowercase label for a DeintMode; see PassthroughModeName().
 [[nodiscard]] constexpr auto DeintModeName(DeintMode mode) noexcept -> const char * {
     switch (mode) {
         case DeintMode::Auto:
-            return trNOOP("auto (best available)");
+            return "auto";
         case DeintMode::HwMotionAdaptive:
-            return trNOOP("hardware: motion adaptive");
+            return trNOOP("adaptive (HW)");
         case DeintMode::HwWeave:
-            return trNOOP("hardware: weave (fast)");
+            return "weave (HW)";
         case DeintMode::HwBob:
-            return trNOOP("hardware: bob (fastest)");
+            return "bob (HW)";
         case DeintMode::SwBwdif:
-            return trNOOP("software: bwdif (best)");
+            return "bwdif (SW)";
         case DeintMode::SwW3fdif:
-            return trNOOP("software: w3fdif (faster)");
+            return "w3fdif (SW)";
     }
     return "?";
 }
@@ -215,11 +215,11 @@ inline constexpr int CONFIG_DENOISE_LEVEL_DEFAULT = 4; ///< Light: tames ringing
         case DenoiseMode::Off:
             return trNOOP("off");
         case DenoiseMode::SwMinimal:
-            return trNOOP("software: light");
+            return trNOOP("light (SW)");
         case DenoiseMode::SwEnhanced:
-            return trNOOP("software: medium");
+            return trNOOP("medium (SW)");
         case DenoiseMode::Hw:
-            return trNOOP("hardware");
+            return trNOOP("on (HW)");
     }
     return "?";
 }
@@ -237,17 +237,17 @@ enum class ScaleMode : uint8_t {
 /// Derived from the last enumerator.
 inline constexpr int CONFIG_SCALE_MODE_COUNT = static_cast<int>(ScaleMode::SwFast) + 1;
 
-/// Label for a ScaleMode; see PassthroughModeName().
+/// Lowercase label for a ScaleMode; see PassthroughModeName().
 [[nodiscard]] constexpr auto ScaleModeName(ScaleMode mode) noexcept -> const char * {
     switch (mode) {
         case ScaleMode::Auto:
-            return trNOOP("auto (hardware, HQ)");
+            return "auto";
         case ScaleMode::HwFast:
-            return trNOOP("hardware: fast");
+            return trNOOP("fast (HW)");
         case ScaleMode::SwQuality:
-            return trNOOP("software: lanczos (HQ)");
+            return "lanczos (SW)";
         case ScaleMode::SwFast:
-            return trNOOP("software: bilinear (fast)");
+            return "bilinear (SW)";
     }
     return "?";
 }
@@ -278,11 +278,11 @@ inline constexpr int CONFIG_SHARPEN_LEVEL_DEFAULT = 20; ///< Mild: stronger valu
         case SharpenMode::Off:
             return trNOOP("off");
         case SharpenMode::SwMild:
-            return trNOOP("software: light");
+            return trNOOP("light (SW)");
         case SharpenMode::SwMedium:
-            return trNOOP("software: medium");
+            return trNOOP("medium (SW)");
         case SharpenMode::Hw:
-            return trNOOP("hardware");
+            return trNOOP("on (HW)");
     }
     return "?";
 }
@@ -540,15 +540,15 @@ enum class HyperionActivity : uint8_t {
         case HyperionActivity::Inactive:
             return trNOOP("inactive");
         case HyperionActivity::Video:
-            return trNOOP("sending the video");
+            return trNOOP("sending video");
         case HyperionActivity::NoVideo:
-            return trNOOP("no video on screen");
+            return trNOOP("no video");
         case HyperionActivity::Effect:
-            return trNOOP("running the effect");
+            return trNOOP("effect");
         case HyperionActivity::Off:
             return trNOOP("off");
         case HyperionActivity::Test:
-            return trNOOP("showing a test pattern");
+            return trNOOP("test pattern");
         case HyperionActivity::Failing:
             return trNOOP("error");
     }
@@ -583,21 +583,21 @@ enum class QuickAction : uint8_t {
 /// Derived from the last enumerator.
 inline constexpr int CONFIG_QUICK_ACTION_COUNT = static_cast<int>(QuickAction::Pip) + 1;
 
-/// Lowercase label for a QuickAction; see PassthroughModeName().
+/// Label for a QuickAction, as the quick menu calls it; see PassthroughModeName().
 [[nodiscard]] constexpr auto QuickActionName(QuickAction action) noexcept -> const char * {
     switch (action) {
         case QuickAction::Off:
             return trNOOP("off");
         case QuickAction::Zoom:
-            return trNOOP("zoom");
+            return trNOOP("Zoom");
         case QuickAction::Mediaplayer:
-            return trNOOP("mediaplayer");
+            return trNOOP("Mediaplayer");
         case QuickAction::Passthrough:
-            return trNOOP("audio passthrough");
+            return trNOOP("Audio passthrough");
         case QuickAction::Ambient:
-            return trNOOP("ambient light");
+            return trNOOP("Ambient light");
         case QuickAction::Pip:
-            return trNOOP("picture in picture");
+            return trNOOP("Picture in picture");
     }
     return "?"; // unreachable; for -Wreturn-type
 }
@@ -640,9 +640,8 @@ struct VaapiConfig {
 
     // --- Video ---
     // Re-read on every filter-graph rebuild.
-    std::atomic<bool> deband{false}; ///< Software debanding (gradfun)
-    /// 10-bit SDR output; SetDeepColorLink() hands the link depth to the display.
-    std::atomic<DeepColorMode> deepColor{DeepColorMode::Off};
+    std::atomic<bool> deband{false};                             ///< Software debanding (gradfun, dither)
+    std::atomic<DeepColorMode> deepColor{DeepColorMode::Off};    ///< 10-bit SDR output; see SetDeepColorLink()
     std::atomic<DeintMode> deintMode{DeintMode::Auto};           ///< Deinterlacer selection
     std::atomic<int> denoiseLevel{CONFIG_DENOISE_LEVEL_DEFAULT}; ///< Strength for DenoiseMode::Hw
     std::atomic<DenoiseMode> denoiseMode{DenoiseMode::Auto};     ///< Denoise selection
@@ -681,26 +680,20 @@ struct VaapiConfig {
     std::vector<std::string> hyperionEffects; ///< Hyperion's effect names as last read, sorted
     std::atomic<uint32_t> hyperionEffectsGen{0};     ///< Bumped by SetHyperionEffects(), so an open menu redraws
     std::atomic<bool> hyperionEffectsPending{false}; ///< Read the names again, for an effect menu or SVDRP AMBI
-    /// Hyperion server "host[:port]"; empty for CONFIG_HYPERION_SERVER_DEFAULT, as a static initializer must not
-    /// allocate.
-    std::string hyperionServer;
-    /// Bumped when SetHyperionServer() changes the server, so the client reconnects at once.
-    std::atomic<uint32_t> hyperionServerGen{0};
+    std::string hyperionServer; ///< "host[:port]"; empty = the default, as static init must not allocate
+    std::atomic<uint32_t> hyperionServerGen{0}; ///< Bumped by SetHyperionServer(), so the client reconnects at once
     HyperionStatus hyperionStatus;              ///< The client's last report
     std::atomic<uint32_t> hyperionStatusGen{0}; ///< Bumped when SetHyperionStatus() changes it
-    /// HyperionTestCode() (hyperion.h) of the test pattern the client sends instead of anything else; 0 = none.
-    std::atomic<uint32_t> hyperionTest{0};
+    std::atomic<uint32_t> hyperionTest{0}; ///< HyperionTestCode() of the pattern sent instead of the picture; 0 = none
 
     // --- General ---
     std::atomic<bool> clearOnChannelSwitch{false}; ///< Black frame on channel switch instead of the last picture
     std::atomic<QuickAction> quickAction{QuickAction::Off}; ///< Main-menu hook behavior
 
     // --- Outside the setup page ---
-    /// Most recent first; an empty uri is an unused slot. For access see MediaBookmark.
-    std::array<MediaBookmark, CONFIG_BOOKMARK_CAPACITY> bookmarks;
-    DisplayConfig display; ///< Default output mode; written only before threads start
-    /// Diagnostic tracing (`-t / --trace`, SVDRP TRACE), never stored. Hot paths ask IsTraceEnabled().
-    std::atomic<bool> trace{false};
+    std::array<MediaBookmark, CONFIG_BOOKMARK_CAPACITY> bookmarks; ///< Latest first, no uri = free; see MediaBookmark
+    DisplayConfig display;          ///< Default output mode; written only before threads start
+    std::atomic<bool> trace{false}; ///< `--trace` or SVDRP TRACE, never stored; hot paths ask IsTraceEnabled()
 
     // --- Access and setup.conf ---
     [[nodiscard]] auto BuildSummary() const -> std::string;                    ///< One line for the log and SVDRP CONF
@@ -708,8 +701,7 @@ struct VaapiConfig {
     [[nodiscard]] auto GetHyperionEffects() const -> std::vector<std::string>; ///< Locked copy of hyperionEffects
     [[nodiscard]] auto GetHyperionServer() const -> std::string;               ///< Locked copy of hyperionServer
     [[nodiscard]] auto GetHyperionStatus() const -> HyperionStatus;            ///< Locked copy of hyperionStatus
-    /// zoomLevel of cycle stop @p stop; 0 for Off or a stop outside the presets.
-    [[nodiscard]] auto GetZoomLevelOfStop(int stop) const -> int;
+    [[nodiscard]] auto GetZoomLevelOfStop(int stop) const -> int; ///< zoomLevel of cycle stop @p stop; 0 = Off or none
     /// Pick what the ambient light shows; @p effect counts only for AmbientMode::Effect. A change bumps ambientGen.
     auto SetAmbient(AmbientMode mode, std::string_view effect = {}) -> void;
     /// Store the effect names the client read. True, with hyperionEffectsGen bumped, when they changed.

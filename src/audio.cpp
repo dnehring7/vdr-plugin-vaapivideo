@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file audio.cpp
  * @brief ALSA audio sink: IEC61937 compressed passthrough with decoded-PCM fallback.
@@ -151,7 +151,7 @@ cAudioProcessor::~cAudioProcessor() noexcept { Shutdown(); }
         if (alsaDeviceName == alsaDevice) {
             return true;
         }
-        CloseDevice(); // another device: the processing thread stays
+        CloseAlsaDevice(); // another device: the processing thread stays
     }
 
     alsaDeviceName = std::string(alsaDevice);
@@ -159,7 +159,7 @@ cAudioProcessor::~cAudioProcessor() noexcept { Shutdown(); }
     ProbeSinkCaps();
 
     if (!OpenAlsaDevice()) {
-        CloseDevice();
+        CloseAlsaDevice();
         alsaDeviceName.clear();
         return false;
     }
@@ -191,7 +191,7 @@ auto cAudioProcessor::Shutdown() -> void {
         cCondWait::SleepMs(10);
     }
 
-    CloseDevice();
+    CloseAlsaDevice();
 }
 
 // ============================================================================
@@ -539,14 +539,13 @@ auto cAudioProcessor::EnqueueData(const uint8_t *data, size_t size, int64_t pts)
     }
 }
 
-[[nodiscard]] auto cAudioProcessor::EnqueuePacket(const AVPacket *rawPacket) -> bool {
-    if (!rawPacket || !rawPacket->data || rawPacket->size <= 0 || !initialized.load(std::memory_order_relaxed))
-        [[unlikely]] {
+[[nodiscard]] auto cAudioProcessor::EnqueuePacket(const AVPacket *packet) -> bool {
+    if (!packet || !packet->data || packet->size <= 0 || !initialized.load(std::memory_order_relaxed)) [[unlikely]] {
         return false;
     }
 
-    auto packet = std::unique_ptr<AVPacket, FreeAVPacket>{av_packet_clone(rawPacket)};
-    if (!packet) [[unlikely]] {
+    auto clone = std::unique_ptr<AVPacket, FreeAVPacket>{av_packet_clone(packet)};
+    if (!clone) [[unlikely]] {
         esyslog("vaapivideo/audio: failed to clone packet");
         return false;
     }
@@ -565,7 +564,7 @@ auto cAudioProcessor::EnqueueData(const uint8_t *data, size_t size, int64_t pts)
             return false;
         }
 
-        packetQueue.push(std::move(packet));
+        packetQueue.push(std::move(clone));
         publishedQueueSize.store(packetQueue.size(), std::memory_order_relaxed);
         queuedSinceClear.store(true, std::memory_order_relaxed);
     }
@@ -1187,7 +1186,7 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
         return std::nullopt; // never probed, or no IEC958 control (such as ALSA `default` via dmix)
     }
 
-    // No std::format: the noexcept destructor gets here (CloseDevice()), and it can throw bad_alloc.
+    // No std::format: the noexcept destructor gets here (CloseAlsaDevice()), and it can throw bad_alloc.
     std::array<char, 16> ctlName{};
     (void)std::snprintf(ctlName.data(), ctlName.size(), "hw:%d", alsaCardId);
     snd_ctl_t *ctl = nullptr;
@@ -1316,7 +1315,7 @@ auto cAudioProcessor::FillIec958CtlId(snd_ctl_elem_id_t *id) const noexcept -> v
 
 auto cAudioProcessor::ResolveIec958Ctl(snd_ctl_t *ctl, int deviceId) -> void {
     // Published only on success: a transient miss on a re-probe must not disarm a control in use.
-    bool mixer = false;
+    bool isMixer = false;
     unsigned device = 0;
     unsigned index = UINT_MAX;
 
@@ -1334,7 +1333,7 @@ auto cAudioProcessor::ResolveIec958Ctl(snd_ctl_t *ctl, int deviceId) -> void {
         if (const unsigned ordinal = FindDigitalPcmOrdinal(ctl, deviceId);
             ordinal != UINT_MAX && HasCtlElem(ctl, SND_CTL_ELEM_IFACE_MIXER, AUDIO_IEC958_CTL_NAME, 0, ordinal)) {
             index = ordinal;
-            mixer = true;
+            isMixer = true;
         }
     }
 
@@ -1357,7 +1356,7 @@ auto cAudioProcessor::ResolveIec958Ctl(snd_ctl_t *ctl, int deviceId) -> void {
         }
         if (candidates == 1) {
             index = onlyIndex;
-            mixer = onlyMixer;
+            isMixer = onlyMixer;
         }
     }
 
@@ -1373,14 +1372,14 @@ auto cAudioProcessor::ResolveIec958Ctl(snd_ctl_t *ctl, int deviceId) -> void {
     }
 
     const bool unchanged = index == alsaIec958CtlIndex && device == alsaIec958CtlDevice &&
-                           mixer == alsaIec958CtlMixer && matched == alsaIec958CtlMatched;
+                           isMixer == alsaIec958CtlMixer && matched == alsaIec958CtlMatched;
     alsaIec958CtlDevice = device;
     alsaIec958CtlIndex = index;
     alsaIec958CtlMatched = matched;
-    alsaIec958CtlMixer = mixer;
+    alsaIec958CtlMixer = isMixer;
     if (!unchanged) { // re-probes of an ELD-less sink get here repeatedly
         dsyslog("vaapivideo/audio: found the IEC958 control on 'hw:%d' -- iface=%s device=%u index=%u%s", alsaCardId,
-                mixer ? "MIXER" : "PCM", device, index, matched ? "" : ", the card's only one");
+                isMixer ? "MIXER" : "PCM", device, index, matched ? "" : ", the card's only one");
     }
 }
 
@@ -1388,18 +1387,7 @@ auto cAudioProcessor::ResolveIec958Ctl(snd_ctl_t *ctl, int deviceId) -> void {
 // === OUTPUT DEVICE ===
 // ============================================================================
 
-auto cAudioProcessor::CloseAlsaHandle(snd_pcm_t *&handle) const -> void {
-    if (!handle) {
-        return;
-    }
-    (void)snd_pcm_drop(handle);
-    (void)snd_pcm_hw_free(handle);
-    SetIec958NonAudio(false);
-    snd_pcm_close(handle);
-    handle = nullptr;
-}
-
-auto cAudioProcessor::CloseDevice() -> void {
+auto cAudioProcessor::CloseAlsaDevice() -> void {
     // Beside the worker on a device swap (Initialize()): it finds no decoder until the next OpenCodec().
     const cMutexLock lock(mutex.get());
 
@@ -1427,6 +1415,17 @@ auto cAudioProcessor::CloseDevice() -> void {
     pcmChannelCeiling.store(8, std::memory_order_relaxed); // another device may take the full width
     pcmS32Refused = false;
     initialized.store(false, std::memory_order_release);
+}
+
+auto cAudioProcessor::CloseAlsaHandle(snd_pcm_t *&handle) const -> void {
+    if (!handle) {
+        return;
+    }
+    (void)snd_pcm_drop(handle);
+    (void)snd_pcm_hw_free(handle);
+    SetIec958NonAudio(false);
+    snd_pcm_close(handle);
+    handle = nullptr;
 }
 
 [[nodiscard]] auto cAudioProcessor::ConfigureAlsaParams(snd_pcm_t *handle, snd_pcm_format_t format, unsigned channels,
@@ -1738,7 +1737,7 @@ auto cAudioProcessor::ProbeChannelOrder(snd_pcm_t *handle, unsigned channels) ->
     AVChannelLayout swrOrder{};
     av_channel_layout_default(&swrOrder, static_cast<int>(channels));
     uint64_t packed = channels & 0xFU;
-    bool identity = true;
+    bool isIdentity = true;
     for (unsigned slot = 0; slot < channels; ++slot) {
         const AVChannel ch = AlsaToAvChannel(pos.at(slot));
         const int src = (ch != AV_CHAN_NONE) ? av_channel_layout_index_from_channel(&swrOrder, ch) : -1;
@@ -1747,11 +1746,11 @@ auto cAudioProcessor::ProbeChannelOrder(snd_pcm_t *handle, unsigned channels) ->
             return; // unknown position: keep swr's order rather than risk a wrong permutation
         }
         packed |= static_cast<uint64_t>(src & 0xF) << (4U * (slot + 1U));
-        identity = identity && std::cmp_equal(src, slot);
+        isIdentity = isIdentity && std::cmp_equal(src, slot);
     }
     av_channel_layout_uninit(&swrOrder);
 
-    if (identity) {
+    if (isIdentity) {
         return; // typical for raw hw:
     }
     channelReorder.store(packed, std::memory_order_release);
@@ -1890,7 +1889,7 @@ auto cAudioProcessor::CloseDecoder() -> void {
     }
 
     if (flushPending.exchange(false, std::memory_order_acquire)) {
-        FlushDecoderState();
+        FlushDecoder();
     }
 
     const bool flush = packet == nullptr;
@@ -1911,7 +1910,7 @@ auto cAudioProcessor::CloseDecoder() -> void {
         ++decodeErrorCount;
         if (decodeErrorCount >= AUDIO_DECODER_ERROR_LIMIT) {
             dsyslog("vaapivideo/audio: %d consecutive decode failures -- flushing", decodeErrorCount);
-            FlushDecoderState();
+            FlushDecoder();
             // The producer's parser is stuck on a partial frame from a PES discontinuity and keeps producing garbage.
             parserResetPending.store(true, std::memory_order_release);
         }
@@ -2045,7 +2044,7 @@ auto cAudioProcessor::CloseDecoder() -> void {
             return true;
         }
         // The codec is at EOF now, but data can follow without a Clear() (a growing recording).
-        FlushDecoderState();
+        FlushDecoder();
     }
 
     return true;
@@ -2108,7 +2107,7 @@ template <typename T> auto ScaleSamples(std::span<uint8_t> pcm, int volume) noex
     return written && clearGen.load(std::memory_order_acquire) == expectedGen;
 }
 
-auto cAudioProcessor::FlushDecoderState() -> void {
+auto cAudioProcessor::FlushDecoder() -> void {
     avcodec_flush_buffers(codecCtx.get());
     // Its delay line would leak samples from before a seek.
     ResetResampler();
@@ -2255,9 +2254,9 @@ auto cAudioProcessor::DiscardPartialBurst() -> void {
         return; // closed or fresh: a teardown calls this several times in a row
     }
     // Only TrueHD holds units back, the rest emit a burst per unit. Copied, as the reopen frees the parameters.
-    const AVCodecParameters *const par = (*spdifMuxCtx->streams)->codecpar;
-    const AVCodecID codecId = par->codec_id;
-    const int sampleRate = par->sample_rate;
+    const AVCodecParameters *const codecpar = (*spdifMuxCtx->streams)->codecpar;
+    const AVCodecID codecId = codecpar->codec_id;
+    const int sampleRate = codecpar->sample_rate;
     if (codecId == AV_CODEC_ID_TRUEHD && !OpenSpdifMuxer(codecId, sampleRate, 0)) {
         esyslog("vaapivideo/audio: spdif muxer restart failed -- passthrough silent until the next open");
     }
@@ -2414,8 +2413,8 @@ namespace {
 
 [[nodiscard]] auto cAudioProcessor::WritePcmToAlsa(std::span<const uint8_t> data, int64_t startPts, unsigned frames,
                                                    uint32_t expectedGen) -> bool {
-    // Serializes write, clock publish and pcmNextPts advance against CloseDevice() and ResetPlaybackClock(). pcmNextPts
-    // advances here, not at the call sites, so an era change or a failed write leaves it intact.
+    // Serializes write, clock publish and pcmNextPts advance against CloseAlsaDevice() and ResetPlaybackClock().
+    // pcmNextPts advances here, not at the call sites, so an era change or a failed write leaves it intact.
     const cMutexLock lock(mutex.get());
 
     // No old-era bytes into a freshly prepared ring.

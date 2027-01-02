@@ -1,13 +1,13 @@
 # Spanish translations for vdr-vaapivideo.
-# Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+# Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 # This file is distributed under the same license as the vdr-vaapivideo package.
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: vdr-vaapivideo 1.12.0\n"
+"Project-Id-Version: vdr-vaapivideo 1.14.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-26 01:03+0100\n"
-"PO-Revision-Date: 2026-12-24 15:12+0100\n"
+"POT-Creation-Date: 2027-01-02 08:29+0100\n"
+"PO-Revision-Date: 2027-01-02 08:31+0100\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Spanish <vdr@linuxtv.org>\n"
 "Language: es\n"
@@ -28,17 +28,17 @@ msgstr "Servidor Hyperion no válido"
 msgid "Audio"
 msgstr "Audio"
 
-msgid "Audio passthrough"
-msgstr "Passthrough de audio"
+msgid "Passthrough"
+msgstr "Passthrough"
 
 msgid "PCM channels"
 msgstr "Canales PCM"
 
-msgid "PCM audio latency (ms)"
-msgstr "Latencia de audio PCM (ms)"
+msgid "PCM latency (ms)"
+msgstr "Latencia PCM (ms)"
 
-msgid "Passthrough audio latency (ms)"
-msgstr "Latencia de audio passthrough (ms)"
+msgid "Passthrough latency (ms)"
+msgstr "Latencia passthrough (ms)"
 
 msgid "Video"
 msgstr "Vídeo"
@@ -49,11 +49,14 @@ msgstr "Desentrelazado"
 msgid "Denoising"
 msgstr "Reducción de ruido"
 
-msgid "Denoising strength"
-msgstr "Intensidad de reducción de ruido"
+msgid "Strength"
+msgstr "Intensidad"
 
 msgid "Debanding"
-msgstr "Eliminación del banding"
+msgstr "Debanding"
+
+msgid "on (SW)"
+msgstr "activado (SW)"
 
 msgid "Scaling"
 msgstr "Escalado"
@@ -61,11 +64,8 @@ msgstr "Escalado"
 msgid "Sharpening"
 msgstr "Nitidez"
 
-msgid "Sharpening strength"
-msgstr "Intensidad de nitidez"
-
-msgid "HDR passthrough"
-msgstr "Passthrough HDR"
+msgid "HDR"
+msgstr "HDR"
 
 msgid "10-bit output"
 msgstr "Salida de 10 bits"
@@ -74,44 +74,44 @@ msgid "Display mode"
 msgstr "Modo de pantalla"
 
 msgid "Match refresh rate"
-msgstr "Ajustar frecuencia de refresco"
+msgstr "Ajustar frecuencia"
 
 msgid "Match resolution"
 msgstr "Ajustar resolución"
 
-msgid "Minimum resolution"
-msgstr "Resolución mínima"
+msgid "Min. resolution"
+msgstr "Resolución mín."
 
-msgid "Maximum refresh rate"
-msgstr "Frecuencia de refresco máxima"
+msgid "Max. refresh rate"
+msgstr "Frecuencia máx."
 
 msgid "Switch for live TV"
-msgstr "Cambiar modo (TV en directo)"
+msgstr "Cambiar (TV en directo)"
 
 msgid "Switch for recordings"
-msgstr "Cambiar modo (grabaciones)"
+msgstr "Cambiar (grabaciones)"
 
 msgid "Switch for mediaplayer"
-msgstr "Cambiar modo (reproductor multimedia)"
+msgstr "Cambiar (reproductor)"
 
-msgid "Zoom (in 0.1% steps)"
-msgstr "Zoom (en pasos de 0,1 %)"
+msgid "Zoom"
+msgstr "Zoom"
 
 #, c-format
-msgid "Zoom level %d"
-msgstr "Nivel de zoom %d"
+msgid "Level %d (‰)"
+msgstr "Nivel %d (‰)"
 
 msgid "Picture in picture"
 msgstr "Imagen en imagen"
 
-msgid "Size (% of the screen)"
-msgstr "Tamaño (% de la pantalla)"
+msgid "Size (%)"
+msgstr "Tamaño (%)"
 
 msgid "Position"
 msgstr "Posición"
 
-msgid "Margin (% of the screen)"
-msgstr "Margen (% de la pantalla)"
+msgid "Margin (%)"
+msgstr "Margen (%)"
 
 msgid "Opacity (%)"
 msgstr "Opacidad (%)"
@@ -122,20 +122,17 @@ msgstr "Luz ambiental"
 msgid "Hyperion"
 msgstr "Hyperion"
 
-msgid "Hyperion server"
-msgstr "Servidor Hyperion"
+msgid "Server"
+msgstr "Servidor"
 
 msgid "General"
 msgstr "General"
 
-msgid "Clear display on channel switch"
-msgstr "Pantalla negra al cambiar de canal"
+msgid "Black on channel switch"
+msgstr "Negro al cambiar de canal"
 
 msgid "Quick action"
 msgstr "Acción rápida"
-
-msgid "Off"
-msgstr "Desactivado"
 
 msgid "off"
 msgstr "desactivado"
@@ -164,6 +161,9 @@ msgstr "LED adelantados a la pantalla: aumente el retardo de suavizado de Hyperi
 msgid "Up/Down: pattern, Left/Right: step, OK/Back: end"
 msgstr "Arriba/Abajo: patrón, Izquierda/Derecha: paso, OK/Volver: salir"
 
+msgid "Off"
+msgstr "Desactivado"
+
 msgid "Test pattern"
 msgstr "Patrón de prueba"
 
@@ -191,8 +191,68 @@ msgstr "Reproductor multimedia"
 msgid "Hyperion is switched off"
 msgstr "Hyperion está desactivado"
 
-msgid "Zoom"
-msgstr "Zoom"
+msgid "on"
+msgstr "activado"
+
+msgid "stereo"
+msgstr "estéreo"
+
+msgid "multichannel"
+msgstr "multicanal"
+
+msgid "adaptive (HW)"
+msgstr "adaptativo (HW)"
+
+msgid "light (SW)"
+msgstr "ligero (SW)"
+
+msgid "medium (SW)"
+msgstr "medio (SW)"
+
+msgid "on (HW)"
+msgstr "activado (HW)"
+
+msgid "fast (HW)"
+msgstr "rápido (HW)"
+
+msgid "unlimited"
+msgstr "sin límite"
+
+msgid "top left"
+msgstr "arriba a la izquierda"
+
+msgid "top right"
+msgstr "arriba a la derecha"
+
+msgid "bottom right"
+msgstr "abajo a la derecha"
+
+msgid "bottom left"
+msgstr "abajo a la izquierda"
+
+msgid "inactive"
+msgstr "inactivo"
+
+msgid "sending video"
+msgstr "enviando vídeo"
+
+msgid "no video"
+msgstr "sin vídeo"
+
+msgid "effect"
+msgstr "efecto"
+
+msgid "test pattern"
+msgstr "patrón de prueba"
+
+msgid "error"
+msgstr "error"
+
+msgid "Audio passthrough"
+msgstr "Passthrough de audio"
+
+msgid "Hardware-accelerated video playback with VAAPI"
+msgstr "Reproducción de vídeo acelerada por hardware con VAAPI"
 
 msgid "VDR with vaapivideo is getting ready..."
 msgstr "VDR con vaapivideo se está iniciando..."
@@ -247,9 +307,6 @@ msgstr "Marcadores"
 msgid "File not found"
 msgstr "Fichero no encontrado"
 
-msgid "Button$Bookmarks"
-msgstr "Marcadores"
-
 #, c-format
 msgid "Resume at %s"
 msgstr "Reanudar en %s"
@@ -263,105 +320,6 @@ msgstr "el sintonizador se necesita para otra cosa"
 
 msgid "no picture"
 msgstr "sin imagen"
-
-msgid "Hardware-accelerated video playback with VAAPI"
-msgstr "Reproducción de vídeo acelerada por hardware con VAAPI"
-
-msgid "on"
-msgstr "activado"
-
-msgid "stereo"
-msgstr "estéreo"
-
-msgid "multichannel"
-msgstr "multicanal"
-
-msgid "auto (best available)"
-msgstr "auto (mejor disponible)"
-
-msgid "hardware: motion adaptive"
-msgstr "hardware: adaptativo al movimiento"
-
-msgid "hardware: weave (fast)"
-msgstr "hardware: weave (rápido)"
-
-msgid "hardware: bob (fastest)"
-msgstr "hardware: bob (el más rápido)"
-
-msgid "software: bwdif (best)"
-msgstr "software: bwdif (mejor calidad)"
-
-msgid "software: w3fdif (faster)"
-msgstr "software: w3fdif (más rápido)"
-
-msgid "software: light"
-msgstr "software: ligero"
-
-msgid "software: medium"
-msgstr "software: medio"
-
-msgid "hardware"
-msgstr "hardware"
-
-msgid "auto (hardware, HQ)"
-msgstr "auto (hardware, HQ)"
-
-msgid "hardware: fast"
-msgstr "hardware: rápido"
-
-msgid "software: lanczos (HQ)"
-msgstr "software: lanczos (HQ)"
-
-msgid "software: bilinear (fast)"
-msgstr "software: bilineal (rápido)"
-
-msgid "unlimited"
-msgstr "sin límite"
-
-msgid "top left"
-msgstr "arriba a la izquierda"
-
-msgid "top right"
-msgstr "arriba a la derecha"
-
-msgid "bottom right"
-msgstr "abajo a la derecha"
-
-msgid "bottom left"
-msgstr "abajo a la izquierda"
-
-msgid "inactive"
-msgstr "inactivo"
-
-msgid "sending the video"
-msgstr "enviando el vídeo"
-
-msgid "no video on screen"
-msgstr "sin vídeo en pantalla"
-
-msgid "running the effect"
-msgstr "efecto en curso"
-
-msgid "showing a test pattern"
-msgstr "mostrando un patrón de prueba"
-
-msgid "error"
-msgstr "error"
-
-msgid "zoom"
-msgstr "zoom"
-
-msgid "mediaplayer"
-msgstr "reproductor multimedia"
-
-msgid "audio passthrough"
-msgstr "passthrough de audio"
-
-msgid "ambient light"
-msgstr "luz ambiental"
-
-msgid "picture in picture"
-msgstr "imagen en imagen"
 
 msgid "No such channel"
 msgstr "El canal no existe"

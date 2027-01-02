@@ -1,13 +1,13 @@
 # Finnish translations for vdr-vaapivideo.
-# Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+# Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 # This file is distributed under the same license as the vdr-vaapivideo package.
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: vdr-vaapivideo 1.12.0\n"
+"Project-Id-Version: vdr-vaapivideo 1.14.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-26 01:03+0100\n"
-"PO-Revision-Date: 2026-12-24 15:12+0100\n"
+"POT-Creation-Date: 2027-01-02 08:29+0100\n"
+"PO-Revision-Date: 2027-01-02 08:31+0100\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Finnish <vdr@linuxtv.org>\n"
 "Language: fi\n"
@@ -28,17 +28,17 @@ msgstr "Virheellinen Hyperion-palvelin"
 msgid "Audio"
 msgstr "Ääni"
 
-msgid "Audio passthrough"
-msgstr "Äänen läpivienti"
+msgid "Passthrough"
+msgstr "Läpivienti"
 
 msgid "PCM channels"
 msgstr "PCM-kanavat"
 
-msgid "PCM audio latency (ms)"
-msgstr "PCM-äänen viive (ms)"
+msgid "PCM latency (ms)"
+msgstr "PCM-viive (ms)"
 
-msgid "Passthrough audio latency (ms)"
-msgstr "Läpivientiäänen viive (ms)"
+msgid "Passthrough latency (ms)"
+msgstr "Läpiviennin viive (ms)"
 
 msgid "Video"
 msgstr "Kuva"
@@ -49,11 +49,14 @@ msgstr "Lomituksen poisto"
 msgid "Denoising"
 msgstr "Kohinanpoisto"
 
-msgid "Denoising strength"
-msgstr "Kohinanpoiston voimakkuus"
+msgid "Strength"
+msgstr "Voimakkuus"
 
 msgid "Debanding"
 msgstr "Raidoituksen poisto"
+
+msgid "on (SW)"
+msgstr "päällä (SW)"
 
 msgid "Scaling"
 msgstr "Skaalaus"
@@ -61,11 +64,8 @@ msgstr "Skaalaus"
 msgid "Sharpening"
 msgstr "Terävöinti"
 
-msgid "Sharpening strength"
-msgstr "Terävöinnin voimakkuus"
-
-msgid "HDR passthrough"
-msgstr "HDR-läpivienti"
+msgid "HDR"
+msgstr "HDR"
 
 msgid "10-bit output"
 msgstr "10-bittinen ulostulo"
@@ -79,39 +79,39 @@ msgstr "Sovita virkistystaajuus"
 msgid "Match resolution"
 msgstr "Sovita resoluutio"
 
-msgid "Minimum resolution"
+msgid "Min. resolution"
 msgstr "Pienin resoluutio"
 
-msgid "Maximum refresh rate"
+msgid "Max. refresh rate"
 msgstr "Suurin virkistystaajuus"
 
 msgid "Switch for live TV"
-msgstr "Tilanvaihto suorissa lähetyksissä"
+msgstr "Vaihto: suorat lähetykset"
 
 msgid "Switch for recordings"
-msgstr "Tilanvaihto tallenteissa"
+msgstr "Vaihto: tallenteet"
 
 msgid "Switch for mediaplayer"
-msgstr "Tilanvaihto mediasoittimessa"
+msgstr "Vaihto: mediasoitin"
 
-msgid "Zoom (in 0.1% steps)"
-msgstr "Zoomaus (0,1 %:n askelin)"
+msgid "Zoom"
+msgstr "Zoomaus"
 
 #, c-format
-msgid "Zoom level %d"
-msgstr "Zoomaustaso %d"
+msgid "Level %d (‰)"
+msgstr "Taso %d (‰)"
 
 msgid "Picture in picture"
 msgstr "Kuva kuvassa"
 
-msgid "Size (% of the screen)"
-msgstr "Koko (% näytöstä)"
+msgid "Size (%)"
+msgstr "Koko (%)"
 
 msgid "Position"
-msgstr "Kohta"
+msgstr "Sijainti"
 
-msgid "Margin (% of the screen)"
-msgstr "Reunus (% näytöstä)"
+msgid "Margin (%)"
+msgstr "Reunus (%)"
 
 msgid "Opacity (%)"
 msgstr "Peittävyys (%)"
@@ -122,20 +122,17 @@ msgstr "Tunnelmavalaistus"
 msgid "Hyperion"
 msgstr "Hyperion"
 
-msgid "Hyperion server"
-msgstr "Hyperion-palvelin"
+msgid "Server"
+msgstr "Palvelin"
 
 msgid "General"
 msgstr "Yleiset"
 
-msgid "Clear display on channel switch"
+msgid "Black on channel switch"
 msgstr "Musta kuva kanavanvaihdossa"
 
 msgid "Quick action"
 msgstr "Pikatoiminto"
-
-msgid "Off"
-msgstr "Pois päältä"
 
 msgid "off"
 msgstr "pois päältä"
@@ -164,6 +161,9 @@ msgstr "LEDit kuvaa edellä: kasvata Hyperionin pehmennyksen viivettä"
 msgid "Up/Down: pattern, Left/Right: step, OK/Back: end"
 msgstr "Ylös/Alas: kuvio, Vasemmalle/Oikealle: askel, OK/Takaisin: lopeta"
 
+msgid "Off"
+msgstr "Pois päältä"
+
 msgid "Test pattern"
 msgstr "Testikuva"
 
@@ -191,8 +191,68 @@ msgstr "Mediasoitin"
 msgid "Hyperion is switched off"
 msgstr "Hyperion on pois päältä"
 
-msgid "Zoom"
-msgstr "Zoomaus"
+msgid "on"
+msgstr "päällä"
+
+msgid "stereo"
+msgstr "stereo"
+
+msgid "multichannel"
+msgstr "monikanava"
+
+msgid "adaptive (HW)"
+msgstr "adaptiivinen (HW)"
+
+msgid "light (SW)"
+msgstr "kevyt (SW)"
+
+msgid "medium (SW)"
+msgstr "keskivahva (SW)"
+
+msgid "on (HW)"
+msgstr "päällä (HW)"
+
+msgid "fast (HW)"
+msgstr "nopea (HW)"
+
+msgid "unlimited"
+msgstr "ei rajoitusta"
+
+msgid "top left"
+msgstr "ylhäällä vasemmalla"
+
+msgid "top right"
+msgstr "ylhäällä oikealla"
+
+msgid "bottom right"
+msgstr "alhaalla oikealla"
+
+msgid "bottom left"
+msgstr "alhaalla vasemmalla"
+
+msgid "inactive"
+msgstr "ei käytössä"
+
+msgid "sending video"
+msgstr "lähettää kuvaa"
+
+msgid "no video"
+msgstr "ei kuvaa"
+
+msgid "effect"
+msgstr "tehoste"
+
+msgid "test pattern"
+msgstr "testikuva"
+
+msgid "error"
+msgstr "virhe"
+
+msgid "Audio passthrough"
+msgstr "Äänen läpivienti"
+
+msgid "Hardware-accelerated video playback with VAAPI"
+msgstr "Laitteistokiihdytetty videontoisto VAAPI:lla"
 
 msgid "VDR with vaapivideo is getting ready..."
 msgstr "VDR ja vaapivideo käynnistyvät..."
@@ -247,9 +307,6 @@ msgstr "Kirjanmerkit"
 msgid "File not found"
 msgstr "Tiedostoa ei löydy"
 
-msgid "Button$Bookmarks"
-msgstr "Kirjanmerkit"
-
 #, c-format
 msgid "Resume at %s"
 msgstr "Jatka kohdasta %s"
@@ -263,105 +320,6 @@ msgstr "viritintä tarvitaan muualla"
 
 msgid "no picture"
 msgstr "ei kuvaa"
-
-msgid "Hardware-accelerated video playback with VAAPI"
-msgstr "Laitteistokiihdytetty videontoisto VAAPI:lla"
-
-msgid "on"
-msgstr "päällä"
-
-msgid "stereo"
-msgstr "stereo"
-
-msgid "multichannel"
-msgstr "monikanava"
-
-msgid "auto (best available)"
-msgstr "auto (paras mahdollinen)"
-
-msgid "hardware: motion adaptive"
-msgstr "laitteisto: liikeadaptiivinen"
-
-msgid "hardware: weave (fast)"
-msgstr "laitteisto: weave (nopea)"
-
-msgid "hardware: bob (fastest)"
-msgstr "laitteisto: bob (nopein)"
-
-msgid "software: bwdif (best)"
-msgstr "ohjelmisto: bwdif (paras laatu)"
-
-msgid "software: w3fdif (faster)"
-msgstr "ohjelmisto: w3fdif (nopeampi)"
-
-msgid "software: light"
-msgstr "ohjelmisto: kevyt"
-
-msgid "software: medium"
-msgstr "ohjelmisto: keskivahva"
-
-msgid "hardware"
-msgstr "laitteisto"
-
-msgid "auto (hardware, HQ)"
-msgstr "auto (laitteisto, HQ)"
-
-msgid "hardware: fast"
-msgstr "laitteisto: nopea"
-
-msgid "software: lanczos (HQ)"
-msgstr "ohjelmisto: lanczos (HQ)"
-
-msgid "software: bilinear (fast)"
-msgstr "ohjelmisto: bilineaarinen (nopea)"
-
-msgid "unlimited"
-msgstr "ei rajoitusta"
-
-msgid "top left"
-msgstr "ylhäällä vasemmalla"
-
-msgid "top right"
-msgstr "ylhäällä oikealla"
-
-msgid "bottom right"
-msgstr "alhaalla oikealla"
-
-msgid "bottom left"
-msgstr "alhaalla vasemmalla"
-
-msgid "inactive"
-msgstr "ei käytössä"
-
-msgid "sending the video"
-msgstr "lähettää kuvaa"
-
-msgid "no video on screen"
-msgstr "ei kuvaa ruudulla"
-
-msgid "running the effect"
-msgstr "tehoste käynnissä"
-
-msgid "showing a test pattern"
-msgstr "näyttää testikuvaa"
-
-msgid "error"
-msgstr "virhe"
-
-msgid "zoom"
-msgstr "zoomaus"
-
-msgid "mediaplayer"
-msgstr "mediasoitin"
-
-msgid "audio passthrough"
-msgstr "äänen läpivienti"
-
-msgid "ambient light"
-msgstr "tunnelmavalaistus"
-
-msgid "picture in picture"
-msgstr "kuva kuvassa"
 
 msgid "No such channel"
 msgstr "Kanavaa ei ole"

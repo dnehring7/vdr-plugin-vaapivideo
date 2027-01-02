@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file vaapivideo-probe.cpp
  * @brief Standalone VAAPI capability prober for vdr-plugin-vaapivideo.
@@ -13,7 +13,7 @@
  * - DRM: GPU, driver caps, connectors and planes. The EDID of each display tells its name and size, HDR formats (Dolby
  *   Vision for information only, as VAAPI cannot decode it), refresh rate ranges, audio formats, latency, pixel
  *   formats, deep color and TMDS limits, from which the link format and depth of every mode follow. Root also gets the
- *   DisplayPort receiver's registers (DPCD) and, from debugfs, the depth the link runs at now.
+ *   DisplayPort receiver's registers (DPCD) and, from debugfs, the format and depth of the link now.
  *
  * Every line of the report is a section heading or a "label  value" row, see PrintRow().
  *
@@ -557,19 +557,11 @@ auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
     PrintYesNo("NV12 surfaces, 8-bit", nv12Status == VA_STATUS_SUCCESS);
     PrintYesNo("P010 surfaces, 10-bit", hasP010);
     PrintYesNo("XRGB2101010 surfaces, 10-bit", hasRgb10);
-    // Each surface is a job's output once, so all of them are the context's render targets.
-    std::vector<VASurfaceID> targets{nv12};
-    if (hasP010) {
-        targets.push_back(p010);
-    }
-    if (hasRgb10) {
-        targets.push_back(rgb10);
-    }
     VAContextID context = VA_INVALID_ID;
     VAStatus status = nv12Status;
     if (status == VA_STATUS_SUCCESS) {
-        status = vaCreateContext(display, config, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, targets.data(),
-                                 static_cast<int>(targets.size()), &context);
+        // One render target, as in the plugin: a driver that refuses a 10-bit one would fail every check below.
+        status = vaCreateContext(display, config, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, &nv12, 1, &context);
     }
     if (status == VA_STATUS_SUCCESS) {
         if (hasP010) {
@@ -1081,9 +1073,9 @@ struct PropEntry {
 
 /// The property called @p name, or nullptr.
 [[nodiscard]] auto FindProp(const std::vector<PropEntry> &props, const char *name) -> const PropEntry * {
-    for (const auto &p : props) {
-        if (p.name == name) {
-            return &p;
+    for (const auto &prop : props) {
+        if (prop.name == name) {
+            return &prop;
         }
     }
     return nullptr;
@@ -1251,6 +1243,26 @@ struct SinkCaps {
     return deepBpc > 10 ? caps.dc36 : caps.dc30;
 }
 
+/// Name of the extended audio format @p code (CTA-861-G table 39), the third byte of a descriptor with format 15.
+[[nodiscard]] auto ExtendedAudioName(unsigned code) -> std::string {
+    switch (code) {
+        case 4:
+        case 5:
+        case 6:
+        case 8:
+        case 10:
+            return "AAC (MPEG-4)";
+        case 11:
+            return "MPEG-H 3D Audio";
+        case 12:
+            return "AC-4";
+        case 13:
+            return "LPCM 3D";
+        default:
+            return std::format("Extended format {}", code);
+    }
+}
+
 /// "59.94" for 59.940 Hz, "50" for 50.000 Hz.
 [[nodiscard]] auto FormatRefreshHz(double hz) -> std::string {
     std::string out = std::format("{:.3f}", hz);
@@ -1286,9 +1298,6 @@ struct SinkCaps {
     });
 }
 
-/// The format code of a Short Video Descriptor: 129..192 are 1..64 with the "native" flag (CTA-861-G sec.7.5.1).
-[[nodiscard]] auto SvdToVic(uint8_t svd) -> uint8_t { return svd >= 129 && svd <= 192 ? svd & 0x7FU : svd; }
-
 /// Parse the fields that the HDMI Forum VSDB (OUI C4-5D-D8) and the Sink Capability Data Block (extended tag 0x79)
 /// share after a prefix of three bytes (HDMI 2.1 sec.10.3.2).
 auto ParseHdmiForumBlock(std::span<const uint8_t> payload, SinkCaps &caps) -> void {
@@ -1311,6 +1320,9 @@ auto ParseHdmiForumBlock(std::span<const uint8_t> payload, SinkCaps &caps) -> vo
         caps.vrrMaxHz = static_cast<uint16_t>(((payload[8] & 0xC0U) << 2U) | payload[9]);
     }
 }
+
+/// The format code of a Short Video Descriptor: 129..192 are 1..64 with the "native" flag (CTA-861-G sec.7.5.1).
+[[nodiscard]] auto SvdToVic(uint8_t svd) -> uint8_t { return svd >= 129 && svd <= 192 ? svd & 0x7FU : svd; }
 
 /// Parse a CTA-861 data block with an extended tag, which is @p payload[0].
 auto ParseCtaExtendedBlock(std::span<const uint8_t> payload, SinkCaps &caps) -> void {
@@ -1512,9 +1524,9 @@ auto ParseEdidBaseBlock(std::span<const uint8_t> base, SinkCaps &caps) -> void {
 }
 
 /// Print, per resolution, the link of each mode once HDR or 10-bit output asks for more than 8 bpc. Mirrors
-/// DisplayCaps::SelectDeepLink() in src/caps.cpp; a mode the sink takes only in 4:2:0 gets it from any driver unasked.
-/// An estimate, as board and adapter can have limits of their own. @p oldPortKhz: see GetOldHdmiLimitKhz(). @p dithers:
-/// the driver dithers to 8 bpc instead of cutting the bits.
+/// DisplayCaps::SelectDeepLink() in src/caps.cpp; any driver sends 4:2:0 unasked where the sink takes nothing else or
+/// 8-bit RGB does not fit. An estimate, as board and adapter can have limits of their own. @p oldPortKhz: see
+/// GetOldHdmiLimitKhz(). @p dithers: the driver dithers to 8 bpc instead of cutting the bits.
 auto PrintLinkDepths(const std::string &name, const drmModeConnector &connector, const SinkCaps &sink,
                      const PropEntry *maxBpc, const PropEntry *colorFormat, uint32_t oldPortKhz, bool dithers) -> void {
     PrintSection(name + ": link depth by mode (estimate)");
@@ -1560,9 +1572,11 @@ auto PrintLinkDepths(const std::string &name, const drmModeConnector &connector,
                                                     .width = mode.hdisplay});
         }
         const uint64_t deepClockKhz = (static_cast<uint64_t>(mode.clock) * deepBpc) / 8U;
-        const bool only420 = IsYuv420Mode(sink.yuv420OnlyVics, mode);
+        const bool takesYuv420 = IsYuv420Mode(sink.yuv420Vics, mode);
+        const bool only420 =
+            IsYuv420Mode(sink.yuv420OnlyVics, mode) || (takesYuv420 && limitKhz != 0 && mode.clock > limitKhz);
         const bool deep = !only420 && takesRgb && (limitKhz == 0 || deepClockKhz <= limitKhz);
-        const bool fits420 = !deep && takes420 && deepClockKhz / 2U <= limitKhz && IsYuv420Mode(sink.yuv420Vics, mode);
+        const bool fits420 = !deep && takes420 && deepClockKhz / 2U <= limitKhz && takesYuv420;
         const bool deep420 = fits420 && (canAsk420 || only420);
         missed420 = missed420 || (fits420 && !deep420);
         auto &rgbRates = deep ? row->deep : row->shallow;
@@ -1603,26 +1617,6 @@ auto PrintLinkDepths(const std::string &name, const drmModeConnector &connector,
     if (oldPortKhz != 0) {
         PrintRow("HDMI port",
                  std::format("8 or 12 bpc, up to {} MHz (Intel display before version 11)", oldPortKhz / 1000U));
-    }
-}
-
-/// Name of the extended audio format @p code (CTA-861-G table 39), the third byte of a descriptor with format 15.
-[[nodiscard]] auto ExtendedAudioName(unsigned code) -> std::string {
-    switch (code) {
-        case 4:
-        case 5:
-        case 6:
-        case 8:
-        case 10:
-            return "AAC (MPEG-4)";
-        case 11:
-            return "MPEG-H 3D Audio";
-        case 12:
-            return "AC-4";
-        case 13:
-            return "LPCM 3D";
-        default:
-            return std::format("Extended format {}", code);
     }
 }
 
@@ -1789,11 +1783,58 @@ auto PrintSinkRefresh(const std::string &name, const SinkCaps &caps) -> void {
     return std::format("{}-{}", typeName != nullptr ? typeName : "Unknown", connector.connector_type_id);
 }
 
+/// The link @p crtc drives now, "unknown" with the cause if the kernel does not tell; @p connectorType: Intel's port
+/// clock is the TMDS rate on HDMI, but the rate per lane on DP.
+[[nodiscard]] auto FormatKernelLink(const KernelLinks &links, const drmModeCrtc &crtc, uint32_t connectorType)
+    -> std::string {
+    if (links.source == nullptr) {
+        return "unknown (this driver does not tell)";
+    }
+    if (links.error != 0) {
+        const char *hint = "";
+        if (links.error == EACCES || links.error == EPERM) {
+            hint = geteuid() != 0 ? ", run as root" : ", locked by Secure Boot";
+        }
+        return std::format("unknown ({}: {}{})", links.source, std::strerror(links.error), hint);
+    }
+    const auto it = std::ranges::find(links.crtcs, crtc.crtc_id, &KernelLink::crtcId);
+    if (it == links.crtcs.end() || it->bpc == 0) {
+        return std::format("unknown (not in {})", links.source);
+    }
+    if (it->pipeBpp == 0) {
+        return it->colorspace.empty() ? std::format("{} bpc", it->bpc)
+                                      : std::format("{} bpc, signal {}", it->bpc, it->colorspace);
+    }
+    const char *const dither = it->dither ? "dithered" : "not dithered";
+    if (it->portClockKhz == 0) {
+        return std::format("{} bpc, {}", it->bpc, dither);
+    }
+    if (connectorType == DRM_MODE_CONNECTOR_DisplayPort || connectorType == DRM_MODE_CONNECTOR_eDP) {
+        // i915 keeps a DP port clock as a tenth of the per-lane link rate: 162000 is 1.62 Gbps.
+        return std::format("{} bpc, {}, {} lanes x {:.2f} Gbps", it->bpc, dither, it->lanes,
+                           it->portClockKhz / 100000.0);
+    }
+    // The report does not name the format, and i915 leaves the connector's "output_format" in debugfs at RGB. But it
+    // sends nothing else than RGB and 4:2:0, which needs half the rate; 3/4 leaves room for rounded clocks.
+    const uint64_t rgbClockKhz = (static_cast<uint64_t>(crtc.mode.clock) * it->bpc) / 8U;
+    const bool isYuv420 = it->portClockKhz < rgbClockKhz * 3U / 4U;
+    return std::format("{} bpc {}, {}, TMDS {:.2f} MHz", it->bpc, isYuv420 ? "YCbCr 4:2:0" : "RGB", dither,
+                       it->portClockKhz / 1000.0);
+}
+
+/// One mode as "WxH{p,i}@Hz" with its pixel clock.
+[[nodiscard]] auto FormatMode(const drmModeModeInfo &mode) -> std::string {
+    return std::format("{}x{}{}@{:.3f} Hz, pixel clock {:.2f} MHz", mode.hdisplay, mode.vdisplay,
+                       (mode.flags & DRM_MODE_FLAG_INTERLACE) != 0 ? "i" : "p", ModeRefreshHz(mode),
+                       mode.clock / 1000.0);
+}
+
 /// The TMDS limit of an HDMI port that has 12 bpc but not 10 (i915 before display version 11), else 0. No property
 /// tells the version, but XVYU2101010 planes came with 11 and P010 planes with 10 (Gemini Lake). The first plane has
 /// them all.
-[[nodiscard]] auto GetOldHdmiLimitKhz(int fd, const drmModeConnector &c, const std::string &driver) -> uint32_t {
-    if (driver != "i915" || c.connector_type != DRM_MODE_CONNECTOR_HDMIA) {
+[[nodiscard]] auto GetOldHdmiLimitKhz(int fd, const drmModeConnector &connector, const std::string &driver)
+    -> uint32_t {
+    if (driver != "i915" || connector.connector_type != DRM_MODE_CONNECTOR_HDMIA) {
         return 0;
     }
     const DrmPlaneListPtr planes{drmModeGetPlaneResources(fd)};
@@ -1829,16 +1870,17 @@ auto PrintSinkRefresh(const std::string &name, const SinkCaps &caps) -> void {
     return displays;
 }
 
-/// Print what the DisplayPort receiver of connector @p c takes and the link it was trained to.
-auto PrintDpReceiver(int fd, const drmModeConnector &c) -> void {
-    if (c.connector_type != DRM_MODE_CONNECTOR_DisplayPort && c.connector_type != DRM_MODE_CONNECTOR_eDP) {
+/// Print what the DisplayPort receiver of @p connector takes and the link it was trained to.
+auto PrintDpReceiver(int fd, const drmModeConnector &connector) -> void {
+    if (connector.connector_type != DRM_MODE_CONNECTOR_DisplayPort &&
+        connector.connector_type != DRM_MODE_CONNECTOR_eDP) {
         return;
     }
-    const auto receiver = ReadDpReceiver(fd, ConnectorName(c));
+    const auto receiver = ReadDpReceiver(fd, ConnectorName(connector));
     if (!receiver) {
         return;
     }
-    PrintSection(ConnectorName(c) + ": link (DisplayPort receiver)");
+    PrintSection(ConnectorName(connector) + ": link (DisplayPort receiver)");
     if (receiver->error != 0) {
         PrintRow("Lanes", std::format("unknown ({}{})", std::strerror(receiver->error),
                                       receiver->error == EACCES || receiver->error == EPERM ? ", run as root" : ""));
@@ -1855,45 +1897,6 @@ auto PrintDpReceiver(int fd, const drmModeConnector &c) -> void {
     PrintRow("Possible link", linkText(receiver->maxLaneCount, receiver->maxLaneGbps));
     PrintRow("Current link", linkText(receiver->laneCount, receiver->laneGbps));
     PrintYesNo("Compression (DSC)", receiver->dsc);
-}
-
-/// The link @p crtcId drives now, "unknown" with the cause if the kernel does not tell; @p connectorType: Intel's port
-/// clock is the TMDS rate on HDMI, but the rate per lane on DP.
-[[nodiscard]] auto FormatKernelLink(const KernelLinks &links, uint32_t crtcId, uint32_t connectorType) -> std::string {
-    if (links.source == nullptr) {
-        return "unknown (this driver does not tell)";
-    }
-    if (links.error != 0) {
-        const char *hint = "";
-        if (links.error == EACCES || links.error == EPERM) {
-            hint = geteuid() != 0 ? ", run as root" : ", locked by Secure Boot";
-        }
-        return std::format("unknown ({}: {}{})", links.source, std::strerror(links.error), hint);
-    }
-    const auto it = std::ranges::find(links.crtcs, crtcId, &KernelLink::crtcId);
-    if (it == links.crtcs.end() || it->bpc == 0) {
-        return std::format("unknown (not in {})", links.source);
-    }
-    std::string text = std::format("{} bpc", it->bpc);
-    if (it->pipeBpp == 0) {
-        return it->colorspace.empty() ? text : std::format("{}, signal {}", text, it->colorspace);
-    }
-    text += it->dither ? ", dithered" : ", not dithered";
-    if (it->portClockKhz == 0) {
-        return text;
-    }
-    if (connectorType == DRM_MODE_CONNECTOR_DisplayPort || connectorType == DRM_MODE_CONNECTOR_eDP) {
-        // i915 keeps a DP port clock as a tenth of the per-lane link rate: 162000 is 1.62 Gbps.
-        return std::format("{}, {} lanes x {:.2f} Gbps", text, it->lanes, it->portClockKhz / 100000.0);
-    }
-    return std::format("{}, TMDS {:.2f} MHz", text, it->portClockKhz / 1000.0);
-}
-
-/// One mode as "WxH{p,i}@Hz" with its pixel clock.
-[[nodiscard]] auto FormatMode(const drmModeModeInfo &mode) -> std::string {
-    return std::format("{}x{}{}@{:.3f} Hz, pixel clock {:.2f} MHz", mode.hdisplay, mode.vdisplay,
-                       (mode.flags & DRM_MODE_FLAG_INTERLACE) != 0 ? "i" : "p", ModeRefreshHz(mode),
-                       mode.clock / 1000.0);
 }
 
 /// The color tables another program left on the CRTC. The plugin removes them, as a console's gamma table cuts 10-bit
@@ -1913,12 +1916,12 @@ auto PrintDpReceiver(int fd, const drmModeConnector &c) -> void {
     return tables.empty() ? "none" : tables;
 }
 
-/// Print the state of connector @p c and what the driver lets a client set on it.
-auto PrintOutput(int fd, const drmModeConnector &c, const std::vector<PropEntry> &props, const KernelLinks &links)
-    -> void {
-    PrintSection(ConnectorName(c) + ": output");
-    const std::span modes{c.modes, static_cast<size_t>(std::max(c.count_modes, 0))};
-    PrintRow("Connector ID", std::to_string(c.connector_id));
+/// Print the state of @p connector and what the driver lets a client set on it.
+auto PrintOutput(int fd, const drmModeConnector &connector, const std::vector<PropEntry> &props,
+                 const KernelLinks &links) -> void {
+    PrintSection(ConnectorName(connector) + ": output");
+    const std::span modes{connector.modes, static_cast<size_t>(std::max(connector.count_modes, 0))};
+    PrintRow("Connector ID", std::to_string(connector.connector_id));
     // Only a flagged mode is preferred: without one, the first is merely the largest.
     for (const auto &mode : modes) {
         if ((mode.type & DRM_MODE_TYPE_PREFERRED) != 0) {
@@ -1926,13 +1929,13 @@ auto PrintOutput(int fd, const drmModeConnector &c, const std::vector<PropEntry>
         }
     }
     // The mode scanned out now is on the CRTC behind the active encoder, as the connector has only the mode list.
-    const DrmEncoderPtr encoder{c.encoder_id != 0 ? drmModeGetEncoder(fd, c.encoder_id) : nullptr};
+    const DrmEncoderPtr encoder{connector.encoder_id != 0 ? drmModeGetEncoder(fd, connector.encoder_id) : nullptr};
     const DrmCrtcPtr crtc{encoder && encoder->crtc_id != 0 ? drmModeGetCrtc(fd, encoder->crtc_id) : nullptr};
     if (crtc && crtc->mode_valid != 0) {
         const auto crtcProps = LoadObjectProps(fd, crtc->crtc_id, DRM_MODE_OBJECT_CRTC);
         const PropEntry *const vrr = FindProp(crtcProps, "VRR_ENABLED");
         PrintRow("Current mode", std::format("{}, CRTC {}", FormatMode(crtc->mode), crtc->crtc_id));
-        PrintRow("Current link", FormatKernelLink(links, crtc->crtc_id, c.connector_type));
+        PrintRow("Current link", FormatKernelLink(links, *crtc, connector.connector_type));
         PrintRow("Color tables", ReadColorTables(fd, crtcProps));
         PrintYesNo("VRR in use", vrr != nullptr && vrr->value != 0);
     } else {
@@ -1942,27 +1945,27 @@ auto PrintOutput(int fd, const drmModeConnector &c, const std::vector<PropEntry>
     const PropEntry *const vrrCapable = FindProp(props, "vrr_capable");
     PrintYesNo("VRR possible", vrrCapable != nullptr && vrrCapable->value != 0);
     PrintYesNo("HDR metadata", FindProp(props, "HDR_OUTPUT_METADATA") != nullptr);
-    if (const PropEntry *const p = FindProp(props, "Colorspace"); p != nullptr) {
+    if (const PropEntry *const prop = FindProp(props, "Colorspace"); prop != nullptr) {
         // The driver takes either BT.2020 value for either pixel format.
-        const bool bt2020 = HasPropValue(p, "BT2020_YCC") || HasPropValue(p, "BT2020_RGB");
-        PrintRow("Color space", std::format("{} (BT.2020: {})", PropValueLabel(*p), YesNo(bt2020)));
+        const bool bt2020 = HasPropValue(prop, "BT2020_YCC") || HasPropValue(prop, "BT2020_RGB");
+        PrintRow("Color space", std::format("{} (BT.2020: {})", PropValueLabel(*prop), YesNo(bt2020)));
     } else {
         PrintRow("Color space", "no property");
     }
     // Only a cap: the link may run below it.
-    if (const PropEntry *const p = FindProp(props, "max bpc"); p != nullptr) {
-        PrintRow("Max bpc", p->range
-                                ? std::format("{} (driver range {}-{})", p->value, p->range->first, p->range->second)
-                                : std::to_string(p->value));
+    if (const PropEntry *const prop = FindProp(props, "max bpc"); prop != nullptr) {
+        PrintRow("Max bpc", prop->range ? std::format("{} (driver range {}-{})", prop->value, prop->range->first,
+                                                      prop->range->second)
+                                        : std::to_string(prop->value));
     } else {
         PrintRow("Max bpc", "no property");
     }
-    if (const PropEntry *const p = FindProp(props, "color format"); p != nullptr) {
+    if (const PropEntry *const prop = FindProp(props, "color format"); prop != nullptr) {
         std::string offered;
-        for (const auto &format : p->enumNames) {
+        for (const auto &format : prop->enumNames) {
             AppendItem(offered, format);
         }
-        PrintRow("Color format", std::format("{} (driver offers {})", PropValueLabel(*p), offered));
+        PrintRow("Color format", std::format("{} (driver offers {})", PropValueLabel(*prop), offered));
     } else {
         PrintRow("Color format", "no property, the driver picks RGB where it can");
     }

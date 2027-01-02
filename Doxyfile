@@ -1,6 +1,6 @@
 # Doxyfile -- VDR VAAPI Video Plugin
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+# Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 
 PROJECT_NAME           = "VDR VAAPI Video Plugin"
 PROJECT_BRIEF          = "Zero-copy VAAPI decode, DRM atomic mode-setting, ALSA IEC61937 passthrough"

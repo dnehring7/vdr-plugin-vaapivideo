@@ -22,6 +22,8 @@ start without it.
 - **Display**: DRM atomic mode-setting with double-buffered page flips, BT.709 SDR and BT.2020
   HDR10/HLG, optional resolution and refresh-rate matching.
 - **OSD**: true-color hardware overlay on its own DRM plane, alpha-blended over the video.
+- **Channels without a picture**: radio shows the channel and its current program; an encrypted
+  channel that cannot be decoded says so instead of staying black.
 - **[Mediaplayer](#mediaplayer)**: video (MP4, MKV, TS, MPG, MXF, WebM, raw H.265, …), music with
   cover art, and pictures (incl. HEIC/HEIF and HDR AVIF/JXL/PNG) with slideshow, from local files,
   http(s)/ftp URLs and m3u/m3u8 playlists; trick play, audio tracks, text and bitmap subtitles,
@@ -228,8 +230,9 @@ For deeper diagnostics, a standalone probe reports
   HDR or 10-bit output asks for it;
 - each DRM plane's formats and CRTCs; the video plane needs P010 for HDR, and P010 or XRGB2101010
   for 10-bit output;
-- as root, the lanes and rate of a DisplayPort link and the current link depth, from the kernel's
-  debugfs (which Secure Boot blocks on AMD).
+- as root, the lanes and rate of a DisplayPort link and the current depth of the link, on Intel's
+  HDMI with its format (RGB or YCbCr 4:2:0), from the kernel's debugfs (which Secure Boot blocks on
+  AMD).
 
 It is built on demand:
 
@@ -291,65 +294,65 @@ Defaults are in **bold**.
 
 **[Audio](#audio-settings)**
 
-- `Audio passthrough`: **auto** / on / off. Forward compressed audio as IEC61937.
+- `Passthrough`: **auto** / on / off. Forward compressed audio as IEC61937.
 - `PCM channels`: **auto** / stereo / multichannel. Channel layout of decoded audio.
-- `PCM audio latency (ms)`: −200 … 200 (**0**). A/V offset with decoded audio.
-- `Passthrough audio latency (ms)`: −200 … 200 (**0**). A/V offset with passthrough.
+- `PCM latency (ms)`: −200 … 200 (**0**). A/V offset with decoded audio.
+- `Passthrough latency (ms)`: −200 … 200 (**0**). A/V offset with passthrough.
 
-**[Video](#post-processing)**
+**[Video](#post-processing)**, where `(HW)` runs on the GPU and `(SW)` on the CPU
 
-- `Deinterlacing`: **auto** / hardware: motion adaptive / weave / bob / software: bwdif / w3fdif.
-- `Denoising`: **auto** / off / software: light / medium / hardware.
-- `Denoising strength`: 1 … 64 (**4**). Listed only while `Denoising` is `hardware`.
-- `Debanding`: **off** / on. Dithers away the steps of 8-bit gradients.
-- `Scaling`: **auto (hardware, HQ)** / hardware: fast / software: lanczos (HQ) / bilinear (fast).
-- `Sharpening`: **auto** / off / software: light / medium / hardware.
-- `Sharpening strength`: 1 … 64 (**20**). Listed only while `Sharpening` is `hardware`.
-- `HDR passthrough`: **auto** / on / off. HDR10 and HLG output, see [HDR](#hdr).
+- `Deinterlacing`: **auto** / adaptive (HW) / weave (HW) / bob (HW) / bwdif (SW) / w3fdif (SW).
+- `Denoising`: **auto** / off / light (SW) / medium (SW) / on (HW).
+  - `Strength`: 1 … 64 (**4**). Listed only while `Denoising` is `on (HW)`.
+- `Debanding`: **off** / on (SW). Dithers away the steps of gradients in 8 bits.
+- `Scaling`: **auto** / fast (HW) / lanczos (SW) / bilinear (SW).
+- `Sharpening`: **auto** / off / light (SW) / medium (SW) / on (HW).
+  - `Strength`: 1 … 64 (**20**). Listed only while `Sharpening` is `on (HW)`.
+- `HDR`: **auto** / on / off. HDR10 and HLG output, see [HDR](#hdr).
 - `10-bit output`: **off** / auto. 10-bit SDR output where the display carries it.
 
 **[Display mode](#display-mode-switching)**
 
 - `Match refresh rate`: **off** / on. Follow the frame rate of the source.
 - `Match resolution`: **off** / on. Follow the coded size of the source.
-- `Minimum resolution`: 576p / **720p** / 1080p / 2160p. Lowest resolution to switch to.
-- `Maximum refresh rate`: 50 / **60** / 100 / 120 Hz / unlimited. Limit for multiples of the source
+- `Min. resolution`: 576p / **720p** / 1080p / 2160p. Lowest resolution to switch to.
+- `Max. refresh rate`: 50 / **60** / 100 / 120 Hz / unlimited. Limit for multiples of the source
   rate.
 - `Switch for live TV`, `Switch for recordings`, `Switch for mediaplayer`: **off** / on. What the
   two matching options apply to.
 
 **[Zoom](#manual-zoom)**
 
-- `Zoom level N`: 0 … 499 (**344 / 125 / 0 / 0 / 0**). Zoom-in factor of level N (1–5) in tenths of
-  a percent (`344` = +34.4%); 0 disables it.
+- `Level N (‰)`: 0 … 499 (**344 / 125 / 0 / 0 / 0**). Zoom-in factor of level N (1–5) in tenths of a
+  percent (`344` = +34.4%); 0 disables it.
 
 **[Picture in picture](#picture-in-picture)**
 
-- `Size (% of the screen)`: 15 … 50 (**25**). Width and height of the window.
+- `Size (%)`: 15 … 50 (**25**). Width and height of the window in percent of the screen.
 - `Position`: top left / **top right** / bottom right / bottom left. Corner in which it opens.
-- `Margin (% of the screen)`: 0 … 10 (**1**). Distance to the edges in percent of the screen's
-  width, the same on all sides.
+- `Margin (%)`: 0 … 10 (**1**). Distance to the edges in percent of the screen's width, the same on
+  all sides.
 - `Opacity (%)`: 10 … 100 (**100**). Below 100 the main picture shines through. Needs a VAAPI driver
   that blends with a global alpha (Intel iHD, Mesa from 26.2); others show the window opaque.
 
 **[Ambient light](#ambient-light)**
 
 - `Hyperion`: **off** / on. Send the video to a Hyperion.ng server.
-- `Hyperion server`: `host[:port]` (**localhost:19400**). IPv6 in brackets; listed only while
-  `Hyperion` is on.
+  - `Server`: `host[:port]` (**localhost:19400**). IPv6 in brackets; listed only while `Hyperion` is
+    on.
+  - `Status`: what the plugin does there, or why it fails.
 
 **General**
 
-- `Clear display on channel switch`: **off** / on. Show black instead of the previous channel's last
-  frame.
-- `Quick action`: **off** / zoom / mediaplayer / audio passthrough / ambient light / picture in
+- `Black on channel switch`: **off** / on. Show black instead of the previous channel's last frame.
+- `Quick action`: **off** / Zoom / Mediaplayer / Audio passthrough / Ambient light / Picture in
   picture. Hide the main-menu entry and let `@vaapivideo` run this action directly, see
   [Manual zoom](#manual-zoom).
 
 ### Audio settings
 
-**`Audio passthrough`** decides which codecs are forwarded as IEC61937; all other audio is decoded
-to PCM. A change applies at once, with a short audio gap while the output reopens.
+**`Passthrough`** decides which codecs are forwarded as IEC61937; all other audio is decoded to PCM.
+A change applies at once, with a short audio gap while the output reopens.
 
 - **auto** (default): those the HDMI sink lists in its ELD, read at startup and, while it is
   unreadable (AVR asleep, TV off), again on the next codec change. Passthrough and multichannel then
@@ -413,31 +416,33 @@ path. Adjust them only if an offset remains after the sync has settled;
 ### Post-processing
 
 By default the GPU deinterlaces and scales on the zero-copy VAAPI VPP path, without denoising,
-debanding or sharpening. The label of each choice says where it runs: `auto`, `off` and `hardware`
-stay on the GPU; `software:` moves the frame to system memory once, runs the software filters there,
-and uploads the result for the GPU to finish. As there is only this one round trip, the pipeline
-order decides what moves along: the deinterlacer of interlaced input (`bwdif` unless `w3fdif` is
-picked) and, with software sharpening, the scaler. Decoding is never affected, and HDR, UHD, trick
-play and still pictures bypass the software block. Slow motion continues the paused stream with its
-filters, as a rebuild would lose the pictures the deinterlacer still holds.
+debanding or sharpening. The label of each choice says where it runs: `auto`, `off` and `(HW)` stay
+on the GPU; `(SW)` moves the frame to system memory once, runs the software filters there, and
+uploads the result for the GPU to finish. As there is only this one round trip, the pipeline order
+decides what moves along: the deinterlacer of interlaced input (`bwdif` unless `w3fdif` is picked)
+and, with software sharpening, the scaler. Decoding is never affected, and HDR, UHD, trick play and
+still pictures bypass the software block. Slow motion continues the paused stream with its filters,
+as a rebuild would lose the pictures the deinterlacer still holds.
 
 - **Deinterlacing**: `auto` picks the best mode the driver offers (motion-compensated where
-  present), `hardware:` a specific VAAPI mode, clamped to what the driver offers. `software: bwdif`
-  is the quality choice where the hardware deinterlacer is weak (notably AMD/Mesa, which leaves
-  visible combing), `software: w3fdif` the lighter one for slower CPUs.
+  present), `adaptive`, `weave` and `bob` a specific VAAPI mode, clamped to what the driver offers;
+  `bob` is the fastest. `bwdif` is the quality choice where the hardware deinterlacer is weak
+  (notably AMD/Mesa, which leaves visible combing), `w3fdif` the lighter one for slower CPUs.
 - **Denoising**: `auto` and `off` leave the picture alone, as denoising removes the grain that hides
-  the steps of 8-bit gradients, and dark scenes then band. For very noisy sources, `hardware` runs
-  the GPU denoiser at `Denoising strength`, `software: light / medium` a `hqdn3d` preset.
-- **Debanding**: `on` smooths and dithers the visible steps that broadcast encoders leave in 8-bit
+  the steps of 8-bit gradients, and dark scenes then band. For very noisy sources, `on (HW)` runs
+  the GPU denoiser at the `Strength` below it, `light` and `medium` a `hqdn3d` preset.
+- **Debanding**: `on (SW)` smooths and dithers the visible steps that encoders leave in 8-bit
   gradients (skies, sunsets, dark fades), which helps on an 8-bit display too. The software filter
   `gradfun` does this before the scaler, which then interpolates the dither instead of enlarging the
-  steps, and only on 8-bit SD and HD sources (also when upscaled to 4K).
-- **Scaling**: `auto (hardware, HQ)` is almost always right; the others are for GPUs whose scaler is
-  suspect. A 4K source always gets the fast GPU scaler, as 4K decoding already loads the GPU.
+  steps, and only on 8-bit SD and HD sources (also when upscaled to 4K). A 10-bit SD or HD source on
+  8-bit output is dithered instead, as the GPU would cut the low bits off and add such steps itself.
+- **Scaling**: `auto`, the GPU scaler in high quality, is almost always right; the others are for
+  GPUs whose scaler is suspect, `lanczos` for quality and `bilinear` for speed. A 4K source always
+  gets the fast GPU scaler, as 4K decoding already loads the GPU.
 - **Sharpening**: `auto` and `off` leave the picture alone, as sharpening puts dark rims around
   edges, lifts compression noise, and at native resolution only loses detail. For a crisper look,
-  `hardware` runs the GPU sharpener at `Sharpening strength`, `software: light / medium` an
-  `unsharp` preset.
+  `on (HW)` runs the GPU sharpener at the `Strength` below it, `light` and `medium` an `unsharp`
+  preset.
 - **10-bit output**: `auto` outputs SDR in 10 bits and allows the link 10 bpc where the video plane,
   the connector and the sink's EDID support it in the current mode. That keeps the in-between levels
   of scaling and debanding, which 8 bits would round back onto the steps of the source; it cannot
@@ -465,15 +470,15 @@ this group are off**: two decide *what* is matched, three *when*, and at least o
 on (except for a file that declares 3D, see [3D](#3d)).
 
 - **Match refresh rate** picks the highest integer multiple of the source frame rate up to
-  `Maximum refresh rate` (the source's own rate is always allowed): 25p → 50 Hz, 24p → 24 or 48 Hz,
+  `Max. refresh rate` (the source's own rate is always allowed): 25p → 50 Hz, 24p → 24 or 48 Hz,
   29.97p → 59.94 Hz. Interlaced sources count with their field rate (1080i25 → 50 Hz). This removes
   frame-rate resampling, such as the judder of 24p at 50 Hz. The rates come from the mode timings,
   so 59.94 and 60.000 differ; without an exact multiple, a tolerance of 0.5% lets 59.94 content
   settle on a 60 Hz-only panel.
 - **Match resolution** picks the smallest mode that covers the stream's coded size, but none below
-  `Minimum resolution`. The TV then does the upscaling, usually better, and the GPU saves memory
-  bandwidth. `Minimum resolution` at the panel's native height pins the resolution and leaves
-  refresh matching free. Interlaced and off-aspect modes and CEA pixel-repetition rasters (1440×576,
+  `Min. resolution`. The TV then does the upscaling, usually better, and the GPU saves memory
+  bandwidth. `Min. resolution` at the panel's native height pins the resolution and leaves refresh
+  matching free. Interlaced and off-aspect modes and CEA pixel-repetition rasters (1440×576,
   2880×576) are left out. Anamorphic SD modes (720×576 flagged 16:9), listed as
   `(anamorphic 64:45)`, are compensated: the picture is fitted for the non-square pixels, the OSD
   stays aligned, and `GRAB` screenshots are widened to square pixels.
@@ -549,7 +554,7 @@ audio passthrough work alike.
 - **Other plugins** start and steer it through `Mediaplayer-Control-v1.0`, see
   [Mediaplayer remote control](#mediaplayer-remote-control).
 - **Remote key**: bind `@vaapivideo Down Ok`, or `@vaapivideo` with **Quick action** set to
-  `mediaplayer`, see [Manual zoom](#manual-zoom).
+  `Mediaplayer`, see [Manual zoom](#manual-zoom).
 
 The file browser starts in `--media-dir`; `..` and `Back` climb above it, `Stop` leaves it. It lists
 folders, video (`.mp4 .mkv .avi .mov .ts .m4v .webm .mpg .mpeg .mxf .h265`), music (`.mp3 .flac .ogg
@@ -631,11 +636,10 @@ mode.
 - **Correct colors**: tagged pictures keep their matrix and range, a wider gamut (Display P3) is
   converted to BT.709, and untagged YUV is read as BT.601 full range, as JPEG and WebP define it.
   Transparency is composited over black; CMYK, 16-bit and grayscale pictures convert too.
-- **HDR**: a PQ or HLG picture (AVIF, JPEG XL, PNG with cICP) goes out as HDR where
-  `HDR passthrough` would allow it for video. Otherwise it is tone mapped: diffuse white (203 nits)
-  stays near white, and highlights are rolled off up to the picture's own measured peak instead of
-  clipping. HDR pictures and the gamut conversion need FFmpeg's `zscale` filter (built with
-  libzimg).
+- **HDR**: a PQ or HLG picture (AVIF, JPEG XL, PNG with cICP) goes out as HDR where the `HDR`
+  setting would allow it for video. Otherwise it is tone mapped: diffuse white (203 nits) stays near
+  white, and highlights are rolled off up to the picture's own measured peak instead of clipping.
+  HDR pictures and the gamut conversion need FFmpeg's `zscale` filter (built with libzimg).
 
 | Key                           | Action                                 |
 |-------------------------------|----------------------------------------|
@@ -698,7 +702,7 @@ dropped to keep real-time speed, without motion interpolation; rates within 0.2%
 
 ## DVD plugin
 
-The [dvd plugin](https://github.com/vdr-projects/vdr-plugin-dvd) 1.0.1 plays through this device:
+The [dvd plugin](https://github.com/vdr-projects/vdr-plugin-dvd) 1.0.2 plays through this device:
 menus and their buttons, still frames, DVD subtitles, and AC-3, DTS, LPCM and MPEG audio. It hands
 the audio over undecoded, so AC-3 and DTS can be passed through like any Dolby track. VDR's own
 decoder draws the subpictures on the OSD, timed against the frame on screen, as the packets being
@@ -731,7 +735,7 @@ together: the filter graph emits 10-bit P010, the video plane scans out BT.2020,
 carries the stream's HDR metadata to the sink. SDR streams stay in BT.709. Every transition is
 atomic, so no stale HDR signaling stays on the link.
 
-**`HDR passthrough`** in the setup menu:
+**`HDR`** in the setup menu:
 
 - **auto** (default): only when stream, GPU and display all support it, including the stream's EOTF
   in the sink's EDID. A connection with 8 bits is no obstacle.
@@ -774,8 +778,13 @@ it defines 4:2:0 for 4K 50/60 Hz only):
 - **HDMI 2.0** has room for 10-bit RGB in every mode but 4K 50/60 Hz, the mode of UHD channels.
   There the plugin sends YCbCr 4:2:0, which halves the color resolution (visible only on colored
   menu text). That needs a display that takes it and a driver with the `color format` property (AMD,
-  kernel 7.3+). Everywhere else, Intel included, 4K 50/60 Hz runs with 8 bits, in HDR too. YCbCr
-  4:2:2 is no way out: `i915` does not offer it, and `amdgpu` refuses it or falls back to 8 bits.
+  kernel 7.3+). Everywhere else 4K 50/60 Hz runs with 8 bits, in HDR too. YCbCr 4:2:2 is no way out:
+  `i915` does not offer it, and `amdgpu` refuses it or falls back to 8 bits.
+- **Intel over HDMI 2.0** has no such property and sends 4:2:0 only where the display takes no RGB.
+  An EDID that lists 4K 50/60 Hz that way, loaded with the kernel option `drm.edid_firmware`, gets
+  these modes to 10 bits. The script `edid420.py` writes it, and its header lists the steps. Then
+  `10-bit output` belongs on `auto`: with `off`, SDR goes out in 4:2:0 with 8 bits, which shows more
+  bands than RGB.
 - **Older Intel GPUs** (up to Comet Lake and Gemini Lake) have no 10 bits on a native HDMI port,
   only 8 or 12, so there the plugin asks for 12. That takes 1.5 times the 8-bit clock: 223 MHz in
   1080p 50/60 Hz, 446 MHz in 4K 24/25/30 Hz. Only Gemini Lake has room for the latter, and of these
@@ -879,7 +888,7 @@ With `Hyperion` on, the plugin sends the video on screen to a
 is tapped inside the plugin, so live TV, recordings, the mediaplayer and the dvd plugin work without
 a grabber, and the OSD stays out.
 
-- **Server.** `Hyperion server` names Hyperion's FlatBuffers server (`host[:port]`, port 19400 by
+- **Server.** `Server` names Hyperion's FlatBuffers server (`host[:port]`, port 19400 by
   default, IPv6 in brackets with an optional `%zone`), which speaks TCP only. A malformed entry
   keeps the setup page open, so Hyperion is not switched on with the server used before. The plugin
   registers as `VDR` with priority 150, inside the FlatBuffers range 100–199; in Hyperion a lower
@@ -913,9 +922,8 @@ a grabber, and the OSD stays out.
   LED layout is wrong. *Delay* turns black and white each second: if the LEDs change before the
   picture, as with a TV that processes it slowly, raise the delay of Hyperion's smoothing. Up/Down
   switch the pattern, Left/Right step it by hand and hold it there, OK or Back end it.
-- **Status.** Below the server, the setup page shows what the plugin does (sending the video, no
-  video on screen, the effect, off) or why it fails, such as a refused connection. SVDRP `AMBI`
-  reports the same.
+- **Status.** Below the server, the setup page shows what the plugin does (sending video, no
+  video, effect, off) or why it fails, such as a refused connection. SVDRP `AMBI` reports the same.
 - **Hyperion's mapping.** Set *Image to LED mapping* to **Mean color squared**
   (`multicolor_mean_squared`). It averages the light of an LED's area, not its code values, so a
   small bright detail on a dark area counts as it looks; plain *Mean color* comes out too dark
@@ -1328,8 +1336,8 @@ bool cPluginMyskin::Service(const char *Id, void *Data) {
 
 **Picture**
 
-- **Combing on interlaced channels (AMD/Mesa)**: set `Deinterlacing` to `software: bwdif` (or
-  `w3fdif`), as the hardware deinterlacer is weak.
+- **Combing on interlaced channels (AMD/Mesa)**: set `Deinterlacing` to `bwdif (SW)` (or
+  `w3fdif (SW)`), as the hardware deinterlacer is weak.
 - **Freezes for about 10 s while the sound goes on**: with `picture frozen for …` in the log the GPU
   hung, mostly while decoding a damaged stream (weak signal, failing decryption), and the kernel
   reset it. If it returns on good streams, update the kernel and the VAAPI driver.
@@ -1343,7 +1351,7 @@ bool cPluginMyskin::Service(const char *Id, void *Data) {
   `hw:`/`plughw:CARD,DEV`, not `hdmi:` or `default`.
 - **Multichannel plays as stereo or on the wrong speakers**: use a direct `hw:`/`plughw:CARD,DEV`,
   not `default`.
-- **Constant A/V offset**: tune `PCM audio latency` or `Passthrough audio latency`, see
+- **Constant A/V offset**: tune `PCM latency` or `Passthrough latency`, see
   [AVSYNC.md](AVSYNC.md#steady-state-offset).
 - **Short dropout shortly after a channel switch**: the ALSA ring ran dry, logged as
   `ALSA underrun recovered -- xruns=N`. Check `state:` and `avail_max` in
@@ -1353,7 +1361,7 @@ bool cPluginMyskin::Service(const char *Id, void *Data) {
 
 - **AMD iGPU stutters or drops frames**: the GPU is pinned to `low`; set
   `power_dpm_force_performance_level` to `auto`.
-- **Frame drops only with `software:` filters**: the CPU cannot sustain them at field rate; use
+- **Frame drops only with `(SW)` filters**: the CPU cannot sustain them at field rate; use
   `w3fdif`, or set every post-processing option back to its default.
 - **High CPU load on encrypted HD channels**: software CSA descrambling (CAM/softcam), not the
   plugin; a CI+ CAM offloads it.
@@ -1394,7 +1402,7 @@ Mediaplayer ──libavformat──▶ AVPacket ──────────�
                                           │                         │
                                           └────────────┬────────────┘
                                                        ▼
-                                                  scale_vaapi
+                                                 [scale_vaapi]
                                      (SDR: BT.709 NV12; HDR: BT.2020 P010;
                                       10-bit output: BT.709 P010 or RGB)
                                                [sharpness_vaapi]
@@ -1418,10 +1426,10 @@ mediaplayer demuxes with libavformat and pushes complete access units into the s
 selection, HDR routing and A/V sync do not depend on the path.
 
 The filters in brackets are conditional: the deinterlacer for interlaced input, `denoise_vaapi` /
-`sharpness_vaapi` for a `hardware` choice, `crop` for the manual zoom, and `fps` when the source
-rate differs from the display's. `scale_vaapi` drops out where it would only copy the deinterlacer's
-picture. A `software:` choice adds one download → software filters → upload block in front of
-`scale_vaapi`, and software scaling replaces that node, see [AVSYNC.md](AVSYNC.md#filter-pipeline).
+`sharpness_vaapi` for `on (HW)`, `crop` for the manual zoom, `scale_vaapi` unless it would only copy
+the picture, and `fps` when the source rate differs from the display's. An `(SW)` choice adds one
+download → software filters → upload block in front of `scale_vaapi`, and software scaling replaces
+that node, see [AVSYNC.md](AVSYNC.md#filter-pipeline).
 
 A picture in picture has a receiver, a decoder and a small filter chain of its own; the display
 thread draws its due picture into the main one in a second VPP pass, which runs only while a window
@@ -1453,6 +1461,7 @@ sync design.
 | `src/pip.cpp`          | Picture in picture: receiver, decoder and pacing of the second channel  |
 | `src/stream.cpp`       | Codec detection and data model, decoder choice, H.264/HEVC SPS probe    |
 | `src/subtitle.cpp`     | Mediaplayer subtitles (text and bitmap), DVD subpicture timing          |
+| `edid420.py`           | EDID patch for 10 bits at 4K 50/60 Hz over HDMI 2.0 on Intel GPUs       |
 | `vaapivideo-probe.cpp` | Standalone probe (`make probe`); shares no code with the plugin         |
 
 Each `src/*.cpp` has a header of the same name holding its interface.
@@ -1505,5 +1514,5 @@ C-API resource, VDR threading primitives); the full rules are in `.github/copilo
 ## License
 
 [AGPL-3.0-or-later](https://github.com/dnehring7/vdr-plugin-vaapivideo/blob/main/LICENSE) —
-Copyright © 2026 Dirk Nehring. Modified distributions must publish their source under the same
+Copyright © 2026–2027 Dirk Nehring. Modified distributions must publish their source under the same
 terms.

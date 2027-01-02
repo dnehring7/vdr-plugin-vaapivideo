@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file pip.h
  * @brief Picture in picture: a second live channel, without sound, in a corner of the screen.
@@ -91,30 +91,25 @@ class cVaapiPip : public cThread {
     // ========================================================================
     // === LIFECYCLE ===
     // ========================================================================
-    /// Allow windows; both arguments are borrowed until Detach().
-    auto Attach(cVaapiDisplay *displayArg, const VaapiContext *context) -> void;
+    auto Attach(cVaapiDisplay *displayArg, const VaapiContext *vaapiContextArg) -> void; ///< Borrowed until Detach()
     auto Detach() -> void; ///< Close the window and forget the hardware; idempotent
-    /// Main-thread tick: closes the window, with a message, when VDR took the tuner away or no picture came.
-    auto Poll() -> void;
+    auto Poll() -> void;   ///< Main-thread tick: closes the window, with a message, without a tuner or a picture
 
     // ========================================================================
     // === WINDOW CONTROL ===
     // ========================================================================
-    auto Close() -> void;                                      ///< Close the window and free the tuner
-    [[nodiscard]] auto CycleCorner() -> PipResult;             ///< Move the window clockwise, until it closes
-    [[nodiscard]] auto GetChannelLabel() const -> std::string; ///< Such as "5 RTL HD"; empty while closed
-    [[nodiscard]] auto GetStatus() const -> std::string;       ///< State for SVDRP, in English
-    /// Show the channel; a failure keeps the one in the window.
-    [[nodiscard]] auto Open(const tChannelID &channelID) -> PipResult;
-    auto ResetPosition() -> void; ///< Take the corner from the setup, after a change there
-    /// Tune again when @p channel is the window's: VDR has new PIDs or CA data for it (channels lock held).
-    auto Retune(const cChannel &channel) -> void;
-    [[nodiscard]] auto Show() -> PipResult; ///< Make the window's channel the main one and close the window
+    auto Close() -> void;                                              ///< Close the window and free the tuner
+    [[nodiscard]] auto CycleCorner() -> PipResult;                     ///< Move the window clockwise, until it closes
+    [[nodiscard]] auto GetChannelLabel() const -> std::string;         ///< Such as "5 RTL HD"; empty while closed
+    [[nodiscard]] auto GetStatus() const -> std::string;               ///< State for SVDRP, in English
+    [[nodiscard]] auto Open(const tChannelID &channelID) -> PipResult; ///< Show it; a failure keeps the current one
+    auto ResetPosition() -> void;                 ///< Take the corner from the setup, after a change there
+    auto Retune(const cChannel &channel) -> void; ///< New PIDs or CA data, if it is the window's (channels lock held)
+    [[nodiscard]] auto Show() -> PipResult;       ///< Make the window's channel the main one and close the window
     /// Next (1) or previous (-1) channel with video and a free tuner, from the window's or, while closed, the main one.
     [[nodiscard]] auto StepChannel(int direction) -> PipResult;
-    [[nodiscard]] auto Swap() -> PipResult; ///< Exchange the window's channel with the main one
-    /// Open the window with the main channel, or close it unless @p keepOpen.
-    [[nodiscard]] auto Toggle(bool keepOpen = false) -> PipResult;
+    [[nodiscard]] auto Swap() -> PipResult;                        ///< Exchange the window's channel with the main one
+    [[nodiscard]] auto Toggle(bool keepOpen = false) -> PipResult; ///< Open, or close unless @p keepOpen
 
   protected:
     // ========================================================================
@@ -133,13 +128,9 @@ class cVaapiPip : public cThread {
         StreamHdrKind hdrKind{StreamHdrKind::Sdr}; ///< Kind of the output
         bool hdrPassthrough{};                     ///< The source is of that kind too: no conversion
         bool interlaced{};                         ///< With deinterlacer; stays on once a picture needed it
-        uint32_t outputParDen{1};                  ///< Pixel aspect ratio of the output, denominator
-        uint32_t outputParNum{1};                  ///< Pixel aspect ratio of the output, numerator
-        int pixelFormat{AV_PIX_FMT_NONE};          ///< Software format of the decoded picture
-        int sarDen{};                              ///< Sample aspect ratio, denominator
-        int sarNum{};                              ///< Sample aspect ratio, numerator
-        int sourceHeight{};                        ///< Decoded height
-        int sourceWidth{};                         ///< Decoded width
+        uint32_t outputPixelAspectDen{1};          ///< Pixel aspect ratio of the output, denominator
+        uint32_t outputPixelAspectNum{1};          ///< Pixel aspect ratio of the output, numerator
+        FrameFormat source;                        ///< Of the decoded picture
         const uint8_t *surfacePool{};              ///< The decoder's; the graph keeps a replaced one allocated
 
         [[nodiscard]] auto operator==(const ChainFormat &) const -> bool = default; ///< Equal formats share a chain
@@ -190,7 +181,6 @@ class cVaapiPip : public cThread {
     // === WINDOW CONTROL ===
     // ========================================================================
     // Under controlMutex, but for the atomics. The pip thread may read the pointers: they never change while it runs.
-    tChannelID channelId;                                     ///< Channel in the window
     std::string channelLabel;                                 ///< See GetChannelLabel()
     cVaapiDisplay *display{};                                 ///< Borrowed; null while detached
     std::atomic<bool> hasPicture{false};                      ///< A picture was queued since OpenLocked()
@@ -198,6 +188,7 @@ class cVaapiPip : public cThread {
     std::atomic<PipPosition> position{PipPosition::TopRight}; ///< Corner of the window
     std::unique_ptr<cPipReceiver> receiver;                   ///< Null while closed
     const VaapiContext *vaapiContext{};                       ///< Borrowed; null while detached
+    tChannelID windowChannelID;                               ///< Channel in the window
 
     // ========================================================================
     // === DECODE ===

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file image.h
  * @brief Still pictures for the mediaplayer (photos, cover art) and the one-shot filter graph GRAB shares.
@@ -57,7 +57,7 @@ struct StillCanvasSpec {
 /// mapping.
 struct StillImage {
     std::unique_ptr<AVFrame, FreeAVFrame> frame; ///< The master (software frame)
-    HdrStreamInfo hdr;                           ///< Static metadata; kind != Sdr marks an HDR master
+    HdrStreamInfo hdrInfo;                       ///< Static metadata; kind != Sdr marks an HDR master
     double peakNits{0.0};                        ///< HDR master: measured peak light, the top of the SDR tone map
     std::string source;                          ///< Codec, size and transfer as stored, for the file info
 };
@@ -71,17 +71,18 @@ struct StillImage {
 
 /// LoadStillFromUri() on a demuxer already opened to tell a picture from a film: no second fetch, and the probed
 /// packets come from its buffer. @p formatCtx stays the caller's.
-[[nodiscard]] auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stop,
-                                        const std::atomic<bool> *interrupt) -> std::shared_ptr<const StillImage>;
+[[nodiscard]] auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri,
+                                        const std::atomic<bool> *stopFlag, const std::atomic<bool> *interruptFlag)
+    -> std::shared_ptr<const StillImage>;
 
 /// Decode an audio file's cover art (AVStream::attached_pic) into a master; nullptr on failure (logged).
 [[nodiscard]] auto LoadStillFromPacket(const AVPacket *packet, const AVCodecParameters *codecpar)
     -> std::shared_ptr<const StillImage>;
 
-/// Decode the first picture of @p uri (a file or URL) into a master; nullptr on failure (logged). @p stop and
-/// @p interrupt abort the load, blocking network reads included; @p openError gets the AVERROR of a failed open.
-[[nodiscard]] auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stop = nullptr,
-                                    const std::atomic<bool> *interrupt = nullptr, int *openError = nullptr)
+/// Decode the first picture of @p uri (a file or URL) into a master; nullptr on failure (logged). @p stopFlag and
+/// @p interruptFlag abort the load, blocking network reads included; @p openError gets the AVERROR of a failed open.
+[[nodiscard]] auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stopFlag = nullptr,
+                                    const std::atomic<bool> *interruptFlag = nullptr, int *openError = nullptr)
     -> std::shared_ptr<const StillImage>;
 
 /// Black canvas with @p image (nullptr: none) fitted into @p spec.box: NV12 BT.709 limited range, or P010 for an HDR

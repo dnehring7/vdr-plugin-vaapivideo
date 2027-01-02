@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+# Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 #
 # Build & sign RPMs (Fedora) and DEBs (Debian + Ubuntu), attach them to the
 # GitHub Release, and publish DNF / APT repos via GitHub Pages.

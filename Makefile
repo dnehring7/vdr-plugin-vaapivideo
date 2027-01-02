@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+# Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 #
 # VAAPI Video plugin for the Video Disk Recorder
 #
@@ -183,7 +183,8 @@ I18Npot  = $(PODIR)/$(PLUGIN).pot
 %.mo: %.po
 	msgfmt -c -o $@ $<
 
-$(I18Npot): $(SOURCES) $(HEADERS)
+# The catalogs follow the setup page: its items, then their values, then the rest by file ($^ drops repeats).
+$(I18Npot): vaapivideo.cpp src/config.h $(sort $(SOURCES) $(HEADERS))
 	xgettext -C -cTRANSLATORS --no-wrap --no-location -k -ktr -ktrNOOP --from-code=UTF-8 \
 		--package-name=vdr-$(PLUGIN) --package-version=$(VERSION) \
 		--msgid-bugs-address='https://github.com/dnehring7/vdr-plugin-$(PLUGIN)/issues' -o $@ $^

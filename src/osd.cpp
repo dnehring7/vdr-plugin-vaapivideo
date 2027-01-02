@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file osd.cpp
  * @brief OSD overlay backed by DRM dumb buffers, scanned out on the OSD plane.
@@ -162,20 +162,20 @@ auto cVaapiOsdProvider::CompositeOntoRgb24(uint8_t *rgb24, const int width, cons
             uint8_t *dst =
                 rgb24 + (static_cast<size_t>(y) * static_cast<size_t>(stride)) + (static_cast<size_t>(x0) * 3);
             for (int x = x0; x < x1; ++x) {
-                const uint8_t a = src[3];
-                if (a == 0) {
+                const uint8_t alpha = src[3];
+                if (alpha == 0) {
                     // fully transparent: keep the video pixel
-                } else if (a == 255) {
+                } else if (alpha == 255) {
                     dst[0] = src[2]; // R
                     dst[1] = src[1]; // G
                     dst[2] = src[0]; // B
                 } else {
                     // Straight alpha, as on screen: VDR's pixmaps are not premultiplied and the OSD plane blends with
                     // "Coverage".
-                    const uint16_t na = 255U - a;
-                    dst[0] = static_cast<uint8_t>(((src[2] * a) + (dst[0] * na) + 127) / 255);
-                    dst[1] = static_cast<uint8_t>(((src[1] * a) + (dst[1] * na) + 127) / 255);
-                    dst[2] = static_cast<uint8_t>(((src[0] * a) + (dst[2] * na) + 127) / 255);
+                    const uint16_t inverse = 255U - alpha;
+                    dst[0] = static_cast<uint8_t>(((src[2] * alpha) + (dst[0] * inverse) + 127) / 255);
+                    dst[1] = static_cast<uint8_t>(((src[1] * alpha) + (dst[1] * inverse) + 127) / 255);
+                    dst[2] = static_cast<uint8_t>(((src[0] * alpha) + (dst[2] * inverse) + 127) / 255);
                 }
                 src += 4;
                 dst += 3;
@@ -325,9 +325,9 @@ auto cVaapiOsd::Flush() -> void {
     bool rendered = false;
     {
         LOCK_PIXMAPS;
-        while (auto *pm = dynamic_cast<cPixmapMemory *>(RenderPixmaps())) {
-            const cRect vp = pm->ViewPort();
-            const uint8_t *src = pm->Data();
+        while (auto *pixmap = dynamic_cast<cPixmapMemory *>(RenderPixmaps())) {
+            const cRect vp = pixmap->ViewPort();
+            const uint8_t *src = pixmap->Data();
             const size_t srcStride = static_cast<size_t>(vp.Width()) * 4;
 
             // Skins place pixmaps partly off-screen (animated slides); unclamped, the writes would overrun the mapping.
@@ -348,7 +348,7 @@ auto cVaapiOsd::Flush() -> void {
                 }
                 rendered = true;
             }
-            DestroyPixmap(pm);
+            DestroyPixmap(pixmap);
         }
     }
 
@@ -374,17 +374,17 @@ auto cVaapiOsd::Flush() -> void {
         }
 
         // Clamp the dirty rectangle, in bitmap coordinates, to the mapping.
-        const int bmpX0 = bitmap->X0();
-        const int bmpY0 = bitmap->Y0();
-        const int cx1 = std::max(x1, -bmpX0);
-        const int cy1 = std::max(y1, -bmpY0);
-        const int cx2 = std::min(x2, static_cast<int>(fbWidth) - 1 - bmpX0);
-        const int cy2 = std::min(y2, static_cast<int>(fbHeight) - 1 - bmpY0);
+        const int bitmapX0 = bitmap->X0();
+        const int bitmapY0 = bitmap->Y0();
+        const int cx1 = std::max(x1, -bitmapX0);
+        const int cy1 = std::max(y1, -bitmapY0);
+        const int cx2 = std::min(x2, static_cast<int>(fbWidth) - 1 - bitmapX0);
+        const int cy2 = std::min(y2, static_cast<int>(fbHeight) - 1 - bitmapY0);
 
         if (cx1 <= cx2 && cy1 <= cy2) {
             for (int y = cy1; y <= cy2; ++y) {
                 uint8_t *dstRow =
-                    pixels + (static_cast<size_t>(bmpY0 + y) * stride) + (static_cast<size_t>(bmpX0 + cx1) * 4);
+                    pixels + (static_cast<size_t>(bitmapY0 + y) * stride) + (static_cast<size_t>(bitmapX0 + cx1) * 4);
                 for (int x = cx1; x <= cx2; ++x) {
                     const tColor color = bitmap->GetColor(x, y);
                     std::memcpy(dstRow, &color, sizeof(uint32_t));

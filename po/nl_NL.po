@@ -1,13 +1,13 @@
 # Dutch translations for vdr-vaapivideo.
-# Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+# Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 # This file is distributed under the same license as the vdr-vaapivideo package.
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: vdr-vaapivideo 1.12.0\n"
+"Project-Id-Version: vdr-vaapivideo 1.14.0\n"
 "Report-Msgid-Bugs-To: https://github.com/dnehring7/vdr-plugin-vaapivideo/issues\n"
-"POT-Creation-Date: 2026-12-26 01:03+0100\n"
-"PO-Revision-Date: 2026-12-24 15:12+0100\n"
+"POT-Creation-Date: 2027-01-02 08:29+0100\n"
+"PO-Revision-Date: 2027-01-02 08:31+0100\n"
 "Last-Translator: Dirk Nehring <dnehring@gmx.net>\n"
 "Language-Team: Dutch <vdr@linuxtv.org>\n"
 "Language: nl\n"
@@ -28,17 +28,17 @@ msgstr "Ongeldige Hyperion-server"
 msgid "Audio"
 msgstr "Audio"
 
-msgid "Audio passthrough"
-msgstr "Audio-passthrough"
+msgid "Passthrough"
+msgstr "Passthrough"
 
 msgid "PCM channels"
 msgstr "PCM-kanalen"
 
-msgid "PCM audio latency (ms)"
-msgstr "PCM-audiolatentie (ms)"
+msgid "PCM latency (ms)"
+msgstr "PCM-latentie (ms)"
 
-msgid "Passthrough audio latency (ms)"
-msgstr "Passthrough-audiolatentie (ms)"
+msgid "Passthrough latency (ms)"
+msgstr "Passthrough-latentie (ms)"
 
 msgid "Video"
 msgstr "Video"
@@ -49,11 +49,14 @@ msgstr "Deinterlacing"
 msgid "Denoising"
 msgstr "Ruisonderdrukking"
 
-msgid "Denoising strength"
-msgstr "Sterkte ruisonderdrukking"
+msgid "Strength"
+msgstr "Sterkte"
 
 msgid "Debanding"
-msgstr "Banding-onderdrukking"
+msgstr "Debanding"
+
+msgid "on (SW)"
+msgstr "aan (SW)"
 
 msgid "Scaling"
 msgstr "Schaling"
@@ -61,11 +64,8 @@ msgstr "Schaling"
 msgid "Sharpening"
 msgstr "Verscherping"
 
-msgid "Sharpening strength"
-msgstr "Sterkte verscherping"
-
-msgid "HDR passthrough"
-msgstr "HDR-passthrough"
+msgid "HDR"
+msgstr "HDR"
 
 msgid "10-bit output"
 msgstr "10-bit-uitvoer"
@@ -74,16 +74,16 @@ msgid "Display mode"
 msgstr "Weergavemodus"
 
 msgid "Match refresh rate"
-msgstr "Verversingsfrequentie aanpassen"
+msgstr "Frequentie aanpassen"
 
 msgid "Match resolution"
 msgstr "Resolutie aanpassen"
 
-msgid "Minimum resolution"
-msgstr "Minimale resolutie"
+msgid "Min. resolution"
+msgstr "Min. resolutie"
 
-msgid "Maximum refresh rate"
-msgstr "Maximale verversingsfrequentie"
+msgid "Max. refresh rate"
+msgstr "Max. frequentie"
 
 msgid "Switch for live TV"
 msgstr "Omschakelen bij live-tv"
@@ -94,24 +94,24 @@ msgstr "Omschakelen bij opnames"
 msgid "Switch for mediaplayer"
 msgstr "Omschakelen in mediaspeler"
 
-msgid "Zoom (in 0.1% steps)"
-msgstr "Zoom (in stappen van 0,1%)"
+msgid "Zoom"
+msgstr "Zoom"
 
 #, c-format
-msgid "Zoom level %d"
-msgstr "Zoomniveau %d"
+msgid "Level %d (‰)"
+msgstr "Niveau %d (‰)"
 
 msgid "Picture in picture"
 msgstr "Beeld in beeld"
 
-msgid "Size (% of the screen)"
-msgstr "Grootte (% van het scherm)"
+msgid "Size (%)"
+msgstr "Grootte (%)"
 
 msgid "Position"
 msgstr "Positie"
 
-msgid "Margin (% of the screen)"
-msgstr "Marge (% van het scherm)"
+msgid "Margin (%)"
+msgstr "Marge (%)"
 
 msgid "Opacity (%)"
 msgstr "Dekking (%)"
@@ -122,20 +122,17 @@ msgstr "Omgevingslicht"
 msgid "Hyperion"
 msgstr "Hyperion"
 
-msgid "Hyperion server"
-msgstr "Hyperion-server"
+msgid "Server"
+msgstr "Server"
 
 msgid "General"
 msgstr "Algemeen"
 
-msgid "Clear display on channel switch"
-msgstr "Zwart beeld bij kanaalwissel"
+msgid "Black on channel switch"
+msgstr "Zwart bij kanaalwissel"
 
 msgid "Quick action"
 msgstr "Snelle actie"
-
-msgid "Off"
-msgstr "Uit"
 
 msgid "off"
 msgstr "uit"
@@ -164,6 +161,9 @@ msgstr "Leds lopen voor op het beeld: verhoog de smoothing-vertraging in Hyperio
 msgid "Up/Down: pattern, Left/Right: step, OK/Back: end"
 msgstr "Omhoog/Omlaag: patroon, Links/Rechts: stap, OK/Terug: einde"
 
+msgid "Off"
+msgstr "Uit"
+
 msgid "Test pattern"
 msgstr "Testbeeld"
 
@@ -174,16 +174,16 @@ msgid "Swap with the main picture"
 msgstr "Wisselen met het hoofdbeeld"
 
 msgid "Next channel"
-msgstr "Volgende zender"
+msgstr "Volgend kanaal"
 
 msgid "Previous channel"
-msgstr "Vorige zender"
+msgstr "Vorig kanaal"
 
 msgid "Next corner"
 msgstr "Volgende hoek"
 
 msgid "Switch to this channel"
-msgstr "Naar deze zender overschakelen"
+msgstr "Naar dit kanaal overschakelen"
 
 msgid "Mediaplayer"
 msgstr "Mediaspeler"
@@ -191,8 +191,68 @@ msgstr "Mediaspeler"
 msgid "Hyperion is switched off"
 msgstr "Hyperion is uitgeschakeld"
 
-msgid "Zoom"
-msgstr "Zoom"
+msgid "on"
+msgstr "aan"
+
+msgid "stereo"
+msgstr "stereo"
+
+msgid "multichannel"
+msgstr "meerkanaals"
+
+msgid "adaptive (HW)"
+msgstr "adaptief (HW)"
+
+msgid "light (SW)"
+msgstr "licht (SW)"
+
+msgid "medium (SW)"
+msgstr "gemiddeld (SW)"
+
+msgid "on (HW)"
+msgstr "aan (HW)"
+
+msgid "fast (HW)"
+msgstr "snel (HW)"
+
+msgid "unlimited"
+msgstr "onbeperkt"
+
+msgid "top left"
+msgstr "linksboven"
+
+msgid "top right"
+msgstr "rechtsboven"
+
+msgid "bottom right"
+msgstr "rechtsonder"
+
+msgid "bottom left"
+msgstr "linksonder"
+
+msgid "inactive"
+msgstr "inactief"
+
+msgid "sending video"
+msgstr "verstuurt video"
+
+msgid "no video"
+msgstr "geen video"
+
+msgid "effect"
+msgstr "effect"
+
+msgid "test pattern"
+msgstr "testbeeld"
+
+msgid "error"
+msgstr "fout"
+
+msgid "Audio passthrough"
+msgstr "Audio-passthrough"
+
+msgid "Hardware-accelerated video playback with VAAPI"
+msgstr "Hardwareversnelde videoweergave met VAAPI"
 
 msgid "VDR with vaapivideo is getting ready..."
 msgstr "VDR met vaapivideo wordt gestart..."
@@ -247,9 +307,6 @@ msgstr "Bladwijzers"
 msgid "File not found"
 msgstr "Bestand niet gevonden"
 
-msgid "Button$Bookmarks"
-msgstr "Bladwijzers"
-
 #, c-format
 msgid "Resume at %s"
 msgstr "Hervatten bij %s"
@@ -264,116 +321,17 @@ msgstr "de tuner is elders nodig"
 msgid "no picture"
 msgstr "geen beeld"
 
-msgid "Hardware-accelerated video playback with VAAPI"
-msgstr "Hardwareversnelde videoweergave met VAAPI"
-
-msgid "on"
-msgstr "aan"
-
-msgid "stereo"
-msgstr "stereo"
-
-msgid "multichannel"
-msgstr "meerkanaals"
-
-msgid "auto (best available)"
-msgstr "auto (best mogelijk)"
-
-msgid "hardware: motion adaptive"
-msgstr "hardware: bewegingsadaptief"
-
-msgid "hardware: weave (fast)"
-msgstr "hardware: weave (snel)"
-
-msgid "hardware: bob (fastest)"
-msgstr "hardware: bob (snelst)"
-
-msgid "software: bwdif (best)"
-msgstr "software: bwdif (beste kwaliteit)"
-
-msgid "software: w3fdif (faster)"
-msgstr "software: w3fdif (sneller)"
-
-msgid "software: light"
-msgstr "software: licht"
-
-msgid "software: medium"
-msgstr "software: gemiddeld"
-
-msgid "hardware"
-msgstr "hardware"
-
-msgid "auto (hardware, HQ)"
-msgstr "auto (hardware, HQ)"
-
-msgid "hardware: fast"
-msgstr "hardware: snel"
-
-msgid "software: lanczos (HQ)"
-msgstr "software: lanczos (HQ)"
-
-msgid "software: bilinear (fast)"
-msgstr "software: bilineair (snel)"
-
-msgid "unlimited"
-msgstr "onbeperkt"
-
-msgid "top left"
-msgstr "linksboven"
-
-msgid "top right"
-msgstr "rechtsboven"
-
-msgid "bottom right"
-msgstr "rechtsonder"
-
-msgid "bottom left"
-msgstr "linksonder"
-
-msgid "inactive"
-msgstr "inactief"
-
-msgid "sending the video"
-msgstr "verstuurt de video"
-
-msgid "no video on screen"
-msgstr "geen video op het scherm"
-
-msgid "running the effect"
-msgstr "effect actief"
-
-msgid "showing a test pattern"
-msgstr "toont een testbeeld"
-
-msgid "error"
-msgstr "fout"
-
-msgid "zoom"
-msgstr "zoom"
-
-msgid "mediaplayer"
-msgstr "mediaspeler"
-
-msgid "audio passthrough"
-msgstr "audio-passthrough"
-
-msgid "ambient light"
-msgstr "omgevingslicht"
-
-msgid "picture in picture"
-msgstr "beeld in beeld"
-
 msgid "No such channel"
-msgstr "Zender bestaat niet"
+msgstr "Kanaal bestaat niet"
 
 msgid "No tuner is free for this channel"
-msgstr "Geen tuner vrij voor deze zender"
+msgstr "Geen tuner vrij voor dit kanaal"
 
 msgid "This channel has no video"
-msgstr "Deze zender heeft geen beeld"
+msgstr "Dit kanaal heeft geen beeld"
 
 msgid "Picture in picture is off"
 msgstr "Beeld in beeld is uit"
 
 msgid "Not possible during a replay"
-msgstr "Niet mogelijk tijdens een weergave"
+msgstr "Niet mogelijk tijdens afspelen"

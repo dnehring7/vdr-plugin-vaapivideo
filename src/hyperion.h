@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file hyperion.h
  * @brief Ambient light: the picture on screen sent to a Hyperion.ng server, or one of Hyperion's effects.
@@ -202,8 +202,7 @@ class cHyperionClient : public cThread {
     // === LIFECYCLE ===
     // ========================================================================
     [[nodiscard]] auto Initialize() -> bool; ///< Start the sender thread; it idles while the setting is off
-    /// Stop the thread and the effect, disconnect, release the VPP. Idempotent; the display must still be alive.
-    auto Shutdown() -> void;
+    auto Shutdown() -> void; ///< Stop thread and effect, disconnect, release the VPP; needs a live display. Idempotent.
 
   protected:
     // ========================================================================
@@ -234,16 +233,14 @@ class cHyperionClient : public cThread {
     /// Run JSON-RPC @p body within HYPERION_JSON_TIMEOUT_MS; true with the answer in @p response. A kept connection
     /// that Hyperion closed is reopened once; waits watch @p abort.
     [[nodiscard]] auto ExchangeJson(std::string_view body, std::string &response, std::string &failure,
-                                    const std::atomic<bool> &abort) -> bool;
-    /// True when Hyperion closed the kept JSON-RPC connection, which is then closed here too.
-    [[nodiscard]] auto IsJsonPeerClosed() -> bool;
-    auto ListEffects() -> void; ///< Read Hyperion's effect names into vaapiConfig
-    /// Log @p failure once until it changes, and delay the next request by HYPERION_RECONNECT_MS.
-    auto ReportJsonFailure(std::string_view failure) -> void;
+                                    const std::atomic<bool> &stopFlag) -> bool;
+    [[nodiscard]] auto IsJsonPeerClosed() -> bool; ///< Hyperion closed the kept connection; it is closed here then too
+    auto ListEffects() -> void;                    ///< Read Hyperion's effect names into vaapiConfig
+    auto ReportJsonFailure(std::string_view failure) -> void; ///< Log it once until it changes, and hold off requests
     auto RunEffect(const std::string &name, uint64_t nowMs) -> void; ///< Start effect @p name, or check it still runs
-    /// Stop appliedEffect, if any; false with the reason in @p failure. Socket waits watch @p abort, the
+    /// Stop appliedEffect, if any; false with the reason in @p failure. Socket waits watch @p stopFlag, the
     /// HYPERION_EFFECT_SETTLE_MS pauses do not.
-    [[nodiscard]] auto StopEffect(const std::atomic<bool> &abort, std::string &failure) -> bool;
+    [[nodiscard]] auto StopEffect(const std::atomic<bool> &stopFlag, std::string &failure) -> bool;
 
     // ========================================================================
     // === TEST PATTERNS ===
@@ -262,9 +259,8 @@ class cHyperionClient : public cThread {
     // ========================================================================
     /// Convert @p frame, a VAAPI surface shown with @p hdrKind, into imagePacket; a failure delays the next capture.
     [[nodiscard]] auto Capture(const AVFrame &frame, StreamHdrKind hdrKind) -> bool;
-    /// Create `scaler` and its frames; on failure the caller must call ReleaseScaler().
-    [[nodiscard]] auto InitializeScaler() -> bool;
-    auto ReleaseScaler() -> void; ///< Destroy both, also partly created ones
+    [[nodiscard]] auto InitializeScaler() -> bool; ///< Create `scaler` and frames; on failure call ReleaseScaler()
+    auto ReleaseScaler() -> void;                  ///< Destroy both, also partly created ones
     /// Log @p what and @p why once per run of failures, and delay the next capture by HYPERION_CAPTURE_RETRY_MS.
     auto ReportCaptureFailure(const char *what, const char *why) -> void;
 

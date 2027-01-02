@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file filter.h
  * @brief VAAPI VPP filter chain: deinterlace, scale, opt-in denoise/deband/sharpen; HDR classification; own VPP jobs.
@@ -37,6 +37,20 @@
 // === FRAME CLASSIFICATION ===
 // ============================================================================
 
+/// Properties of a decoded picture that a filter graph is built for. A change needs another graph, as the old one keeps
+/// its fit to the screen and its color conversion.
+struct FrameFormat {
+    AVColorRange colorRange{AVCOL_RANGE_UNSPECIFIED}; ///< AVFrame::color_range
+    int height{};                                     ///< AVFrame::height
+    AVColorSpace matrix{AVCOL_SPC_UNSPECIFIED};       ///< AVFrame::colorspace
+    AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};       ///< ResolveSwPixelFormat()
+    int sarDen{};                                     ///< Sample aspect ratio, denominator
+    int sarNum{};                                     ///< Sample aspect ratio, numerator
+    int width{};                                      ///< AVFrame::width
+
+    [[nodiscard]] auto operator==(const FrameFormat &) const -> bool = default; ///< Equal formats share a graph
+};
+
 /// Give an untagged frame the matrix and range its resolution implies: SD (<= 576 lines) BT.601 (BT.470BG, DVB
 /// convention), HD/UHD BT.709, limited range. DVB streams routinely omit color_description, and scale_vaapi's
 /// conversion would be driver-dependent (desaturated, washed out). Explicit values win. @p pictureHeight is the shown
@@ -50,6 +64,9 @@ auto ApplyColorDefaults(AVFrame *frame, int pictureHeight) noexcept -> void;
 /// HDR10 static metadata (mastering display, content light level) from the frame's side data. Either part may be
 /// missing: check hasMastering / hasContentLight.
 [[nodiscard]] auto ExtractHdrInfo(const AVFrame *frame) noexcept -> HdrStreamInfo;
+
+/// The FrameFormat of a decoded @p frame.
+[[nodiscard]] auto FrameFormatOf(const AVFrame *frame) noexcept -> FrameFormat;
 
 /// Software pixel format of a decoded frame; AV_PIX_FMT_NONE when unknown. A VAAPI frame reports its frames context's
 /// sw_format, so the bit depth is known without downloading the surface.
@@ -79,8 +96,11 @@ using FilterGraphToken = std::shared_ptr<const void>;
 /// Build() runs on the first decoded frame, SendFrame()/ReceiveFrame() per frame, and Reset() whenever the chain must
 /// change; frames in flight keep a retired graph alive through their FilterGraphToken.
 ///
-/// Not thread-safe: callers serialize on the decoder's codecMutex and hold the VA driver mutex around Build() and
-/// Reset(), which also run on the thread that flushes (Clear(), FlushForSeek()).
+/// Software filters form a graph of their own, which runs without the VA driver mutex. The GPU graph, downloads and
+/// uploads take it, anew for each output picture, so that the display thread gets its turn in between.
+///
+/// Not thread-safe: callers serialize on the decoder's codecMutex, as Build() and Reset() also run on the thread that
+/// flushes (Clear(), FlushForSeek()). Only Build() needs the caller to hold the VA driver mutex.
 class cVideoFilterChain {
   public:
     cVideoFilterChain() = default;           ///< No graph until Build()
@@ -102,14 +122,14 @@ class cVideoFilterChain {
         int fpsNum{0};                     ///< GetStreamFrameRate().num; 0 = unknown (assumed 50)
         AVBufferRef *hwDeviceRef{nullptr}; ///< VAAPI device; required, borrowed
         bool streamInterlaced{false};      ///< Sequence/container hint; true forces deinterlacing
-        cMutex *vaDriverMutex{nullptr};    ///< For the graph's deleter, FreeFilterGraphLocked
+        cMutex *vaDriverMutex{nullptr};    ///< Serializes the VA driver calls; required, borrowed
 
         // --- Target surface ---
-        uint32_t outputHeight{0}; ///< Target video rect height
-        uint32_t outputParDen{1}; ///< Scanout pixel aspect denominator
+        uint32_t outputHeight{0};         ///< Target video rect height
+        uint32_t outputPixelAspectDen{1}; ///< Scanout pixel aspect denominator
         /// Scanout pixel aspect numerator: 1:1 on square-pixel timings, 64:45 on 720x576 flagged 16:9. KMS scans out
         /// 1:1, so only the DAR fit can compensate for an anamorphic raster.
-        uint32_t outputParNum{1};
+        uint32_t outputPixelAspectNum{1};
         /// Display refresh for the fps re-timing decision. Not whole Hz: on a 59.94 Hz mode, 60 would insert an fps
         /// filter that duplicates a frame about every 1000.
         uint32_t outputRefreshMilliHz{0};
@@ -121,17 +141,17 @@ class cVideoFilterChain {
         bool deepRgb{false};        ///< deepOutput as XRGB2101010, for a video plane without P010
         HdrStreamInfo hdrInfo{};    ///< Selects the PQ or HLG transfer function
         bool hdrPassthrough{false}; ///< Emit P010 with BT.2020 color options instead of BT.709
-        /// PQ or HLG: convert the SDR picture to it, in software, as P010. For a window over HDR video.
-        StreamHdrKind sdrToHdr{StreamHdrKind::Sdr};
+        StreamHdrKind sdrToHdr{StreamHdrKind::Sdr}; ///< PQ or HLG: convert SDR to it in software, for a window over HDR
 
         // --- GPU capabilities ---
         // From GpuCaps.
         std::string_view deintMode; ///< Best advertised mode as option value; empty = no HW deinterlacer
         unsigned deintModeMask{};   ///< Bit (1u << VppDeintMode) per advertised mode
+        bool mapsSurfaces{false};   ///< Software filters map the surface, see GpuCaps::mapsSurfaces
 
         // --- Post-processing ---
         // The setup page's policies.
-        bool deband{false};                       ///< Software gradfun, for 8-bit sources only
+        bool deband{false}; ///< Software gradfun on 8-bit sources, dither from deeper ones to 8-bit output
         DenoiseMode denoise{DenoiseMode::Auto};   ///< Denoiser selection
         int hwDenoiseLevel{0};                    ///< denoise_vaapi strength; 0 = none
         int hwSharpenLevel{0};                    ///< sharpness_vaapi strength; 0 = none
@@ -159,8 +179,11 @@ class cVideoFilterChain {
     /// Build the filter graph from the geometry and format of @p firstFrame and the policies in @p params. True at once
     /// if already built; false leaves the chain unbuilt.
     [[nodiscard]] auto Build(AVFrame *firstFrame, const BuildParams &params) -> bool;
-    /// True from a successful Build() until Reset().
-    [[nodiscard]] auto IsBuilt() const noexcept -> bool { return graph != nullptr; }
+    /// True if @p frame needs another graph than the active one.
+    [[nodiscard]] auto HasInputChanged(const AVFrame *frame) const noexcept -> bool {
+        return graph != nullptr && FrameFormatOf(frame) != inputFormat;
+    }
+    [[nodiscard]] auto IsBuilt() const noexcept -> bool { return graph != nullptr; } ///< True while it holds a graph
     /// Drop the chain's reference to the graph and reset the derived state. The graph itself is freed with the last
     /// FilterGraphToken. Idempotent.
     auto Reset() noexcept -> void;
@@ -174,9 +197,10 @@ class cVideoFilterChain {
     /// Pull one filtered frame, PTS and duration rescaled to 1/PTSTICKS; the caller must unref @p out. Returns 0,
     /// AVERROR(EAGAIN) when no frame is ready, AVERROR_EOF when the graph is drained, or AVERROR(EINVAL) while unbuilt.
     [[nodiscard]] auto ReceiveFrame(AVFrame *out) noexcept -> int;
-    /// Feed a decoded frame into the graph; nullptr signals EOS and flushes. Returns 0 or a negative FFmpeg error,
-    /// AVERROR(EINVAL) while unbuilt.
-    [[nodiscard]] auto SendFrame(AVFrame *frame) noexcept -> int;
+    /// Wait until the GPU has decoded @p frame, download it for software filters and queue it; nullptr signals EOS and
+    /// flushes. The frame must fit the graph, see HasInputChanged(). Software filters do not get a damaged picture.
+    /// Returns 0 or a negative FFmpeg error, AVERROR(EINVAL) while unbuilt.
+    [[nodiscard]] auto SendFrame(AVFrame *frame) -> int;
 
     // ========================================================================
     // === OUTPUT TIMING ===
@@ -197,17 +221,29 @@ class cVideoFilterChain {
 
   private:
     // ========================================================================
+    // === FRAME I/O ===
+    // ========================================================================
+    /// @p frame in system memory, mapped or copied; null on failure.
+    [[nodiscard]] auto DownloadFrame(const AVFrame *frame) -> std::unique_ptr<AVFrame, FreeAVFrame>;
+
+    // ========================================================================
     // === STATE ===
     // ========================================================================
     AVFilterContext *bufferSinkCtx{};     ///< Owned by graph; valid only while graph is live
     AVFilterContext *bufferSrcCtx{};      ///< Owned by graph; valid only while graph is live
     std::shared_ptr<AVFilterGraph> graph; ///< Active graph; null while unbuilt
     bool hasFrames{false};                ///< See HasFrames()
+    FrameFormat inputFormat;              ///< Of the frame the graph was built with
     /// Description of the last build, so an unchanged compact rebuild is not logged again. Survives Reset(), as it
     /// tracks the log and not the graph.
     std::string lastDescription;
+    bool mapsSurfaces{false};                    ///< BuildParams::mapsSurfaces, until a mapping fails
     std::atomic<uint32_t> naturalRateMilliHz{0}; ///< See GetNaturalRateMilliHz()
     int outputFrameMs{20};                       ///< See GetOutputFrameMs()
+    std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> softwareGraph; ///< Software filters ahead of graph, else null
+    AVFilterContext *softwareSinkCtx{};                              ///< Owned by softwareGraph
+    AVFilterContext *softwareSrcCtx{};                               ///< Owned by softwareGraph
+    cMutex *vaDriverMutex{};                                         ///< Borrowed from cVaapiDisplay
 };
 
 // ============================================================================
@@ -232,7 +268,7 @@ class cVideoFilterChain {
 /// also when the caller holds it already (see FreeFilterGraphLocked).
 class cVppContext {
   public:
-    explicit cVppContext(cMutex &driverMutex); ///< @p driverMutex is borrowed; nothing is created before Initialize()
+    explicit cVppContext(cMutex &vaDriverMutexArg); ///< Borrows the mutex; nothing is created before Initialize()
     ~cVppContext() noexcept; ///< Destroys the context and, unless a frame still uses them, the surfaces
     ///@{
     cVppContext(const cVppContext &) = delete; ///< Owns VA objects: no copies, no moves
@@ -241,9 +277,8 @@ class cVppContext {
     auto operator=(cVppContext &&) noexcept -> cVppContext & = delete;
     ///@}
 
-    [[nodiscard]] auto CanBlendAlpha() const -> bool; ///< The driver blends a layer with a global alpha
-    /// Reference a free output surface in @p frame; 0 or an AVERROR.
-    [[nodiscard]] auto GetSurface(AVFrame *frame) -> int;
+    [[nodiscard]] auto CanBlendAlpha() const -> bool;     ///< The driver blends a layer with a global alpha
+    [[nodiscard]] auto GetSurface(AVFrame *frame) -> int; ///< Put a free output surface into @p frame; 0 or an AVERROR
     /// True when the output surfaces have this format and size.
     [[nodiscard]] auto HasFormat(AVPixelFormat swFormat, int width, int height) const -> bool;
     /// Create the context and @p surfaceCount output surfaces. Empty when done, else the step that failed and why.

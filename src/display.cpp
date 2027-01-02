@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file display.cpp
  * @brief DRM atomic-modeset display: VAAPI->PRIME import and page-flip pacing.
@@ -60,7 +60,6 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
-#include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
@@ -384,7 +383,7 @@ auto cVaapiDisplay::Shutdown() -> void {
     // still set.
     if (drmFd >= 0) {
         cAtomicRequest request;
-        AppendSdrOutput(request, SelectLinkFormat(DeepLink::None, /*hdr=*/false, /*deepRequested=*/false));
+        AppendSdrOutput(request, SelectLinkFormat(DeepLink::None, /*isHdr=*/false, /*deepRequested=*/false));
         if (videoPlaneId != 0) {
             request.AddProp(videoPlaneId, videoProps.fbId, 0);
             request.AddProp(videoPlaneId, videoProps.crtcId, 0);
@@ -744,7 +743,7 @@ namespace {
     if (deepLink == DeepLink::Yuv420) {
         cAtomicRequest test;
         AppendModeset(test, newBlobId, blankPlanes);
-        AppendSdrOutput(test, SelectLinkFormat(deepLink, /*hdr=*/false, /*deepRequested=*/true));
+        AppendSdrOutput(test, SelectLinkFormat(deepLink, /*isHdr=*/false, /*deepRequested=*/true));
         if (test.HasFailed() ||
             drmModeAtomicCommit(drmFd, test.GetHandle(), DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET,
                                 nullptr) != 0) {
@@ -764,7 +763,7 @@ namespace {
         const cMutexLock lock(&hdrStateMutex);
         deepRequested = deepLinkRequested;
     }
-    const LinkFormat sdrLink = SelectLinkFormat(deepLink, /*hdr=*/false, deepRequested);
+    const LinkFormat sdrLink = SelectLinkFormat(deepLink, /*isHdr=*/false, deepRequested);
     AppendSdrOutput(request, sdrLink);
 
     if (!CommitRequest(request, DRM_MODE_ATOMIC_ALLOW_MODESET)) {
@@ -1047,13 +1046,13 @@ auto cVaapiDisplay::RequestDisplayMode(const drmModeModeInfo &mode) -> void {
     return true;
 }
 
-[[nodiscard]] auto cVaapiDisplay::SelectLinkFormat(DeepLink deepLink, bool hdr, bool deepRequested) const noexcept
+[[nodiscard]] auto cVaapiDisplay::SelectLinkFormat(DeepLink deepLink, bool isHdr, bool deepRequested) const noexcept
     -> LinkFormat {
     // HDR always asks for the deep link, as the driver lowers it where needed; SDR only where it fits, to save a
     // retrain. The clamp serves HDR-only displays with a minimum above 8.
-    const bool deep = hdr || (deepRequested && deepLink != DeepLink::None);
+    const bool deep = isHdr || (deepRequested && deepLink != DeepLink::None);
     // The driver signals BT.2020 in the link's format, and this sink does not list it for Y'CbCr.
-    const bool rgbOnly = hdr && displayCaps.sinkBt2020Rgb && !displayCaps.sinkBt2020Ycc;
+    const bool rgbOnly = isHdr && displayCaps.sinkBt2020Rgb && !displayCaps.sinkBt2020Ycc;
     return {.bpc = hdrProps.maxBpc != 0
                        ? std::clamp<uint64_t>(deep ? displayCaps.deepBpc : 8U, hdrProps.maxBpcMin, hdrProps.maxBpcMax)
                        : 0,
@@ -1069,11 +1068,11 @@ auto cVaapiDisplay::RequestDisplayMode(const drmModeModeInfo &mode) -> void {
     uint32_t width = 0;
     uint32_t height = 0;
     GetOutputGeometry(width, height);
-    const AspectRatio par = GetOutputPixelAspect();
-    if (height == 0 || par.den == 0) [[unlikely]] {
+    const AspectRatio pixelAspect = GetOutputPixelAspect();
+    if (height == 0 || pixelAspect.den == 0) [[unlikely]] {
         return CONFIG_DISPLAY_ASPECT_DEFAULT;
     }
-    return (static_cast<double>(width) * par.num) / (static_cast<double>(height) * par.den);
+    return (static_cast<double>(width) * pixelAspect.num) / (static_cast<double>(height) * pixelAspect.den);
 }
 
 auto cVaapiDisplay::GetOutputGeometry(uint32_t &width, uint32_t &height) const noexcept -> void {
@@ -1174,7 +1173,8 @@ auto cVaapiDisplay::GetOutputGeometry(uint32_t &width, uint32_t &height) const n
 
 /// Shared by the display thread and, as their graphToken, the surfaces it drew: the last one frees it.
 struct cVaapiDisplay::PipCanvas {
-    explicit PipCanvas(cMutex &driverMutex) : vaDriverMutex(&driverMutex), vpp(driverMutex) {} ///< Filled in later
+    /// Filled in later.
+    explicit PipCanvas(cMutex &vaDriverMutexArg) : vaDriverMutex(&vaDriverMutexArg), vpp(vaDriverMutexArg) {}
     /// Frees `black` under vaDriverMutex, which `vpp` takes for itself.
     ~PipCanvas() noexcept {
         const cMutexLock vaLock(vaDriverMutex);
@@ -1487,23 +1487,6 @@ auto cVaapiDisplay::SuspendPip(const char *what, const char *why) -> void {
     if (!pipFailureLogged) {
         esyslog("vaapivideo/display: %s failed: %s -- picture in picture hidden", what, why);
         pipFailureLogged = true;
-    }
-}
-
-auto cVaapiDisplay::WaitForDecode(const AVFrame *frame) const -> void {
-    if (frame->format != AV_PIX_FMT_VAAPI || frame->hw_frames_ctx == nullptr) {
-        return; // decoded in software
-    }
-    {
-        const cMutexLock lock(&bufferMutex);
-        if (!pipShown) [[likely]] {
-            return;
-        }
-    }
-    VADisplay va =
-        static_cast<AVVAAPIDeviceContext *>(HwFramesContextOf(frame->hw_frames_ctx)->device_ctx->hwctx)->display;
-    if (const VAStatus status = vaSyncSurface(va, VaSurfaceOf(frame)); status != VA_STATUS_SUCCESS) [[unlikely]] {
-        tsyslog("vaapivideo/display: vaSyncSurface failed: %s", vaErrorStr(status)); // the filter waits by itself then
     }
 }
 
@@ -2260,15 +2243,15 @@ namespace {
                     auto blob = std::unique_ptr<drmModePropertyBlobRes, decltype(&drmModeFreePropertyBlob)>(
                         drmModeGetPropertyBlob(drmFd, blobId), drmModeFreePropertyBlob);
                     if (blob && blob->data && blob->length >= sizeof(drm_format_modifier_blob)) {
-                        const auto *modBlob = static_cast<const drm_format_modifier_blob *>(blob->data);
+                        const auto *header = static_cast<const drm_format_modifier_blob *>(blob->data);
                         const auto *base = static_cast<const uint8_t *>(blob->data);
                         // The bounds keep a buggy blob from causing an out-of-bounds read or passing header fields off
                         // as fourccs; memcpy, as its offset may be unaligned.
-                        const auto formatsBegin = static_cast<uint64_t>(modBlob->formats_offset);
+                        const auto formatsBegin = static_cast<uint64_t>(header->formats_offset);
                         const uint64_t formatsEnd =
-                            formatsBegin + (static_cast<uint64_t>(modBlob->count_formats) * sizeof(uint32_t));
-                        if (formatsBegin >= sizeof(*modBlob) && formatsEnd <= blob->length) {
-                            for (uint32_t k = 0; k < modBlob->count_formats; ++k) {
+                            formatsBegin + (static_cast<uint64_t>(header->count_formats) * sizeof(uint32_t));
+                        if (formatsBegin >= sizeof(*header) && formatsEnd <= blob->length) {
+                            for (uint32_t k = 0; k < header->count_formats; ++k) {
                                 uint32_t planeFormat = 0;
                                 const size_t formatOffset =
                                     static_cast<size_t>(formatsBegin) + (static_cast<size_t>(k) * sizeof(planeFormat));
@@ -2412,11 +2395,11 @@ namespace {
     (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
     (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1);
 
-    if (drmVersionPtr v = drmGetVersion(drmFd); v != nullptr) {
-        isAmdgpu = v->name != nullptr && std::strcmp(v->name, "amdgpu") == 0;
-        dsyslog("vaapivideo/display: DRM driver %.*s %d.%d.%d", v->name_len, v->name ? v->name : "?", v->version_major,
-                v->version_minor, v->version_patchlevel);
-        drmFreeVersion(v);
+    if (drmVersionPtr version = drmGetVersion(drmFd); version != nullptr) {
+        isAmdgpu = version->name != nullptr && std::strcmp(version->name, "amdgpu") == 0;
+        dsyslog("vaapivideo/display: DRM driver %.*s %d.%d.%d", version->name_len, version->name ? version->name : "?",
+                version->version_major, version->version_minor, version->version_patchlevel);
+        drmFreeVersion(version);
     }
 
     auto crtcProps = std::unique_ptr<drmModeObjectProperties, decltype(&drmModeFreeObjectProperties)>(
@@ -2701,13 +2684,13 @@ namespace {
     }
 
     // FFmpeg ABI: an AV_PIX_FMT_DRM_PRIME frame's data[0] is the AVDRMFrameDescriptor pointer.
-    const auto *desc =
+    const auto *descriptor =
         reinterpret_cast<const AVDRMFrameDescriptor *>( // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
             mappedFrame->data[0]);
 
     DrmFramebuffer fb; // from here it cleans up after a failure
     fb.drmFd = drmFd;
-    if (drmPrimeFDToHandle(drmFd, desc->objects[0].fd, &fb.gemHandle) != 0) [[unlikely]] {
+    if (drmPrimeFDToHandle(drmFd, descriptor->objects[0].fd, &fb.gemHandle) != 0) [[unlikely]] {
         esyslog("vaapivideo/display: drmPrimeFDToHandle failed: %s", std::strerror(errno));
         return {};
     }
@@ -2717,13 +2700,13 @@ namespace {
     std::array<uint32_t, 4> offsets{};
     std::array<uint64_t, 4> modifiers{};
     size_t planeCount = 0;
-    for (const auto &layer : std::span{desc->layers, static_cast<size_t>(desc->nb_layers)}) {
+    for (const auto &layer : std::span{descriptor->layers, static_cast<size_t>(descriptor->nb_layers)}) {
         for (const auto &plane : std::span{layer.planes, static_cast<size_t>(layer.nb_planes)}) {
             if (planeCount < handles.size()) [[likely]] {
                 handles.at(planeCount) = fb.gemHandle;
                 pitches.at(planeCount) = static_cast<uint32_t>(plane.pitch);
                 offsets.at(planeCount) = static_cast<uint32_t>(plane.offset);
-                modifiers.at(planeCount) = desc->objects[0].format_modifier;
+                modifiers.at(planeCount) = descriptor->objects[0].format_modifier;
             }
             ++planeCount;
         }
@@ -2733,10 +2716,10 @@ namespace {
     // Every known stack exports one DMA-BUF object with the Y plane and the interleaved UV plane, or the RGB plane.
     // Split objects would need a GEM import each, so they are refused rather than scanned out with one object's handle
     // and another's offset.
-    if (const size_t expectedPlanes = isRgb ? 1 : 2; desc->nb_objects != 1 || planeCount != expectedPlanes)
+    if (const size_t expectedPlanes = isRgb ? 1 : 2; descriptor->nb_objects != 1 || planeCount != expectedPlanes)
         [[unlikely]] {
         esyslog("vaapivideo/display: cannot scan out the VA surface -- objects=%d planes=%zu, instead of 1 and %zu",
-                desc->nb_objects, planeCount, expectedPlanes);
+                descriptor->nb_objects, planeCount, expectedPlanes);
         return {};
     }
 

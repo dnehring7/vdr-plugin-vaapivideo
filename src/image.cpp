@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file image.cpp
  * @brief Still pictures: software decode, orientation, color and HDR handling, canvas rendering.
@@ -25,6 +25,7 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -185,9 +186,9 @@ auto InterruptStillLoad(void *opaque) -> int {
     if (abort == nullptr) {
         return 0;
     }
-    const bool stop = abort->stopFlag != nullptr && abort->stopFlag->load(std::memory_order_acquire);
-    const bool interrupt = abort->interruptFlag != nullptr && abort->interruptFlag->load(std::memory_order_acquire);
-    return (stop || interrupt) ? 1 : 0;
+    const bool stopped = abort->stopFlag != nullptr && abort->stopFlag->load(std::memory_order_acquire);
+    const bool interrupted = abort->interruptFlag != nullptr && abort->interruptFlag->load(std::memory_order_acquire);
+    return (stopped || interrupted) ? 1 : 0;
 }
 
 } // namespace
@@ -267,9 +268,9 @@ constexpr std::array<std::string_view, 9> IMAGE_ORIENTATION_FILTERS{{
 
 namespace {
 
-/// Nits of a BT.2100 @p signal (0..1) with transfer @p trc (PQ, or HLG through its OOTF).
-[[nodiscard]] auto SignalToNits(double signal, AVColorTransferCharacteristic trc) -> double {
-    if (trc == AVCOL_TRC_ARIB_STD_B67) {
+/// Nits of a BT.2100 @p signal (0..1) with @p transfer (PQ, or HLG through its OOTF).
+[[nodiscard]] auto SignalToNits(double signal, AVColorTransferCharacteristic transfer) -> double {
+    if (transfer == AVCOL_TRC_ARIB_STD_B67) {
         constexpr double kA = 0.17883277;
         constexpr double kB = 1.0 - (4.0 * kA);
         const double kC = 0.5 - (kA * std::log(4.0 * kA));
@@ -330,9 +331,9 @@ namespace {
     return SignalToNits(static_cast<double>(bin) / (kBins - 1), master.color_trc);
 }
 
-/// HDR kind that transfer @p trc declares; the primaries do not count, as they are converted to BT.2020.
-[[nodiscard]] constexpr auto PictureHdrKind(AVColorTransferCharacteristic trc) noexcept -> StreamHdrKind {
-    switch (trc) {
+/// HDR kind that @p transfer declares; the primaries do not count, as they are converted to BT.2020.
+[[nodiscard]] constexpr auto PictureHdrKind(AVColorTransferCharacteristic transfer) noexcept -> StreamHdrKind {
+    switch (transfer) {
         case AVCOL_TRC_SMPTE2084:
             return StreamHdrKind::Hdr10;
         case AVCOL_TRC_ARIB_STD_B67:
@@ -344,8 +345,8 @@ namespace {
 
 /// Stamp @p frame with the color its file declares, else with the default of YUV formats: BT.601 (JFIF, WebP, MIAF) in
 /// full range (JPEG, every grayscale format). True for an RGB frame.
-auto ResolveSourceColor(AVFrame *frame, const AVPixFmtDescriptor *desc) noexcept -> bool {
-    if ((desc->flags & AV_PIX_FMT_FLAG_RGB) != 0) {
+auto ResolveSourceColor(AVFrame *frame, const AVPixFmtDescriptor *descriptor) noexcept -> bool {
+    if ((descriptor->flags & AV_PIX_FMT_FLAG_RGB) != 0) {
         frame->colorspace = AVCOL_SPC_RGB;
         frame->color_range = AVCOL_RANGE_JPEG;
         return true;
@@ -360,9 +361,9 @@ auto ResolveSourceColor(AVFrame *frame, const AVPixFmtDescriptor *desc) noexcept
     return false;
 }
 
-/// swscale's name for the matrix of YUV samples in @p space.
-[[nodiscard]] constexpr auto ScaleMatrixName(AVColorSpace space) noexcept -> std::string_view {
-    switch (space) {
+/// swscale's name for the matrix of YUV samples in @p colorspace.
+[[nodiscard]] constexpr auto ScaleMatrixName(AVColorSpace colorspace) noexcept -> std::string_view {
+    switch (colorspace) {
         case AVCOL_SPC_BT709:
             return "bt709";
         case AVCOL_SPC_BT2020_NCL:
@@ -402,23 +403,23 @@ namespace {
 /// Turn a decoded picture into its master (see StillImage), alpha composited over black. @p label names it in the log.
 [[nodiscard]] auto BuildMaster(AVFrame *decoded, const AVCodecParameters *codecpar, std::string_view label)
     -> std::shared_ptr<const StillImage> {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(decoded->format));
+    const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(decoded->format));
     // The size again: a decoder may hand out more than the header said.
-    if (desc == nullptr || decoded->width <= 0 || decoded->height <= 0 ||
+    if (descriptor == nullptr || decoded->width <= 0 || decoded->height <= 0 ||
         static_cast<int64_t>(decoded->width) * decoded->height > IMAGE_DECODE_MAX_PIXELS) [[unlikely]] {
         esyslog("vaapivideo/image: %.*s -- unusable decoded picture", static_cast<int>(label.size()), label.data());
         return nullptr;
     }
-    const bool rgb = ResolveSourceColor(decoded, desc);
-    const bool alpha = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
+    const bool isRgb = ResolveSourceColor(decoded, descriptor);
+    const bool hasAlpha = (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
     const StreamHdrKind hdrKind = PictureHdrKind(decoded->color_trc);
-    const bool hdr = hdrKind != StreamHdrKind::Sdr;
-    if (hdr && !HasZscale()) {
+    const bool isHdr = hdrKind != StreamHdrKind::Sdr;
+    if (isHdr && !HasZscale()) {
         esyslog("vaapivideo/image: %.*s -- HDR pictures need FFmpeg's zscale filter (libzimg)",
                 static_cast<int>(label.size()), label.data());
         return nullptr;
     }
-    if (hdr && decoded->color_primaries == AVCOL_PRI_UNSPECIFIED) {
+    if (isHdr && decoded->color_primaries == AVCOL_PRI_UNSPECIFIED) {
         decoded->color_primaries = AVCOL_PRI_BT2020; // PQ and HLG are defined on BT.2020
     }
 
@@ -443,7 +444,7 @@ namespace {
     const int scaleHeight = swapsAxes ? fitWidth : fitHeight;
 
     // Premultiplying and then dropping the alpha composites the picture over black.
-    const std::string_view alphaStep = alpha ? "premultiply=inplace=1," : "";
+    const std::string_view alphaStep = hasAlpha ? "premultiply=inplace=1," : "";
     const auto convert = [&](std::string_view scaleStep,
                              AVPixelFormat format) -> std::unique_ptr<AVFrame, FreeAVFrame> {
         std::string chain = std::format("{}{}", alphaStep, scaleStep);
@@ -454,7 +455,7 @@ namespace {
         return RunOneShotFilter(decoded, chain, format, decoded->colorspace, decoded->color_range);
     };
     std::unique_ptr<AVFrame, FreeAVFrame> master;
-    if (hdr) {
+    if (isHdr) {
         // zscale keeps the transfer and converts the gamut in linear light; error diffusion hides the 16-to-10-bit
         // steps of a deep PNG.
         master = convert(std::format("zscale=w={}:h={}:f=lanczos:d=error_diffusion:p=2020:m=2020_ncl:r=limited",
@@ -470,7 +471,7 @@ namespace {
         }
         if (!master) {
             std::string scaleStep = std::format("scale={}:{}:flags={}", scaleWidth, scaleHeight, IMAGE_SCALE_FLAGS);
-            if (!rgb) {
+            if (!isRgb) {
                 scaleStep += std::format(":in_color_matrix={}:in_range={}", ScaleMatrixName(decoded->colorspace),
                                          decoded->color_range == AVCOL_RANGE_JPEG ? "pc" : "tv");
             }
@@ -483,16 +484,16 @@ namespace {
         return nullptr;
     }
     // Stamped, not trusted from the graph, as the presentation passes these to its own buffersrc.
-    master->colorspace = hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
+    master->colorspace = isHdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
     master->color_range = AVCOL_RANGE_MPEG;
-    master->color_primaries = hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
-    master->color_trc = hdr ? decoded->color_trc : AVCOL_TRC_BT709;
+    master->color_primaries = isHdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    master->color_trc = isHdr ? decoded->color_trc : AVCOL_TRC_BT709;
     master->sample_aspect_ratio = AVRational{.num = 1, .den = 1};
 
     auto image = std::make_shared<StillImage>();
     std::string transfer;
-    if (hdr) {
-        image->hdr = ExtractHdrInfo(master.get());
+    if (isHdr) {
+        image->hdrInfo = ExtractHdrInfo(master.get());
         image->peakNits = MeasurePeakNits(*master);
         transfer = std::format(" {} {:.0f} nits", hdrKind == StreamHdrKind::Hlg ? "HLG" : "PQ", image->peakNits);
     }
@@ -554,10 +555,11 @@ auto FillPlane16(uint8_t *plane, int linesize, int rows, uint16_t sample) -> voi
 
 namespace {
 
-/// A tile grid: its stream group and layout.
+/// A tile grid, read from its stream group by FindTileGrid().
 struct TileGrid {
-    const AVStreamGroup *group{nullptr};          ///< The tiles are its streams
-    const AVStreamGroupTileGrid *layout{nullptr}; ///< Placement of the tiles; nullptr = no grid
+    const AVPacketSideData *displayMatrix{nullptr}; ///< Orientation of the whole grid; nullptr = upright
+    const AVStreamGroupTileGrid *layout{nullptr};   ///< Placement of the tiles; nullptr = no grid
+    std::vector<const AVStream *> streams;          ///< The tiles, as the layout's idx counts them
 };
 
 /// Move every frame @p ctx has ready into @p tiles at the index in its pts, charged to @p pixelBudget; 0 or the decode
@@ -629,12 +631,12 @@ struct TileGrid {
     return tiles;
 }
 
-/// Copy @p tile into @p canvas at (@p x, @p y), clipped; both have the format @p desc. False if the position splits the
-/// chroma subsampling.
-[[nodiscard]] auto PasteTile(const AVFrame &tile, const AVFrame &canvas, int x, int y, const AVPixFmtDescriptor *desc)
-    -> bool {
-    const int alignX = (1 << desc->log2_chroma_w) - 1;
-    const int alignY = (1 << desc->log2_chroma_h) - 1;
+/// Copy @p tile into @p canvas at (@p x, @p y), clipped; both have the format @p descriptor. False if the position
+/// splits the chroma subsampling.
+[[nodiscard]] auto PasteTile(const AVFrame &tile, const AVFrame &canvas, int x, int y,
+                             const AVPixFmtDescriptor *descriptor) -> bool {
+    const int alignX = (1 << descriptor->log2_chroma_w) - 1;
+    const int alignY = (1 << descriptor->log2_chroma_h) - 1;
     if ((x & alignX) != 0 || (y & alignY) != 0) {
         return false;
     }
@@ -649,17 +651,17 @@ struct TileGrid {
     for (int plane = 0; plane < planes; ++plane) {
         // The plane's first component gives its sample step and subsampling (NV12 holds U and V in one plane).
         int component = 0;
-        while (std::cmp_less(component, desc->nb_components) &&
-               std::cmp_not_equal(desc->comp[component].plane, plane)) {
+        while (std::cmp_less(component, descriptor->nb_components) &&
+               std::cmp_not_equal(descriptor->comp[component].plane, plane)) {
             ++component;
         }
-        if (std::cmp_equal(component, desc->nb_components)) [[unlikely]] {
+        if (std::cmp_equal(component, descriptor->nb_components)) [[unlikely]] {
             return false;
         }
-        const bool chroma = component == 1 || component == 2;
-        const int shiftX = chroma ? desc->log2_chroma_w : 0;
-        const int shiftY = chroma ? desc->log2_chroma_h : 0;
-        const int step = desc->comp[component].step;
+        const bool isChroma = component == 1 || component == 2;
+        const int shiftX = isChroma ? descriptor->log2_chroma_w : 0;
+        const int shiftY = isChroma ? descriptor->log2_chroma_h : 0;
+        const int step = descriptor->comp[component].step;
         const int px0 = x0 >> shiftX;
         const int py0 = y0 >> shiftY;
         const int px1 = -((-x1) >> shiftX); // rounded up: an odd edge keeps its last chroma sample
@@ -674,8 +676,8 @@ struct TileGrid {
     return true;
 }
 
-/// Read the packet of each tile of @p grid into @p packets, indexed like the group's streams (a tile placed twice is
-/// one stream); false on failure.
+/// Read the packet of each tile of @p grid into @p packets, indexed like its streams (a tile placed twice is one
+/// stream); false on failure.
 [[nodiscard]] auto ReadTilePackets(AVFormatContext *formatCtx, const TileGrid &grid,
                                    std::vector<std::unique_ptr<AVPacket, FreeAVPacket>> &packets,
                                    const std::string &path) -> bool {
@@ -683,11 +685,11 @@ struct TileGrid {
     std::vector<size_t> tileOfStream(formatCtx->nb_streams, packets.size()); // packets.size() = not a tile
     for (unsigned i = 0; i < layout.nb_tiles; ++i) {
         const unsigned index = layout.offsets[i].idx;
-        if (index >= grid.group->nb_streams) [[unlikely]] {
+        if (index >= grid.streams.size()) [[unlikely]] {
             esyslog("vaapivideo/image: cannot show '%s' -- broken tile grid", path.c_str());
             return false;
         }
-        tileOfStream.at(static_cast<size_t>(grid.group->streams[index]->index)) = index;
+        tileOfStream.at(static_cast<size_t>(grid.streams.at(index)->index)) = index;
     }
     const std::unique_ptr<AVPacket, FreeAVPacket> packet{av_packet_alloc()};
     if (!packet) [[unlikely]] {
@@ -731,9 +733,9 @@ struct TileGrid {
         return nullptr;
     }
     // One decoder serves every tile, so they must share codec and parameter sets, as cameras write them.
-    const AVCodecParameters *codecpar = grid.group->streams[0]->codecpar;
-    for (unsigned i = 1; i < grid.group->nb_streams; ++i) {
-        const AVCodecParameters *other = grid.group->streams[i]->codecpar;
+    const AVCodecParameters *codecpar = grid.streams.front()->codecpar;
+    for (const AVStream *stream : grid.streams) {
+        const AVCodecParameters *other = stream->codecpar;
         if (other->codec_id != codecpar->codec_id || other->extradata_size != codecpar->extradata_size ||
             (codecpar->extradata_size > 0 &&
              std::memcmp(other->extradata, codecpar->extradata, static_cast<size_t>(codecpar->extradata_size)) != 0)) {
@@ -741,7 +743,7 @@ struct TileGrid {
             return nullptr;
         }
     }
-    std::vector<std::unique_ptr<AVPacket, FreeAVPacket>> packets(grid.group->nb_streams);
+    std::vector<std::unique_ptr<AVPacket, FreeAVPacket>> packets(grid.streams.size());
     if (!ReadTilePackets(formatCtx, grid, packets, path)) {
         return nullptr;
     }
@@ -750,9 +752,9 @@ struct TileGrid {
         return nullptr;
     }
     const auto format = static_cast<AVPixelFormat>(tiles.front()->format);
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
-    if (desc == nullptr ||
-        (desc->flags & (AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL)) != 0 ||
+    const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(format);
+    if (descriptor == nullptr ||
+        (descriptor->flags & (AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL)) != 0 ||
         !std::ranges::all_of(tiles, [format](const auto &tile) noexcept -> bool { return tile->format == format; }))
         [[unlikely]] {
         esyslog("vaapivideo/image: cannot show '%s' -- unusable tile format", path.c_str());
@@ -784,16 +786,13 @@ struct TileGrid {
     for (unsigned i = 0; i < layout.nb_tiles; ++i) {
         if (!PasteTile(*tiles.at(layout.offsets[i].idx), *canvas,
                        av_sat_sub32(layout.offsets[i].horizontal, layout.horizontal_offset),
-                       av_sat_sub32(layout.offsets[i].vertical, layout.vertical_offset), desc)) {
+                       av_sat_sub32(layout.offsets[i].vertical, layout.vertical_offset), descriptor)) {
             esyslog("vaapivideo/image: cannot show '%s' -- tile %u off the chroma grid", path.c_str(), i);
             return nullptr;
         }
     }
-    // The grid, not its tiles, carries the rotation (HEIF irot/imir). FFmpeg 7 does not export it.
-#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(61, 9, 100)
-    if (const AVPacketSideData *sideData =
-            av_packet_side_data_get(layout.coded_side_data, layout.nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
-        sideData != nullptr && sideData->size > 0) {
+    // The grid, not its tiles, carries the rotation (HEIF irot/imir).
+    if (const AVPacketSideData *sideData = grid.displayMatrix; sideData != nullptr && sideData->size > 0) {
         av_frame_remove_side_data(canvas.get(), AV_FRAME_DATA_DISPLAYMATRIX);
         if (const AVFrameSideData *copy =
                 av_frame_new_side_data(canvas.get(), AV_FRAME_DATA_DISPLAYMATRIX, sideData->size);
@@ -801,23 +800,39 @@ struct TileGrid {
             std::memcpy(copy->data, sideData->data, sideData->size);
         }
     }
-#endif
     return canvas;
 }
 
 /// The tile grid that is a HEIF or AVIF file's primary picture, as phone cameras write it; no layout for a single coded
 /// picture.
-[[nodiscard]] auto FindTileGrid(const AVFormatContext *formatCtx) noexcept -> TileGrid {
+[[nodiscard]] auto FindTileGrid(const AVFormatContext *formatCtx) -> TileGrid {
     for (unsigned i = 0; i < formatCtx->nb_stream_groups; ++i) {
         const AVStreamGroup *group = formatCtx->stream_groups[i];
-        if (group->type != AV_STREAM_GROUP_PARAMS_TILE_GRID || (group->disposition & AV_DISPOSITION_DEFAULT) == 0 ||
-            group->nb_streams == 0) {
+        if (group->type != AV_STREAM_GROUP_PARAMS_TILE_GRID || (group->disposition & AV_DISPOSITION_DEFAULT) == 0) {
             continue;
         }
+        TileGrid grid;
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access) -- C-API: AVStreamGroup.params, tagged by type
-        const AVStreamGroupTileGrid *layout = group->params.tile_grid;
-        if (layout != nullptr && layout->nb_tiles > 0) {
-            return {.group = group, .layout = layout};
+        grid.layout = group->params.tile_grid;
+        // FFmpeg 9.1 moved both to new fields and deprecates the old ones. FFmpeg 7 exports no side data.
+#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(63, 10, 100)
+        for (const AVStreamGroupEntry *entry : std::span{group->entries, group->nb_entries}) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access) -- C-API: a tile grid has only streams
+            grid.streams.push_back(entry->stream);
+        }
+        grid.displayMatrix =
+            av_packet_side_data_get(group->coded_side_data, group->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+#else
+        grid.streams.assign(group->streams, group->streams + group->nb_streams);
+#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(61, 9, 100)
+        if (grid.layout != nullptr) {
+            grid.displayMatrix = av_packet_side_data_get(grid.layout->coded_side_data, grid.layout->nb_coded_side_data,
+                                                         AV_PKT_DATA_DISPLAYMATRIX);
+        }
+#endif
+#endif
+        if (grid.layout != nullptr && grid.layout->nb_tiles > 0 && !grid.streams.empty()) {
+            return grid;
         }
     }
     return {};
@@ -861,10 +876,10 @@ auto AllocateBlackCanvas(int width, int height, AVPixelFormat format) -> std::un
 
 auto CanDecodeStill(AVCodecID codec) -> bool { return FindStillDecoder(codec) != nullptr; }
 
-auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stop,
-                          const std::atomic<bool> *interrupt) -> std::shared_ptr<const StillImage> {
+auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stopFlag,
+                          const std::atomic<bool> *interruptFlag) -> std::shared_ptr<const StillImage> {
     const std::string path = RedactUri(uri);
-    StillLoadAbort abort{.interruptFlag = interrupt, .stopFlag = stop};
+    StillLoadAbort abort{.interruptFlag = interruptFlag, .stopFlag = stopFlag};
     const auto slash = path.find_last_of('/');
     const std::string label = slash == std::string::npos ? path : path.substr(slash + 1);
     if (const TileGrid grid = FindTileGrid(formatCtx); grid.layout != nullptr) {
@@ -872,7 +887,7 @@ auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, cons
         if (!frame || InterruptStillLoad(&abort) != 0) {
             return nullptr;
         }
-        return BuildMaster(frame.get(), grid.group->streams[0]->codecpar, label);
+        return BuildMaster(frame.get(), grid.streams.front()->codecpar, label);
     }
     const int index = av_find_best_stream(formatCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (index < 0) {
@@ -921,11 +936,11 @@ auto LoadStillFromPacket(const AVPacket *packet, const AVCodecParameters *codecp
     return frame ? BuildMaster(frame.get(), codecpar, "cover art") : nullptr;
 }
 
-auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stop, const std::atomic<bool> *interrupt,
+auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stopFlag, const std::atomic<bool> *interruptFlag,
                       int *openError) -> std::shared_ptr<const StillImage> {
     const std::string path{uri};
     // Declared before the context it serves, so it outlives the close.
-    StillLoadAbort abort{.interruptFlag = interrupt, .stopFlag = stop};
+    StillLoadAbort abort{.interruptFlag = interruptFlag, .stopFlag = stopFlag};
     AVFormatContext *raw = avformat_alloc_context();
     if (raw == nullptr) [[unlikely]] {
         return nullptr;
@@ -953,12 +968,12 @@ auto LoadStillFromUri(std::string_view uri, const std::atomic<bool> *stop, const
     }
     const std::unique_ptr<AVFormatContext, FreeAVFormatContext> formatCtx{raw};
     // No avformat_find_stream_info(): picture demuxers know the codec, and probing would decode the picture twice.
-    return LoadStillFromDemuxer(formatCtx.get(), uri, stop, interrupt);
+    return LoadStillFromDemuxer(formatCtx.get(), uri, stopFlag, interruptFlag);
 }
 
 auto RenderStillCanvas(const StillImage *image, const StillCanvasSpec &spec) -> std::unique_ptr<AVFrame, FreeAVFrame> {
     const AVFrame *master = (image != nullptr) ? image->frame.get() : nullptr;
-    const bool hdrMaster = master != nullptr && image->hdr.kind != StreamHdrKind::Sdr;
+    const bool hdrMaster = master != nullptr && image->hdrInfo.kind != StreamHdrKind::Sdr;
     const bool keepHdr = hdrMaster && spec.hdrOutput;
     const AVPixelFormat format = keepHdr ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
     auto canvas = AllocateBlackCanvas(spec.width, spec.height, format);
@@ -966,11 +981,11 @@ auto RenderStillCanvas(const StillImage *image, const StillCanvasSpec &spec) -> 
         return canvas;
     }
     // The fit runs in output pixels: the pixel aspect narrows a square-pixel picture on anamorphic SD.
-    const AspectRatio par = spec.pixelAspect;
-    const uint32_t parNum = par.num > 0 ? par.num : 1;
-    const uint32_t parDen = par.den > 0 ? par.den : 1;
-    const auto placement = FitVideoToRect(static_cast<uint32_t>(master->width) * parDen,
-                                          static_cast<uint32_t>(master->height) * parNum, spec.box);
+    const AspectRatio pixelAspect = spec.pixelAspect;
+    const uint32_t aspectNum = pixelAspect.num > 0 ? pixelAspect.num : 1;
+    const uint32_t aspectDen = pixelAspect.den > 0 ? pixelAspect.den : 1;
+    const auto placement = FitVideoToRect(static_cast<uint32_t>(master->width) * aspectDen,
+                                          static_cast<uint32_t>(master->height) * aspectNum, spec.box);
     if (placement.width == 0) [[unlikely]] {
         return canvas;
     }

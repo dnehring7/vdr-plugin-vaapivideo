@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file stream.cpp
  * @brief Codec detection, minimal SPS peek, backend table lookup and decoder choice.
@@ -59,6 +59,9 @@ constexpr std::array<AVCodecID, 6> STREAM_AUDIO_PASSTHROUGH_TABLE{{
     AV_CODEC_ID_AC4,
     AV_CODEC_ID_MPEGH_3D_AUDIO,
 }};
+
+/// Frame threads of a software decoder; each but the first delays the picture by a frame.
+constexpr int STREAM_FRAME_THREADS = 4;
 
 /// GpuCaps flag per codec, profile and bit depth: the first matching row wins, so the most specific go first.
 constexpr std::array<VideoBackendCap, 11> STREAM_VIDEO_BACKEND_TABLE{{
@@ -165,13 +168,23 @@ auto CreateVideoDecoder(const VideoDecoderChoice &choice, const AVBufferRef *hwD
     -> std::unique_ptr<AVCodecContext, FreeAVCodecContext> {
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> ctx{avcodec_alloc_context3(choice.codec)};
     if (ctx && choice.hardware) {
-        // The GPU parallelizes the decode itself; slice threads would only contend on the VA driver. In software
-        // thread_count stays at lavc's auto (libdav1d honors it via FF_CODEC_CAP_AUTO_THREADS).
+        // The GPU parallelizes the decode itself; slice threads would only contend on the VA driver.
         ctx->thread_count = 1;
         ctx->get_format = SelectVaapiPixelFormat;
         ctx->hw_device_ctx = av_buffer_ref(hwDeviceRef);
         if (ctx->hw_device_ctx == nullptr) [[unlikely]] {
             return nullptr;
+        }
+    } else if (ctx) {
+        // Frame threads where the decoder has them: most encoders write one slice, which slice threads cannot split,
+        // and frame threads decode on while the calling thread filters. Not auto (0), as each adds delay. Auto is for
+        // the decoders with threads of their own, as VVC and libdav1d, since lavc's default is a single one.
+        if ((choice.codec->capabilities & AV_CODEC_CAP_FRAME_THREADS) != 0) {
+            ctx->thread_count = STREAM_FRAME_THREADS;
+            ctx->thread_type = FF_THREAD_FRAME;
+        } else {
+            ctx->thread_count = 0;
+            ctx->thread_type = FF_THREAD_SLICE;
         }
     }
     return ctx;
@@ -297,24 +310,24 @@ template <typename SyncPredicate>
 [[nodiscard]] auto Mp2FrameLength(uint32_t header) noexcept -> size_t {
     const uint32_t versionBits = (header >> 19) & 0x03; // 00=MPEG2.5, 01=reserved, 10=MPEG2, 11=MPEG1
     const uint32_t layerBits = (header >> 17) & 0x03;   // 00=reserved, 01=III, 10=II, 11=I
-    const uint32_t bitrateIndex = (header >> 12) & 0x0F;
+    const uint32_t bitRateIndex = (header >> 12) & 0x0F;
     const uint32_t sampleRateIndex = (header >> 10) & 0x03;
     const uint32_t padding = (header >> 9) & 0x01;
 
-    if (versionBits < 2 || layerBits != 2 || bitrateIndex == 0 || bitrateIndex == 15 || sampleRateIndex == 3) {
+    if (versionBits < 2 || layerBits != 2 || bitRateIndex == 0 || bitRateIndex == 15 || sampleRateIndex == 3) {
         return 0;
     }
 
-    constexpr std::array<std::array<uint16_t, 14>, 2> kBitrateKbps{{
+    constexpr std::array<std::array<uint16_t, 14>, 2> kBitRateKbps{{
         {8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},      // MPEG2 LSF
         {32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384}, // MPEG1
     }};
     constexpr std::array<uint32_t, 3> kMpeg1SampleRates{44100, 48000, 32000};
 
     const size_t isMpeg1 = versionBits == 3 ? 1 : 0;
-    const uint32_t bitrate = static_cast<uint32_t>(kBitrateKbps.at(isMpeg1).at(bitrateIndex - 1)) * 1000U;
+    const uint32_t bitRate = static_cast<uint32_t>(kBitRateKbps.at(isMpeg1).at(bitRateIndex - 1)) * 1000U;
     const uint32_t sampleRate = kMpeg1SampleRates.at(sampleRateIndex) / (isMpeg1 != 0 ? 1U : 2U); // LSF halves the rate
-    return (144U * bitrate / sampleRate) + padding; // 144 = 1152 samples / 8 bits
+    return (144U * bitRate / sampleRate) + padding; // 144 = 1152 samples / 8 bits
 }
 
 } // namespace
@@ -576,11 +589,9 @@ namespace {
 /// Bounds-checked bitstream reader. An overrun returns 0 and is sticky: check HasOverrun() before using the values.
 class cBitReader {
   public:
-    /// Reads @p bytes, which must outlive the reader.
-    explicit cBitReader(std::span<const uint8_t> bytes) noexcept : data{bytes} {}
+    explicit cBitReader(std::span<const uint8_t> bytes) noexcept : data{bytes} {} ///< Borrows @p bytes
 
-    /// True once a read or skip ran past the end.
-    [[nodiscard]] auto HasOverrun() const noexcept -> bool { return overran; }
+    [[nodiscard]] auto HasOverrun() const noexcept -> bool { return overran; } ///< A read or skip ran past the end
 
     /// Read @p n bits (0 to 32), MSB first.
     [[nodiscard]] auto ReadBits(int n) noexcept -> uint32_t {
@@ -727,10 +738,10 @@ class cBitReader {
 [[nodiscard]] auto StripEmulationBytes(std::span<const uint8_t> nal) noexcept -> std::vector<uint8_t> {
     std::vector<uint8_t> rbsp;
     rbsp.reserve(nal.size());
-    const size_t n = nal.size();
-    for (size_t i = 0; i < n; ++i) {
+    const size_t size = nal.size();
+    for (size_t i = 0; i < size; ++i) {
         // Only 0x00..0x03 may follow (H.264 sec.7.4.1.1); anything else is malformed.
-        if (i + 3 < n && nal[i] == 0x00 && nal[i + 1] == 0x00 && nal[i + 2] == 0x03 && nal[i + 3] <= 0x03) {
+        if (i + 3 < size && nal[i] == 0x00 && nal[i + 1] == 0x00 && nal[i + 2] == 0x03 && nal[i + 3] <= 0x03) {
             rbsp.push_back(0x00);
             rbsp.push_back(0x00);
             i += 2; // skip the 0x03

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file config.cpp
  * @brief Resolution parsing and setup.conf load/store.
@@ -149,7 +149,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< Largest width ParseReso
         return std::nullopt;
     }
     HyperionServerAddress address{.host = server, .port = CONFIG_HYPERION_PORT_DEFAULT};
-    bool ipv6 = false;
+    bool isIpv6 = false;
     if (server.starts_with('[')) {
         const size_t close = server.find(']');
         const std::string_view rest = close == std::string_view::npos ? "" : server.substr(close + 1);
@@ -160,11 +160,11 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< Largest width ParseReso
         if (!rest.empty()) {
             address.port = rest.substr(1);
         }
-        ipv6 = true;
+        isIpv6 = true;
     } else if (const size_t colon = server.find(':'); colon != std::string_view::npos) {
         // Several colons make a bare IPv6 address, which takes the default port.
-        ipv6 = server.rfind(':') != colon;
-        if (!ipv6) {
+        isIpv6 = server.rfind(':') != colon;
+        if (!isIpv6) {
             address.host = server.substr(0, colon);
             address.port = server.substr(colon + 1);
         }
@@ -172,11 +172,11 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< Largest width ParseReso
 
     unsigned port = 0;
     const char *const portEnd = std::to_address(address.port.end());
-    if (const auto [end, error] = std::from_chars(std::to_address(address.port.begin()), portEnd, port);
-        error != std::errc{} || end != portEnd || port == 0 || port > 65535) {
+    if (const auto [end, ec] = std::from_chars(std::to_address(address.port.begin()), portEnd, port);
+        ec != std::errc{} || end != portEnd || port == 0 || port > 65535) {
         return std::nullopt;
     }
-    if (!ipv6) {
+    if (!isIpv6) {
         return !address.host.empty() && address.host.find_first_not_of(kNameChars) == std::string_view::npos
                    ? std::optional{address}
                    : std::nullopt;
@@ -238,7 +238,7 @@ namespace {
             zoom += std::format("{}{}=+{:.1f}%", i == 0 ? "" : " ", i + 1, static_cast<double>(level) / 10.0);
         }
     }
-    // A hardware denoise/sharpen shows its strength ("hardware:4").
+    // A hardware denoise/sharpen shows its strength ("on (HW):4").
     const auto withLevel = [](const char *name, bool hardware, const std::atomic<int> &level) -> std::string {
         return hardware ? std::format("{}:{}", name, level.load(std::memory_order_relaxed)) : std::string{name};
     };
@@ -359,12 +359,12 @@ auto RejectValue(const char *key, const char *value, std::string_view why) -> vo
 
 /// Accepts only VDR's 0 and 1: anything else is a corrupt line, not a false.
 auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &target) -> void {
-    const std::string_view v{value};
-    if (v != "0" && v != "1") [[unlikely]] {
+    const std::string_view text{value};
+    if (text != "0" && text != "1") [[unlikely]] {
         RejectValue(key, value, "is not 0 or 1");
         return;
     }
-    target.store(v == "1", std::memory_order_relaxed);
+    target.store(text == "1", std::memory_order_relaxed);
 }
 
 /// Relaxed store: every consumer re-reads the value on its own (latency per frame, zoom and strengths per graph build).

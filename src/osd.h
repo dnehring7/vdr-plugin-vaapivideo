@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file osd.h
  * @brief OSD overlay using DRM dumb buffers on the KMS OSD plane.
@@ -65,8 +65,7 @@ class cVaapiOsdProvider : public cOsdProvider {
     /// The registered provider, or nullptr. SVDRP DETA/ATTA swaps the display under it, as VDR has no hook to detach a
     /// provider.
     [[nodiscard]] static auto GetInstance() noexcept -> cVaapiOsdProvider * { return instance; }
-    /// Create the provider for @p displayArg (null while detached); VDR installs and owns it.
-    static auto Register(cVaapiDisplay *displayArg) -> void;
+    static auto Register(cVaapiDisplay *displayArg) -> void; ///< Create it, owned by VDR; null while detached
 
     // ========================================================================
     // === DISPLAY ATTACHMENT ===
@@ -103,11 +102,9 @@ class cVaapiOsdProvider : public cOsdProvider {
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    /// Borrowed, null while detached. Atomic, as the SVDRP thread swaps it while other threads read it.
-    std::atomic<cVaapiDisplay *> display{nullptr};
+    std::atomic<cVaapiDisplay *> display{nullptr};       ///< Borrowed; null while detached. Atomic: SVDRP swaps it.
     static inline cVaapiOsdProvider *instance = nullptr; ///< See GetInstance(); VDR owns the object
-    /// Shared with every cVaapiOsd, which may outlive the provider.
-    std::shared_ptr<OsdProviderState> state{std::make_shared<OsdProviderState>()};
+    std::shared_ptr<OsdProviderState> state{std::make_shared<OsdProviderState>()}; ///< An OSD may outlive the provider
 };
 
 // ============================================================================
@@ -151,10 +148,9 @@ class cVaapiOsd : public cOsd {
     // ========================================================================
     // === DUMB BUFFER ===
     // ========================================================================
-    [[nodiscard]] auto Allocate() -> bool; ///< Call once after construction, as CreateOsd() does
-    /// Create, register and map the buffer; false on failure, with nothing left allocated.
-    [[nodiscard]] auto CreateDumbBuffer() -> bool;
-    auto DestroyDumbBuffer() -> void; ///< Idempotent; undoes CreateDumbBuffer() in reverse order
+    [[nodiscard]] auto Allocate() -> bool;         ///< Call once after construction, as CreateOsd() does
+    [[nodiscard]] auto CreateDumbBuffer() -> bool; ///< Create, register and map it; a failure leaves nothing behind
+    auto DestroyDumbBuffer() -> void;              ///< Idempotent; undoes CreateDumbBuffer() in reverse order
 
     // ========================================================================
     // === FRAMEBUFFER GEOMETRY ===

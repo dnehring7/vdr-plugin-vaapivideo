@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Dirk Nehring <dnehring@gmx.net>
+// Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file device.h
  * @brief VDR device integration, PES routing, and lifecycle.
@@ -74,10 +74,9 @@ enum class PlaybackSource : uint8_t {
 
 /// What the stream currently playing wants from the output.
 struct StreamModeRequest {
-    uint32_t height{}; ///< Coded frame height (px)
-    /// VPP *output* rate: the field rate when the chain deinterlaces, so 1080i25 is 50000. 0: unmatchable.
-    uint32_t rateMilliHz{};
-    uint32_t width{}; ///< Coded frame width (px)
+    uint32_t height{};      ///< Coded frame height (px)
+    uint32_t rateMilliHz{}; ///< VPP *output* rate: field rate when deinterlacing, 50000 for 1080i25; 0 = unmatchable
+    uint32_t width{};       ///< Coded frame width (px)
 
     /// Field-wise equality, for the stability gate.
     [[nodiscard]] auto operator==(const StreamModeRequest &other) const noexcept -> bool = default;
@@ -124,9 +123,8 @@ class cDrmDevices {
 /// stays closed until the first primary promotion or Attach().
 class cVaapiDevice : public cDevice {
   public:
-    cVaapiDevice(); ///< No hardware yet: Initialize() opens it
-    /// Demotes itself before freeing anything, so VDR routes nothing into a half-destroyed device.
-    ~cVaapiDevice() noexcept override;
+    cVaapiDevice();                    ///< No hardware yet: Initialize() opens it
+    ~cVaapiDevice() noexcept override; ///< Demotes itself first, so VDR routes nothing into a half-destroyed device
     ///@{
     cVaapiDevice(const cVaapiDevice &) = delete; ///< VDR's device registry owns it by address: no copies, no moves
     cVaapiDevice(cVaapiDevice &&) noexcept = delete;
@@ -137,8 +135,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === LIFECYCLE ===
     // ========================================================================
-    /// Open the hardware and start the subsystem threads with the arguments Initialize() latched.
-    [[nodiscard]] auto Attach() -> bool;
+    [[nodiscard]] auto Attach() -> bool; ///< Open the hardware and start the subsystems with Initialize()'s arguments
     /// Stop all threads and release the hardware; Attach() resumes. False when yielding VDR's VT to the text console
     /// failed: the hardware IS released, but the user must press `Ctrl+Alt+F<n>` (or grant CAP_SYS_TTY_CONFIG).
     auto Detach() -> bool;
@@ -160,10 +157,8 @@ class cVaapiDevice : public cDevice {
     // === PLUGIN SERVICES ===
     // ========================================================================
     auto FindZapCache() -> void; ///< Fetch zapcache's splice service; called from Start()
-    /// The FirstPicture service value; 0 while no live picture can come (detached or not primary).
-    [[nodiscard]] auto GetFirstPicture() const noexcept -> uint64_t;
-    /// The picture-in-picture window; while detached it opens nothing.
-    [[nodiscard]] auto GetPip() const noexcept -> cVaapiPip & { return *pip; }
+    [[nodiscard]] auto GetFirstPicture() const noexcept -> uint64_t; ///< FirstPicture value; 0 while none can come
+    [[nodiscard]] auto GetPip() const noexcept -> cVaapiPip & { return *pip; } ///< Opens nothing while detached
 
     // ========================================================================
     // === ZOOM AND VIDEO FILTERS ===
@@ -194,8 +189,7 @@ class cVaapiDevice : public cDevice {
     /// Playback stopped: arm a deadline that hands a non-default mode back. Deferred because VDR emits pmNone right
     /// before pmAudioVideo on a zap; anything that decodes disarms it.
     auto ArmIdleModeRestore() -> void;
-    /// Mode inventory, active mode and current decision as text for SVDRP MODE.
-    [[nodiscard]] auto BuildDisplayModeReport() const -> std::string;
+    [[nodiscard]] auto BuildDisplayModeReport() const -> std::string; ///< Modes and current decision, for SVDRP MODE
     /// Drop a stability-gate candidate at a stream boundary: it would mature after a zap and reprogram the CRTC for a
     /// stream that is gone. The next graph build republishes a stable format.
     auto DisarmMode() -> void;
@@ -204,25 +198,19 @@ class cVaapiDevice : public cDevice {
     auto EvaluateDisplayMode(const StreamModeRequest &request, PlaybackSource source, bool immediate) -> void;
     /// Refresh rate programmed on the CRTC; the `--resolution` rate while the display is unavailable.
     [[nodiscard]] auto GetActiveRefreshMilliHz() const noexcept -> uint32_t;
-    /// Which playback path is feeding the device right now.
-    [[nodiscard]] auto GetPlaybackSource() const noexcept -> PlaybackSource;
+    [[nodiscard]] auto GetPlaybackSource() const noexcept -> PlaybackSource; ///< The path that feeds the device now
     /// Decoder hook: publish the stream format seen after a filter-graph build, through the stability gate.
     auto NotifyStreamFormat(const StreamModeRequest &request) -> void;
-    /// Decode-loop tick: mature the candidate NotifyStreamFormat() armed, as a steady stream publishes only once.
-    auto PollPendingDisplayMode() -> void;
-    /// Re-run the last request through the just edited policy, without waiting for the next stream event.
-    auto ReevaluateDisplayMode() -> void;
-    /// Return to the mode selected at attach and forget the debounce state.
-    auto ResetDisplayMode() -> void;
+    auto PollPendingDisplayMode() -> void; ///< Decode-loop tick for the candidate: a steady stream reports only once
+    auto ReevaluateDisplayMode() -> void;  ///< Re-run the last request through the just edited policy
+    auto ResetDisplayMode() -> void;       ///< Return to the mode selected at attach and forget the debounce state
 
     // ========================================================================
     // === MEDIAPLAYER FEED ===
     // ========================================================================
     // Entry points for the libavformat mediaplayer, which never touches the decoder or audioProcessor itself.
-    /// Flush when an entry closes or fails to open: nothing of it survives.
-    auto ClearForMediaplayer() -> void;
-    /// Flush at a seek inside the entry: the A/V offset survives, see cVaapiDecoder::FlushForSeek().
-    auto FlushForSeek() -> void;
+    auto ClearForMediaplayer() -> void; ///< Flush when an entry closes or fails to open: nothing of it survives
+    auto FlushForSeek() -> void;        ///< Flush at a seek inside the entry; see cVaapiDecoder::FlushForSeek()
     /// Audio master clock in 90 kHz ticks; AV_NOPTS_VALUE until audio anchors and after Clear().
     [[nodiscard]] auto GetAudioClock() const noexcept -> int64_t;
     /// Un-presented work: decode queue, decoded reserve, pending codec drain, display backlog and unplayed audio. 0
@@ -260,8 +248,7 @@ class cVaapiDevice : public cDevice {
     /// ClearStill() or ClearForMediaplayer(). False when it never reached the display queue. Not for the main thread:
     /// slow.
     [[nodiscard]] auto PresentStill(std::shared_ptr<const StillImage> image, std::string caption) -> bool;
-    /// Have the decoder tick repaint the held still after a changed HDR setting, which moves no mode generation.
-    auto RepaintHeldStill() -> void;
+    auto RepaintHeldStill() -> void; ///< Repaint it from the decoder tick: an HDR setting moves no mode generation
 
     // ========================================================================
     // === cDevice OVERRIDES (public) ===
@@ -282,12 +269,10 @@ class cVaapiDevice : public cDevice {
         -> int64_t override; ///< Playback position in 90 kHz ticks (video PTS, else audio); -1 = unknown
     auto GetVideoSize(int &Width, int &Height, double &VideoAspect)
         -> void override; ///< Active video stream resolution; 0x0 until a frame decodes
-    /// SVDRP GRAB: snapshot the displayed video and OSD as PNM (Jpeg=false) or JPEG, malloc()'d as VDR free()s it.
     [[nodiscard]] auto GrabImage(int &Size, bool Jpeg = true, int Quality = -1, int SizeX = -1, int SizeY = -1)
-        -> uchar * override;
+        -> uchar * override; ///< SVDRP GRAB: the displayed video and OSD as PNM or JPEG, malloc()'d as VDR free()s it
     [[nodiscard]] auto HasDecoder() const -> bool override; ///< True when a VAAPI codec context is open and ready
-    /// Drop the queued audio tail. Persistent mute is VDR's SetVolumeDevice(0).
-    auto Mute() -> void override;
+    auto Mute() -> void override; ///< Drop the queued audio tail. Persistent mute is VDR's SetVolumeDevice(0).
     auto Play() -> void override; ///< Resume normal playback: clear trick speed and unpause
     [[nodiscard]] auto PlayTs(const uchar *Data, int Length, bool VideoOnly = false)
         -> int override; ///< Live switch with zapcache: its buffered TS first
@@ -345,8 +330,7 @@ class cVaapiDevice : public cDevice {
     auto ArmModeLocked(const StreamModeRequest &request, uint64_t nowMs, uint64_t dueMs) -> void;
     /// Disarm the stability window. With ArmModeLocked() the only writer, so due time and modeCandidate agree.
     auto DisarmModeLocked() -> void;
-    /// Hand the output back to defaultMode when mode switching is not in charge of the current source.
-    auto ResetDisplayModeLocked(uint64_t nowMs) -> void;
+    auto ResetDisplayModeLocked(uint64_t nowMs) -> void; ///< Back to defaultMode where mode switching is not in charge
     [[nodiscard]] auto SelectStereoTwinLocked(const drmModeModeInfo &mode) const
         -> drmModeModeInfo; ///< @p mode's 3D twin for mediaStereo3d if the connector has one, else @p mode
 
@@ -355,19 +339,16 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     /// Whether a still of @p kind may go out as HDR: hdrMode, the KMS prerequisites and (Auto) the sink's EDID.
     [[nodiscard]] auto IsHdrStillAllowed(StreamHdrKind kind) const noexcept -> bool;
-    /// Render and queue the held still for the current output mode. Caller holds stillMutex.
-    [[nodiscard]] auto PaintHeldStillLocked() -> bool;
+    [[nodiscard]] auto PaintHeldStillLocked() -> bool; ///< Queue the held still for the current mode (stillMutex held)
     auto PollHeldStill() -> void; ///< Decoder tick: repaint the held still and radio splash a mode change dropped
 
     // ========================================================================
     // === HARDWARE ===
     // ========================================================================
-    /// Open the hardware and start the subsystems. The attachState CAS rejects a double attach.
-    [[nodiscard]] auto AttachHardware() -> bool;
-    auto CloseHardware() -> void;     ///< Close VAAPI device reference and DRM file descriptor
-    auto DestroySubsystems() -> void; ///< Shut down the subsystems in dependency order
-    /// Release DRM/VAAPI/ALSA/OSD without touching cControl or the VT, as SetPlayMode(pmExtern) needs it.
-    auto DetachHardware() -> void;
+    [[nodiscard]] auto AttachHardware() -> bool; ///< Open the hardware, start the subsystems; refuses a double attach
+    auto CloseHardware() -> void;                ///< Close VAAPI device reference and DRM file descriptor
+    auto DestroySubsystems() -> void;            ///< Shut down the subsystems in dependency order
+    auto DetachHardware() -> void; ///< Release DRM/VAAPI/ALSA/OSD for SetPlayMode(pmExtern); cControl and the VT stay
     [[nodiscard]] auto LoadGpuCaps(std::string_view renderNode)
         -> bool;                               ///< Query VAAPI decode profiles and VPP filter capabilities
     [[nodiscard]] auto OpenHardware() -> bool; ///< Open DRM fd, create VAAPI hw device context, find render node
@@ -386,8 +367,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     /// Log and re-detect audio on a track change. @p enteringDolby: currentAudioTrack is not assigned yet.
     auto HandleAudioTrackChange(bool enteringDolby) -> void;
-    /// Drop the cached audio codec id and any in-flight 2-of-2 confirmation, so the next PlayAudio() re-runs detection.
-    auto ResetAudioCodecState() -> void;
+    auto ResetAudioCodecState() -> void; ///< Drop the codec id and a half confirmed one, so PlayAudio() detects anew
 
     // ========================================================================
     // === PES TIMELINE ===
@@ -409,8 +389,7 @@ class cVaapiDevice : public cDevice {
     // === REPLAY FEED ===
     // ========================================================================
 #if APIVERSNUM >= 30014
-    /// End the draining state (DrainDevice() contract); @p by names the caller in the log if a drain was pending.
-    auto CancelEosDrain(const char *by) noexcept -> void;
+    auto CancelEosDrain(const char *by) noexcept -> void; ///< End DrainDevice(); logs @p by if a drain was pending
 #endif
     /// Poll() gate: true when the decoder can take another packet. Trick mode (@p currentSpeed != 0) also waits for the
     /// per-frame pacing timer; normal play also checks the audio high-water and the trick-exit grace.
@@ -421,8 +400,7 @@ class cVaapiDevice : public cDevice {
     /// PlayAudio()'s trick branch for an audio-only replay: paces cDvbPlayer's feed and latches the step PTS for
     /// GetSTC(). 0 while the step is not due.
     [[nodiscard]] auto PlayTrickAudio(const uchar *Data, int Length) -> int;
-    /// Clear lastReplayAudioPts; call on every replay-audio timeline reset.
-    auto ResetReplayAudioPts() noexcept -> void;
+    auto ResetReplayAudioPts() noexcept -> void; ///< Clear lastReplayAudioPts on every replay-audio timeline reset
 
     // ========================================================================
     // === BLACK FRAMES AND NO-VIDEO SCREENS ===
@@ -430,10 +408,8 @@ class cVaapiDevice : public cDevice {
     /// Radio splash text (channel name and present EPG title); reports the present event id (0 = none). Live only, else
     /// empty, which means plain black. Takes VDR's Channels/Schedules read locks.
     [[nodiscard]] auto BuildRadioSplashText(uint32_t &presentEventId) const -> std::string;
-    /// True iff the current channel carries a CA id: the encrypted watchdog's case, not the radio splash's.
-    [[nodiscard]] static auto IsChannelEncrypted() -> bool;
-    /// Decode-loop tick: once the grace elapses on a live channel with nothing decoding, show the encrypted notice.
-    auto PollEncryptedNotice() -> void;
+    [[nodiscard]] static auto IsChannelEncrypted() -> bool; ///< The current channel has a CA id: notice, not splash
+    auto PollEncryptedNotice() -> void; ///< Decode-loop tick: show the notice when nothing decodes within the grace
     /// Decode-loop tick: resolves radio versus encrypted and refreshes the splash. PlayAudio() only raises
     /// radioCheckPending: it runs under cDevice::mutexReceiver, which GetDevice()->Priority() takes under the Channels
     /// lock needed here (inversion).
@@ -447,9 +423,9 @@ class cVaapiDevice : public cDevice {
     auto ShowEncryptedNotice() -> void;
     /// Queue a black frame, optionally with centered text. False when it never reached the display queue.
     [[nodiscard]] auto SubmitBlackFrame(std::string_view centerText = {}) -> bool;
-    /// Upload @p swFrame (output-size NV12 or P010) to a one-shot VAAPI surface and queue it with @p hdr staged for the
-    /// same commit. False when it never reached the display queue.
-    [[nodiscard]] auto SubmitSoftwareFrame(const AVFrame *swFrame, const HdrStreamInfo &hdr) -> bool;
+    /// Upload @p swFrame (output-size NV12 or P010) to a one-shot VAAPI surface and queue it with @p hdrInfo staged for
+    /// the same commit. False when it never reached the display queue.
+    [[nodiscard]] auto SubmitSoftwareFrame(const AVFrame *swFrame, const HdrStreamInfo &hdrInfo) -> bool;
 
     // ========================================================================
     // === STREAM-START TRACE ===
@@ -462,18 +438,15 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === SYNCHRONIZATION ===
     // ========================================================================
-    cMutex audioVolumeMutex; ///< Orders SetVolumeDevice() against attach publication
-    /// Guards the display-mode debounce state and the connector mode lists (decode, player, main and SVDRP threads).
-    mutable cMutex displayModeMutex;
-    /// Guards the held still and serializes still renders: no repaint lands over a newer one. Before vaDriverMutex.
-    cMutex stillMutex;
+    cMutex audioVolumeMutex;         ///< Orders SetVolumeDevice() against attach publication
+    mutable cMutex displayModeMutex; ///< Guards the display-mode debounce state and the connector mode lists
+    cMutex stillMutex; ///< Guards the held still; no repaint lands over a newer one. Before vaDriverMutex.
 
     // ========================================================================
     // === LIFECYCLE ===
     // ========================================================================
-    std::atomic<int> attachState{0}; ///< 0=detached, 1=attach or detach in progress, 2=ready
-    /// From a hardware-releasing SetPlayMode(pmExtern) to the next SetPlayMode(), which then re-attaches.
-    std::atomic<bool> externActive{false};
+    std::atomic<int> attachState{0};       ///< 0=detached, 1=attach or detach in progress, 2=ready
+    std::atomic<bool> externActive{false}; ///< SetPlayMode(pmExtern) released the hardware; the next call re-attaches
     std::atomic<bool> startupComplete{false}; ///< Set by MarkStartupComplete()
 
     // ========================================================================
@@ -487,8 +460,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === AUDIO PASSTHROUGH ===
     // ========================================================================
-    /// What TogglePassthrough() turns back on: the mode it last left.
-    std::atomic<PassthroughMode> passthroughResumeMode{PassthroughMode::Auto};
+    std::atomic<PassthroughMode> passthroughResumeMode{PassthroughMode::Auto}; ///< Mode TogglePassthrough() returns to
 
     // ========================================================================
     // === DISPLAY MODE ===
@@ -515,8 +487,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === MEDIAPLAYER FEED ===
     // ========================================================================
-    /// The mediaplayer owns audio and its track switches: HandleAudioTrackChange() stands down.
-    std::atomic<bool> mediaplayerAudioActive{false};
+    std::atomic<bool> mediaplayerAudioActive{false}; ///< Mediaplayer audio: HandleAudioTrackChange() stands down
 
     // ========================================================================
     // === STILL PICTURES ===
@@ -532,15 +503,14 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === HARDWARE ===
     // ========================================================================
-    std::string audioDevice;   ///< ALSA device name
-    uint32_t connectorId{};    ///< DRM connector ID
-    std::string connectorName; ///< Selected connector: -c or auto-latched; empty = auto
-    /// connectorName came from -c and is sticky; DetachHardware() clears an auto-latched one.
-    bool connectorUserSupplied{false};
-    uint32_t crtcId{};           ///< DRM CRTC ID
-    int drmFd{-1};               ///< DRM primary node fd
-    std::string drmPath;         ///< DRM primary device path
-    VaapiContext vaapiContext{}; ///< Shared VAAPI context
+    std::string audioDevice;           ///< ALSA device name
+    uint32_t connectorId{};            ///< DRM connector ID
+    std::string connectorName;         ///< Selected connector: -c or auto-latched; empty = auto
+    bool connectorUserSupplied{false}; ///< From -c: connectorName stays; DetachHardware() clears only a latched one
+    uint32_t crtcId{};                 ///< DRM CRTC ID
+    int drmFd{-1};                     ///< DRM primary node fd
+    std::string drmPath;               ///< DRM primary device path
+    VaapiContext vaapiContext{};       ///< Shared VAAPI context
 
     // ========================================================================
     // === AUDIO CODEC DETECTION ===
@@ -548,11 +518,9 @@ class cVaapiDevice : public cDevice {
     std::atomic<AVCodecID> audioCandidate{AV_CODEC_ID_NONE}; ///< Pending 2-of-2 audio codec confirm
     std::atomic<int> audioCandidateCount{0};                 ///< Confirmation count for audioCandidate
     std::atomic<AVCodecID> audioCodecId{AV_CODEC_ID_NONE};   ///< Active audio codec
-    /// AAC-LATM fallback window for DetectAudioCodec(). Owned by the PlayAudio() feed thread; see audioDetectGen.
-    std::vector<uint8_t> audioDetectBuffer;
-    /// Bumped by ResetAudioCodecState() to invalidate the window across threads.
-    std::atomic<uint32_t> audioDetectGen{0};
-    uint32_t audioDetectGenSeen{}; ///< PlayAudio()'s last-seen audioDetectGen; a mismatch clears the window
+    std::vector<uint8_t> audioDetectBuffer;  ///< AAC-LATM fallback window. PlayAudio() thread only; see audioDetectGen.
+    std::atomic<uint32_t> audioDetectGen{0}; ///< Bumped by ResetAudioCodecState() to void the window across threads
+    uint32_t audioDetectGenSeen{};           ///< PlayAudio()'s last-seen audioDetectGen; a mismatch clears the window
     /// Detection runs against a FRESH stream: set by SetPlayMode(); cleared by the first codec confirm, an in-session
     /// track change or Clear(), and a sink-forced re-detect. Only then can no stale PES of the OLD PID come first, so
     /// PlayAudio() may confirm a chained detection from one payload and hold the 1-of-2 candidate.
@@ -577,8 +545,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === PES TIMELINE ===
     // ========================================================================
-    /// Last PES PTS on the unwrapped timeline, 90 kHz; AV_NOPTS_VALUE = the next PES starts it.
-    std::atomic<int64_t> pesPtsReference{AV_NOPTS_VALUE};
+    std::atomic<int64_t> pesPtsReference{AV_NOPTS_VALUE}; ///< Last PES PTS, unwrapped; AV_NOPTS_VALUE = start over
 
     // ========================================================================
     // === PLAYBACK CONTROL ===
@@ -587,13 +554,12 @@ class cVaapiDevice : public cDevice {
     std::atomic<unsigned> clearsSinceLog{0}; ///< Clear()s coalesced since the last burst log
     /// One-shot, live only: release the first keyframe AU with its last PES chunk instead of waiting for the next
     /// picture's start code. See PlayVideo().
-    std::atomic<bool> firstAuReleasePending{false};
-    std::atomic<uint64_t> lastClearLogMs{0}; ///< cTimeMs::Now() of the last Clear() log line (rate limit)
-    std::atomic<uint64_t> lastFlushMs{0};    ///< cTimeMs::Now() of the last FlushPlayback() (diagnostic)
-    std::atomic<bool> liveMode{false};       ///< True in Transfer Mode (live TV)
-    std::atomic<bool> paused{false};         ///< True while frozen via Freeze()
-    /// Set by MakePrimaryDevice(true): SetPrimaryDevice()'s next SetVolumeDevice() carries the raw volume.
-    std::atomic<bool> rawVolumePending{false};
+    std::atomic<bool> firstReleasePending{false};
+    std::atomic<uint64_t> lastClearLogMs{0};               ///< cTimeMs::Now() of the last Clear() log line (rate limit)
+    std::atomic<uint64_t> lastFlushMs{0};                  ///< cTimeMs::Now() of the last FlushPlayback() (diagnostic)
+    std::atomic<bool> liveMode{false};                     ///< True in Transfer Mode (live TV)
+    std::atomic<bool> paused{false};                       ///< True while frozen via Freeze()
+    std::atomic<bool> rawVolumePending{false};             ///< MakePrimaryDevice(true): the next volume is the raw one
     std::atomic<int> trickSpeed{0};                        ///< VDR trick speed; 0 = normal
     std::atomic<AVCodecID> videoCodecId{AV_CODEC_ID_NONE}; ///< Active video codec
 
@@ -601,8 +567,7 @@ class cVaapiDevice : public cDevice {
     // === REPLAY FEED ===
     // ========================================================================
 #if APIVERSNUM >= 30014
-    /// DrainDevice() cycle: 0 = none, DEVICE_EOS_DRAIN_REPORTED = drained, else cTimeMs::Now() of the request.
-    std::atomic<uint64_t> eosDrainSinceMs{0};
+    std::atomic<uint64_t> eosDrainSinceMs{0}; ///< Time of the drain request; 0 = none, DEVICE_EOS_DRAIN_REPORTED = done
 #endif
 #if APIVERSNUM < 30014
     /// PTS of the last replay audio PES queued, 90 kHz: PlayAudio() drops an exact repeat, which is cDvbPlayer's EOF
@@ -632,16 +597,14 @@ class cVaapiDevice : public cDevice {
     // === STREAM-START TRACE ===
     // ========================================================================
     StreamStartTrace startTrace; ///< Device-side stream-start milestones; decoder, audio and display share its epoch
-    /// Video PES since Arm(): how deep into a GOP the switch landed.
-    std::atomic<uint32_t> traceVideoPesCount{0};
+    std::atomic<uint32_t> traceVideoPesCount{0}; ///< Video PES since Arm(): how deep into a GOP the switch landed
 
     // ========================================================================
     // === OSD ===
     // ========================================================================
-    int osdHeight{}; ///< Cached display height (px)
-    /// Mode generation of the cached size; a mismatch invalidates it for VDR's 1 Hz UpdateOsdSize() poll.
-    uint64_t osdModeGen{};
-    int osdWidth{}; ///< Cached display width (px)
+    int osdHeight{};       ///< Cached display height (px)
+    uint64_t osdModeGen{}; ///< Mode generation of the cached size; a mismatch voids it for VDR's 1 Hz UpdateOsdSize()
+    int osdWidth{};        ///< Cached display width (px)
 
     // ========================================================================
     // === SUBSYSTEMS ===
@@ -650,15 +613,12 @@ class cVaapiDevice : public cDevice {
     std::unique_ptr<cAudioProcessor> audioProcessor; ///< Threaded ALSA renderer
     std::unique_ptr<cVaapiDecoder> decoder;          ///< Threaded VAAPI decoder
     std::unique_ptr<cVaapiDisplay> display;          ///< DRM page-flip display manager
-    /// Ambient-light sender; reads the display, so DestroySubsystems() stops it first.
-    std::unique_ptr<cHyperionClient> hyperion;
-    /// Created in the ctor, as menu and SVDRP reach it at any time; DestroySubsystems() detaches it first.
-    std::unique_ptr<cVaapiPip> pip;
+    std::unique_ptr<cHyperionClient> hyperion; ///< Ambient-light sender; reads the display, so it is stopped first
+    std::unique_ptr<cVaapiPip> pip; ///< From the ctor, as menu and SVDRP reach it at any time; detached first
     /// DVD subpicture decoder; draws through the OSD provider. Created in the ctor, so players on any thread share one
     /// instance without a creation race.
     std::unique_ptr<cVaapiSpuDecoder> spuDecoder;
-    /// Attaches VDR's transfer player at the channel switch and keeps `pip` tuned (cVaapiStatusListener).
-    std::unique_ptr<cStatus> statusListener;
+    std::unique_ptr<cStatus> statusListener; ///< Attaches VDR's transfer player at the switch, keeps `pip` tuned
 };
 
 #endif // VDR_VAAPIVIDEO_DEVICE_H
