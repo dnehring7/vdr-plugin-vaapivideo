@@ -135,21 +135,20 @@ class cSubtitleConverter final : public cThread {
     // ========================================================================
     // === THREAD CONTROL ===
     // ========================================================================
-    std::atomic<bool> hasExited{true};    ///< Set by Action() before it returns; Shutdown() checks it after Cancel()
-    std::atomic<bool> hasShutdown{false}; ///< Makes Shutdown() idempotent
-    std::atomic<bool> stopping{false};    ///< Shutdown() tells Action() to exit
+    std::atomic<bool> hasExited{true}; ///< Set by Action() before it returns; Shutdown() checks it after Cancel()
+    std::atomic<bool> stopping{false}; ///< Shutdown() has run: ends Action()
 
     // ========================================================================
     // === CUE INPUT ===
     // ========================================================================
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> codecCtx; ///< Decoder; demux-thread only, hence unlocked
     std::deque<Cue> cues;                                         ///< Pending cues in ascending start order
-    cVaapiDevice *device;                                         ///< Borrowed; source of the clock and the OSD size
     uint64_t nextCueSerial{1}; ///< Next Cue::serial, never 0 (nothing shown); demux-thread only
 
     // ========================================================================
     // === CUE RENDERING ===
     // ========================================================================
+    cVaapiDevice *device;                 ///< Borrowed; source of the clock and the OSD size
     std::atomic<bool> hidePending{false}; ///< Close() and Clear() ask Action() to call HideCue()
     cOsd *osd{};                          ///< Live OSD; Action-thread only, hence unlocked
     /// Geometry of the live OSD in pixels, valid while osd != nullptr: a cue of the same shape reuses the OSD instead

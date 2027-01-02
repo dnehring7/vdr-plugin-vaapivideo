@@ -189,8 +189,8 @@ struct HyperionTestRect {
 class cHyperionClient : public cThread {
   public:
     cHyperionClient(cVaapiDisplay *displayArg,
-                    AVBufferRef *hwDeviceArg); ///< @p displayArg must outlive it; refs @p hwDeviceArg
-    ~cHyperionClient() noexcept override;      ///< Calls Shutdown() unless done
+                    AVBufferRef *hwDeviceRefArg); ///< @p displayArg must outlive it; refs @p hwDeviceRefArg
+    ~cHyperionClient() noexcept override;         ///< Calls Shutdown() unless done
     ///@{
     cHyperionClient(const cHyperionClient &) = delete; ///< Owns a thread, a connection, VA state: no copies, no moves
     cHyperionClient(cHyperionClient &&) noexcept = delete;
@@ -231,7 +231,7 @@ class cHyperionClient : public cThread {
     // Over the JSON-RPC connection.
     auto DisconnectJson() -> void; ///< Close the JSON-RPC connection
     /// Run JSON-RPC @p body within HYPERION_JSON_TIMEOUT_MS; true with the answer in @p response. A kept connection
-    /// that Hyperion closed is reopened once; waits watch @p abort.
+    /// that Hyperion closed is reopened once; waits watch @p stopFlag.
     [[nodiscard]] auto ExchangeJson(std::string_view body, std::string &response, std::string &failure,
                                     const std::atomic<bool> &stopFlag) -> bool;
     [[nodiscard]] auto IsJsonPeerClosed() -> bool; ///< Hyperion closed the kept connection; it is closed here then too

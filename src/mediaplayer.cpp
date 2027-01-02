@@ -121,16 +121,11 @@ extern "C" {
 
 namespace {
 
-/// A lone audio file shorter than this starts over: a song is heard again, an audiobook or a concert resumes.
-constexpr int MEDIAPLAYER_AUDIO_RESUME_MIN_MS = 20 * 60 * 1000;
-/// VDR's audio track slots; a track beyond them cannot be listed or selected.
-constexpr int MEDIAPLAYER_AUDIO_TRACK_CAPACITY = static_cast<int>(ttAudioLast) - static_cast<int>(ttAudioFirst) + 1;
-/// Limits of the tail drain (cVaapiPlayer::DrainTailAtEof()): at EOF up to ~5 s of frames are still queued. The stall
-/// limit must exceed one frame interval; the timeout is the backstop against a wedged pipeline.
-///@{
-constexpr int MEDIAPLAYER_DRAIN_STALL_MS = 1500;
-constexpr int MEDIAPLAYER_DRAIN_TIMEOUT_MS = 20000;
-///@}
+// --- Demux and seek ---
+/// Farthest look back for a keyframe in a stream without an index, in seconds. Encoders put one every 10 s by default.
+constexpr int MEDIAPLAYER_SEEK_LOOKBACK_MAX_S = 32;
+
+// --- Demux loop ---
 /// Demux back-off while the device queues are full.
 constexpr int MEDIAPLAYER_FEED_SLEEP_MS = 5;
 /// Demux back-off without work to do.
@@ -139,29 +134,49 @@ constexpr int MEDIAPLAYER_IDLE_SLEEP_MS = 5;
 /// would overrun the decoder queue and jitterBuffer. DECODER_RESERVE_CAPACITY bounds the video depth; 1.5 s, as 1 s
 /// would not fill that reserve (~1.3 s) when interlaced content deinterlaces to 50 fps.
 constexpr int64_t MEDIAPLAYER_LOOKAHEAD_MAX_90K = 135000;
-/// Time between two repaints of the replay bar while no key is pressed.
-constexpr int MEDIAPLAYER_OSD_REFRESH_MS = 500;
-/// Replay-bar auto-hide delay after a key event.
-constexpr int MEDIAPLAYER_OSD_TIMEOUT_S = 4;
 /// Re-check while paused, the safety net for a missed broadcast.
 constexpr int MEDIAPLAYER_PAUSE_WAKE_MS = 100;
-/// Prev within this time of an entry's start goes to the previous entry, later it restarts this one.
-constexpr int MEDIAPLAYER_PREV_WINDOW_MS = 3000;
+
+// --- Playlist entries ---
+/// A lone audio file shorter than this starts over: a song is heard again, an audiobook or a concert resumes.
+constexpr int MEDIAPLAYER_AUDIO_RESUME_MIN_MS = 20 * 60 * 1000;
+/// Limits of the tail drain (cVaapiPlayer::DrainTailAtEof()): at EOF up to ~5 s of frames are still queued. The stall
+/// limit must exceed one frame interval; the timeout is the backstop against a wedged pipeline.
+///@{
+constexpr int MEDIAPLAYER_DRAIN_STALL_MS = 1500;
+constexpr int MEDIAPLAYER_DRAIN_TIMEOUT_MS = 20000;
+///@}
+
+// --- Still pictures ---
+/// Time each picture stays up in a slideshow.
+constexpr int MEDIAPLAYER_SLIDE_MS = 5000;
+
+// --- Trick play ---
 /// Reverse stepping: the next seek target lies 1 ms below the keyframe shown last, and another 0.5 s back when a coarse
 /// container seek lands on that keyframe again.
 ///@{
 constexpr int64_t MEDIAPLAYER_REVERSE_EPSILON_90K = 90;
 constexpr int64_t MEDIAPLAYER_REVERSE_RETRY_90K = 45000;
 ///@}
-/// Farthest look back for a keyframe in a stream without an index, in seconds. Encoders put one every 10 s by default.
-constexpr int MEDIAPLAYER_SEEK_LOOKBACK_MAX_S = 32;
+
+// --- Track switching ---
+/// VDR's audio track slots; a track beyond them cannot be listed or selected.
+constexpr int MEDIAPLAYER_AUDIO_TRACK_CAPACITY = static_cast<int>(ttAudioLast) - static_cast<int>(ttAudioFirst) + 1;
+
+// --- Replay bar ---
+/// Time between two repaints of the replay bar while no key is pressed.
+constexpr int MEDIAPLAYER_OSD_REFRESH_MS = 500;
+/// Replay-bar auto-hide delay after a key event.
+constexpr int MEDIAPLAYER_OSD_TIMEOUT_S = 4;
+
+// --- Key handlers ---
+/// Prev within this time of an entry's start goes to the previous entry, later it restarts this one.
+constexpr int MEDIAPLAYER_PREV_WINDOW_MS = 3000;
 /// Seek distance of the Green/Yellow and the Left/Right keys.
 ///@{
 constexpr int MEDIAPLAYER_SEEK_LONG_MS = 60000;
 constexpr int MEDIAPLAYER_SEEK_SHORT_MS = 10000;
 ///@}
-/// Time each picture stays up in a slideshow.
-constexpr int MEDIAPLAYER_SLIDE_MS = 5000;
 
 } // namespace
 
@@ -1213,19 +1228,24 @@ auto InterruptOnStop(void *opaque) -> int {
     return (source != nullptr && source->IsIoInterrupted()) ? 1 : 0;
 }
 
-/// True if the GPU decodes @p format; an unknown one gets the chance.
-[[nodiscard]] auto IsGpuPixelFormat(int format) noexcept -> bool {
-    return format == AV_PIX_FMT_NONE || format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P ||
-           format == AV_PIX_FMT_YUV420P10;
+/// True if the GPU decodes the pixel format of @p codecpar. An unknown one (the file starts damaged) gets the chance,
+/// unless the MPEG-2 profile says 4:2:2.
+[[nodiscard]] auto IsGpuPixelFormat(const AVCodecParameters &codecpar) noexcept -> bool {
+    if (codecpar.format == AV_PIX_FMT_NONE) {
+        return codecpar.codec_id != AV_CODEC_ID_MPEG2VIDEO || codecpar.profile != AV_PROFILE_MPEG2_422;
+    }
+    return codecpar.format == AV_PIX_FMT_YUV420P || codecpar.format == AV_PIX_FMT_YUVJ420P ||
+           codecpar.format == AV_PIX_FMT_YUV420P10;
 }
 
 /// Subtitle codecs the converter renders. Not xsub: only AVI carries it, with the timing inside the bitmap packet.
-[[nodiscard]] auto IsUsableSubtitleCodec(AVCodecID codec) noexcept -> bool {
-    const bool knownCodec = codec == AV_CODEC_ID_SUBRIP || codec == AV_CODEC_ID_TEXT || codec == AV_CODEC_ID_MOV_TEXT ||
-                            codec == AV_CODEC_ID_ASS || codec == AV_CODEC_ID_SSA || codec == AV_CODEC_ID_DVB_SUBTITLE ||
-                            codec == AV_CODEC_ID_HDMV_PGS_SUBTITLE || codec == AV_CODEC_ID_DVD_SUBTITLE;
+[[nodiscard]] auto IsUsableSubtitleCodec(AVCodecID codecId) noexcept -> bool {
+    const bool knownCodec = codecId == AV_CODEC_ID_SUBRIP || codecId == AV_CODEC_ID_TEXT ||
+                            codecId == AV_CODEC_ID_MOV_TEXT || codecId == AV_CODEC_ID_ASS ||
+                            codecId == AV_CODEC_ID_SSA || codecId == AV_CODEC_ID_DVB_SUBTITLE ||
+                            codecId == AV_CODEC_ID_HDMV_PGS_SUBTITLE || codecId == AV_CODEC_ID_DVD_SUBTITLE;
     // This FFmpeg build may lack the decoder, and cSubtitleConverter::Open() would reject the track.
-    return knownCodec && avcodec_find_decoder(codec) != nullptr;
+    return knownCodec && avcodec_find_decoder(codecId) != nullptr;
 }
 
 /// True for a subtitle stream the converter can render.
@@ -1289,7 +1309,7 @@ auto InterruptOnStop(void *opaque) -> int {
 }
 
 /// Luma bit depth, from the first source that has it:
-///   1. format, which find_stream_info() sets for the mainstream containers.
+///   1. format, which avformat_find_stream_info() sets for the mainstream containers.
 ///   2. bits_per_raw_sample, which some demuxers set instead.
 ///   3. The profile, if it is 10-bit by spec (H.264 HIGH_10, HEVC MAIN_10, VP9 2/3). REXT, HIGH_422 and HIGH_444 span
 ///      several depths, and IsGpuPixelFormat() sends most of them to software anyway.
@@ -1599,7 +1619,7 @@ auto cVaapiMediaSource::FillStreamInfo() -> void {
         videoInfo.codedWidth = codecpar->width;
         videoInfo.codedHeight = codecpar->height;
         videoInfo.profile = codecpar->profile;
-        videoInfo.isGpuFormat = IsGpuPixelFormat(codecpar->format);
+        videoInfo.isGpuFormat = IsGpuPixelFormat(*codecpar);
         videoInfo.level = codecpar->level;
         videoInfo.colorPrimaries = codecpar->color_primaries;
         videoInfo.colorTransfer = codecpar->color_trc;
@@ -1884,7 +1904,7 @@ auto cVaapiMediaSource::ApplySubtitleTrack() -> void {
     }
 
     // One demuxer cursor, one packet per call in demux order: separate video and audio reads would need side FIFOs,
-    // which drop packets when one stream races ahead. Reads go straight into @p out, without an allocation per packet.
+    // which drop packets when one stream races ahead. Reads go straight into out, without an allocation per packet.
     while (true) {
         // The callback runs only in blocking I/O, which a run of skipped packets (damaged TS, untracked streams) may
         // not need, so both flags are polled here too. RunDemux() serves the command on the EAGAIN.
@@ -2946,8 +2966,9 @@ auto cVaapiPlayer::DrainTailAtEof() -> void {
     }
     if (!vaapiDevice->OpenForMediaplayer(nextSource->GetVideoInfo(), nextSource->GetAudioInfo())) {
         vaapiDevice->ClearForMediaplayer();
-        const AVCodecID codec = hasVideo ? nextSource->GetVideoInfo().codecId : nextSource->GetAudioInfo().codecId;
-        return {.code = MediaplayerError::Unplayable, .text = std::format("cannot decode {}", avcodec_get_name(codec))};
+        const AVCodecID codecId = hasVideo ? nextSource->GetVideoInfo().codecId : nextSource->GetAudioInfo().codecId;
+        return {.code = MediaplayerError::Unplayable,
+                .text = std::format("cannot decode {}", avcodec_get_name(codecId))};
     }
     // Only now, as a failed entry must not leave its rate on the panel, yet ahead of every frame. An audio entry's
     // still goes back to the default mode.
@@ -4574,7 +4595,7 @@ auto RemoveOrEnter(int dirFd, const char *name, std::vector<TreeLevel> &levels, 
 [[nodiscard]] auto RemoveTreeAt(int parentFd, const char *name, const std::atomic<bool> &stopFlag, std::error_code &ec)
     -> std::uintmax_t {
     std::uintmax_t removed = 0;
-    std::vector<TreeLevel> levels; // @p name down to the directory being emptied
+    std::vector<TreeLevel> levels; // name down to the directory being emptied
     RemoveOrEnter(parentFd, name, levels, removed, ec);
     while (!ec && !levels.empty()) {
         if (stopFlag.load(std::memory_order_acquire)) [[unlikely]] {

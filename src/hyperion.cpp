@@ -76,7 +76,7 @@ extern "C" {
 
 namespace {
 
-// --- Sender thread ---
+// --- Thread control ---
 constexpr int HYPERION_AMBIENT_POLL_MS = 200;    ///< Pace while nothing or an effect is picked
 constexpr int HYPERION_FRAME_INTERVAL_MS = 40;   ///< Hyperion updates the LEDs at 25 Hz by default
 constexpr int HYPERION_IDLE_POLL_MS = 1000;      ///< Pace while switched off
@@ -84,7 +84,7 @@ constexpr uint64_t HYPERION_SLOW_STOP_MS = 1000; ///< Shutdown() logs once when 
 constexpr uint64_t HYPERION_STOP_POLL_MS = 50;   ///< Longest socket wait between two looks at `stopping`
 constexpr int HYPERION_TEST_POLL_MS = 10;        ///< Pace during a test pattern
 
-// --- FlatBuffers server ---
+// --- Connection ---
 /// Union tag from hyperion_request.fbs.
 ///@{
 constexpr uint32_t HYPERION_COMMAND_IMAGE = 2;
@@ -145,9 +145,9 @@ constexpr int HYPERION_VPP_WIDTH = HYPERION_IMAGE_WIDTH * HYPERION_SUPERSAMPLE;
 // ============================================================================
 
 // av_buffer_ref() dereferences its argument: a missing device is left for Initialize() to report.
-cHyperionClient::cHyperionClient(cVaapiDisplay *displayArg, AVBufferRef *hwDeviceArg)
+cHyperionClient::cHyperionClient(cVaapiDisplay *displayArg, AVBufferRef *hwDeviceRefArg)
     : cThread("vaapivideo/hyperion"), display(displayArg),
-      hwDeviceRef(hwDeviceArg != nullptr ? av_buffer_ref(hwDeviceArg) : nullptr) {}
+      hwDeviceRef(hwDeviceRefArg != nullptr ? av_buffer_ref(hwDeviceRefArg) : nullptr) {}
 
 cHyperionClient::~cHyperionClient() noexcept {
     if (!stopping.load(std::memory_order_acquire)) {

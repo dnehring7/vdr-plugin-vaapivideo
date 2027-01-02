@@ -83,7 +83,7 @@ struct VideoStreamInfo {
 };
 
 // ============================================================================
-// === BACKEND SELECTION TABLES ===
+// === BACKEND SELECTION ===
 // ============================================================================
 
 /// SelectVideoDecoder() result.
@@ -96,8 +96,8 @@ struct VideoDecoderChoice {
 [[nodiscard]] auto CreateVideoDecoder(const VideoDecoderChoice &choice, const AVBufferRef *hwDeviceRef)
     -> std::unique_ptr<AVCodecContext, FreeAVCodecContext>;
 
-/// True iff @p codec has an IEC61937 wrapper; the sink is not asked.
-[[nodiscard]] auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool;
+/// True iff @p codecId has an IEC61937 wrapper; the sink is not asked.
+[[nodiscard]] auto IsPassthroughCapable(AVCodecID codecId) noexcept -> bool;
 
 /// The FFmpeg decoder for @p info, on the GPU where @p caps and FFmpeg both allow it.
 [[nodiscard]] auto SelectVideoDecoder(const VideoStreamInfo &info, const GpuCaps &caps) noexcept -> VideoDecoderChoice;
@@ -124,17 +124,17 @@ struct AudioDetection {
 [[nodiscard]] auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID;
 
 // ============================================================================
-// === SPS PEEK ===
+// === SPS PROBE ===
 // ============================================================================
 
-/// Minimal in-band parameter set peek.
+/// Minimal in-band parameter set probe.
 ///  - H.264 (NAL type 7): profile, level, bit depth
 ///  - HEVC (NAL type 33): profile, level, bit depth, coded size
 ///  - MPEG-2 (sequence_header + sequence_extension): coded size, progressive_sequence, 4:2:2 chroma
 ///
 /// VUI color is not parsed. On an error or another codec hasSps stays false; callers then wait for an access unit with
 /// parameter sets instead of guessing 8 bit.
-[[nodiscard]] auto ProbeVideoSps(AVCodecID codec, std::span<const uint8_t> accessUnit) noexcept -> VideoStreamInfo;
+[[nodiscard]] auto ProbeVideoSps(AVCodecID codecId, std::span<const uint8_t> accessUnit) noexcept -> VideoStreamInfo;
 
 // ============================================================================
 // === MEDIA SOURCE ===
@@ -167,7 +167,7 @@ class IMediaSource {
     ///@}
 
     // ========================================================================
-    // === PACKET INPUT ===
+    // === DEMUX ===
     // ========================================================================
     /// Pull the next tracked packet: 0 with its kind in @p stream, AVERROR(EAGAIN) when none is ready yet (network
     /// source, interrupted read), AVERROR_EOF at the end of input, AVERROR_EXIT when stopped. @p out must be blank on

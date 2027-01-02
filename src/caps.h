@@ -112,9 +112,9 @@ struct DisplayCaps {
     /// True if the video plane scans out 10-bit SDR: P010 with BT.709 encoding, or 10-bit RGB.
     [[nodiscard]] auto CanDriveDeepPlane() const noexcept -> bool;
     [[nodiscard]] auto CanDriveHdrPlane() const noexcept -> bool; ///< Without the sink's EDID, for HdrMode::On
-    /// True if display hardware and sink support @p kind, for HdrMode::Auto. BT.2020 as Y'CbCr or RGB will do, as
+    /// True if display hardware and sink support @p hdrKind, for HdrMode::Auto. BT.2020 as Y'CbCr or RGB will do, as
     /// cVaapiDisplay::SelectLinkFormat() picks a matching link.
-    [[nodiscard]] auto HasHdrKind(StreamHdrKind kind) const noexcept -> bool;
+    [[nodiscard]] auto HasHdrKind(StreamHdrKind hdrKind) const noexcept -> bool;
     /// The format that carries #deepBpc at @p modeClockKhz within the sink's TMDS limit, beyond which the kernel falls
     /// back to 8 bpc. 4:2:0 still needs an atomic check, as the EDID allows it in some modes only.
     [[nodiscard]] auto SelectDeepLink(uint32_t modeClockKhz) const noexcept -> DeepLink;
@@ -154,8 +154,8 @@ struct AudioSinkCaps {
     bool truehd{}; ///< Dolby TrueHD
 
     // --- Queries ---
-    /// True if the sink takes @p codec as IEC61937. False for AAC and every codec without a flag above.
-    [[nodiscard]] auto CanDecode(AVCodecID codec) const noexcept -> bool;
+    /// True if the sink takes @p codecId as IEC61937. False for AAC and every codec without a flag above.
+    [[nodiscard]] auto CanDecode(AVCodecID codecId) const noexcept -> bool;
 };
 
 /// The speaker groups of a CEA-861 allocation mask for the log, such as "FL/FR,LFE,FC"; "unspecified" for 0.

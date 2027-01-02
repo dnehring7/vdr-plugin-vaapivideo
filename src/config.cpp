@@ -130,7 +130,7 @@ constexpr uint32_t CONFIG_VIDEO_WIDTH_MAX = 3840U;  ///< Largest width ParseReso
 // === AMBIENT LIGHT ===
 // ============================================================================
 
-[[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string {
+[[nodiscard]] auto FormatAmbient(const AmbientSetting &pick) -> std::string {
     switch (pick.mode) {
         case AmbientMode::Video:
             return "video";
@@ -279,7 +279,7 @@ namespace {
                     pipMargin.load(std::memory_order_relaxed), pipOpacity.load(std::memory_order_relaxed));
     const std::string ambientLight =
         hyperion.load(std::memory_order_relaxed)
-            ? std::format("server='{}' light='{}'", GetHyperionServer(), AmbientDescription(GetAmbient()))
+            ? std::format("server='{}' light='{}'", GetHyperionServer(), FormatAmbient(GetAmbient()))
             : std::string{"off"};
     return std::format("pcm_latency={}ms passthrough_latency={}ms passthrough={} pcm_channels={} hdr={} "
                        "10bit_output={} clear_on_switch={} quick_action='{}' trace={}; post-processing: {}; "

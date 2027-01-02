@@ -41,11 +41,12 @@
 /// its fit to the screen and its color conversion.
 struct FrameFormat {
     AVColorRange colorRange{AVCOL_RANGE_UNSPECIFIED}; ///< AVFrame::color_range
+    AVColorSpace colorspace{AVCOL_SPC_UNSPECIFIED};   ///< AVFrame::colorspace
+    StreamHdrKind hdrKind{StreamHdrKind::Sdr};        ///< ClassifyHdrKind()
     int height{};                                     ///< AVFrame::height
-    AVColorSpace matrix{AVCOL_SPC_UNSPECIFIED};       ///< AVFrame::colorspace
     AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};       ///< ResolveSwPixelFormat()
-    int sarDen{};                                     ///< Sample aspect ratio, denominator
-    int sarNum{};                                     ///< Sample aspect ratio, numerator
+    int sampleAspectDen{};                            ///< Sample aspect ratio, denominator
+    int sampleAspectNum{};                            ///< Sample aspect ratio, numerator
     int width{};                                      ///< AVFrame::width
 
     [[nodiscard]] auto operator==(const FrameFormat &) const -> bool = default; ///< Equal formats share a graph
@@ -194,6 +195,11 @@ class cVideoFilterChain {
     /// Token for the active graph, null while unbuilt. Every frame from ReceiveFrame() must carry one until its surface
     /// is retired.
     [[nodiscard]] auto GetCurrentGraphToken() const noexcept -> FilterGraphToken { return graph; }
+    /// True if the chain holds a frame back until the next one arrives and releases it on an EOF flush: a software
+    /// deinterlacer or `fps=N`. Reverse trick asks this after each codec drain, since a step's lone frame would
+    /// otherwise come out only with the next step. deinterlace_vaapi does not count: at frame rate it delays only
+    /// priming frames, which EOF does not release.
+    [[nodiscard]] auto HasFrames() const noexcept -> bool { return hasFrames; }
     /// Pull one filtered frame, PTS and duration rescaled to 1/PTSTICKS; the caller must unref @p out. Returns 0,
     /// AVERROR(EAGAIN) when no frame is ready, AVERROR_EOF when the graph is drained, or AVERROR(EINVAL) while unbuilt.
     [[nodiscard]] auto ReceiveFrame(AVFrame *out) noexcept -> int;
@@ -213,11 +219,6 @@ class cVideoFilterChain {
     }
     /// Approximate output frame duration for the A/V sync controller; 20 ms (50 fps) while unbuilt.
     [[nodiscard]] auto GetOutputFrameMs() const noexcept -> int { return outputFrameMs; }
-    /// True if the chain holds a frame back until the next one arrives and releases it on an EOF flush: a software
-    /// deinterlacer or `fps=N`. Reverse trick asks this after each codec drain, since a step's lone frame would
-    /// otherwise come out only with the next step. deinterlace_vaapi does not count: at frame rate it delays only
-    /// priming frames, which EOF does not release.
-    [[nodiscard]] auto HasFrames() const noexcept -> bool { return hasFrames; }
 
   private:
     // ========================================================================
@@ -277,13 +278,20 @@ class cVppContext {
     auto operator=(cVppContext &&) noexcept -> cVppContext & = delete;
     ///@}
 
+    // ========================================================================
+    // === LIFECYCLE ===
+    // ========================================================================
+    /// Create the context and @p surfaceCount output surfaces. Empty when done, else the step that failed and why.
+    [[nodiscard]] auto Initialize(AVBufferRef *hwDeviceRef, AVPixelFormat swFormat, int width, int height,
+                                  int surfaceCount) -> std::string;
+
+    // ========================================================================
+    // === RENDERING ===
+    // ========================================================================
     [[nodiscard]] auto CanBlendAlpha() const -> bool;     ///< The driver blends a layer with a global alpha
     [[nodiscard]] auto GetSurface(AVFrame *frame) -> int; ///< Put a free output surface into @p frame; 0 or an AVERROR
     /// True when the output surfaces have this format and size.
     [[nodiscard]] auto HasFormat(AVPixelFormat swFormat, int width, int height) const -> bool;
-    /// Create the context and @p surfaceCount output surfaces. Empty when done, else the step that failed and why.
-    [[nodiscard]] auto Initialize(AVBufferRef *hwDeviceRef, AVPixelFormat swFormat, int width, int height,
-                                  int surfaceCount) -> std::string;
     /// Draw @p layers, the lowest first, into @p output in one job.
     [[nodiscard]] auto Render(const AVFrame *output, std::span<VAProcPipelineParameterBuffer> layers) -> VAStatus;
 

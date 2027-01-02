@@ -39,6 +39,10 @@ make docs             # fails on any undocumented item, enum values too
 - The only short forms: `prev`, `Gen` (generation), `Deint`, `Ext`, `ctx`, `ctl` (ALSA), `ret`,
   `err`, `ec`, `fd`, `fb`, `num`/`den`, `src`/`dst`, `prop`, `caps`, `config`, `params`, `info`,
   `spec`, `pos`, `avg`. DRM properties and spec fields keep their names.
+- One name per type, as parameter, local and member: `codec` (`AVCodec`), `codecId` (`AVCodecID`),
+  `parserCtx`, `colorspace`, `sampleAspect`, `hdrInfo`, `hdrKind`, `hwDeviceRef`, `vaDisplay`,
+  `vaConfig`, `vaContext`, `alsaDevice`. A mutex is named after what it guards (`packetMutex`); a
+  plain `mutex` is the only one of its struct.
 - Classes start with `c`, interfaces with `I`; structs and enums have no prefix. A deleter is
   `Free<Type>`.
 - Functions start with a verb, questions with `Is`, `Has`, `Can` or `Wants`. Only a pure mapping is
@@ -62,6 +66,9 @@ make docs             # fails on any undocumented item, enum values too
   1. public: special members, NESTED TYPES, LIFECYCLE, topics, STREAM-START TRACE, overrides
   2. private: INTERNAL TYPES, the topics in the same order
   3. data: SYNCHRONIZATION, THREAD CONTROL, the topics again; in a small class just STATE
+- A function belongs to the topic it works on, a member to the topic whose functions write it.
+  Objects borrowed by several topics are LIFECYCLE data. Only PLAYBACK CONTROL and PLAYBACK STATUS
+  collect public functions by what the caller wants; what they work on stays with its own topic.
 - A plain struct has its data first, then operators and functions.
 - A `.cpp` repeats its header's labels in the same order.
 - Functions go by name, constructor and destructor first. Members go by name, brace-initialized.
@@ -70,8 +77,10 @@ make docs             # fails on any undocumented item, enum values too
 - File-local code: anonymous namespace next to its use, one per section, no file-scope `static`.
   Order: constants, types, state, functions by name; a helper another one needs stands right before
   its first user. Exported symbols are global, without a project namespace.
-- Rulers: `// === LABEL ===` outside the anonymous namespace, a note on the line below;
-  `// --- Label ---` inside plain structs and constant blocks.
+- Rulers: `// === LABEL ===` starts a group, a note on the line below; it stands inside an anonymous
+  namespace only where that spans the file. `// --- Label ---` divides a group, a plain struct or a
+  long function, never alone. In CONSTANTS it repeats the header's topics in their order, or there
+  is none at all.
 - Settings follow the setup page everywhere (config, `SetupParse()`, `Store()`, README.md): Audio,
   Video, Display mode, Zoom, Picture in picture, Ambient light, General. SVDRP commands go by name.
 

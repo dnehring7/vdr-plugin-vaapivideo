@@ -83,6 +83,73 @@ inline constexpr std::array<int, 9> VDR_SPEEDS{0, -2, -4, -8, 1, 2, 4, 12, 0};
 static_assert(VDR_SPEEDS.at(VDR_NORMAL_SPEED) == 1);
 
 // ============================================================================
+// === RAII DELETERS ===
+// ============================================================================
+
+// For FFmpeg, whose functions take a double pointer and null it, hence the address-of (av_parser_close() excepted);
+// those for libdrm are in kms.h.
+
+/// Deleter for AVBufferRef (av_buffer_unref)
+struct FreeAVBufferRef {
+    /// Drops one reference; the buffer dies with the last one.
+    auto operator()(AVBufferRef *reference) const noexcept -> void { av_buffer_unref(&reference); }
+};
+
+/// Deleter for AVCodecContext (avcodec_free_context)
+struct FreeAVCodecContext {
+    /// Closes the codec before freeing the context.
+    auto operator()(AVCodecContext *ctx) const noexcept -> void { avcodec_free_context(&ctx); }
+};
+
+/// Deleter for AVCodecParameters (avcodec_parameters_free)
+struct FreeAVCodecParameters {
+    /// Frees the parameters and their extradata.
+    auto operator()(AVCodecParameters *codecpar) const noexcept -> void { avcodec_parameters_free(&codecpar); }
+};
+
+/// Deleter for AVCodecParserContext (av_parser_close)
+struct FreeAVCodecParserContext {
+    /// The exception: av_parser_close() takes the pointer itself.
+    auto operator()(AVCodecParserContext *ctx) const noexcept -> void { av_parser_close(ctx); }
+};
+
+/// Deleter for AVFilterGraph (avfilter_graph_free)
+struct FreeAVFilterGraph {
+    /// Frees the graph and every filter in it.
+    auto operator()(AVFilterGraph *graph) const noexcept -> void { avfilter_graph_free(&graph); }
+};
+
+/// Deleter for AVFilterGraphSegment (avfilter_graph_segment_free)
+struct FreeAVFilterGraphSegment {
+    /// Frees the parsed description; the filters it created belong to the graph.
+    auto operator()(AVFilterGraphSegment *segment) const noexcept -> void { avfilter_graph_segment_free(&segment); }
+};
+
+/// Deleter for AVFormatContext (avformat_close_input, the pairing for avformat_open_input)
+struct FreeAVFormatContext {
+    /// Closes the input before freeing the context.
+    auto operator()(AVFormatContext *ctx) const noexcept -> void { avformat_close_input(&ctx); }
+};
+
+/// Deleter for AVFrame (av_frame_free)
+struct FreeAVFrame {
+    /// Releases the frame's buffer references, then frees it.
+    auto operator()(AVFrame *frame) const noexcept -> void { av_frame_free(&frame); }
+};
+
+/// Deleter for AVIOContext (avio_closep, the pairing for avio_open2)
+struct FreeAVIOContext {
+    /// Closes the input; it was only read, so an error loses nothing.
+    auto operator()(AVIOContext *ctx) const noexcept -> void { (void)avio_closep(&ctx); }
+};
+
+/// Deleter for AVPacket (av_packet_free)
+struct FreeAVPacket {
+    /// Releases the payload reference, then frees the packet.
+    auto operator()(AVPacket *packet) const noexcept -> void { av_packet_free(&packet); }
+};
+
+// ============================================================================
 // === PLUGIN METADATA ===
 // ============================================================================
 
@@ -170,8 +237,8 @@ struct HdrStreamInfo {
 };
 
 /// Log name for a StreamHdrKind.
-[[nodiscard]] constexpr auto StreamHdrKindName(StreamHdrKind kind) noexcept -> const char * {
-    switch (kind) {
+[[nodiscard]] constexpr auto StreamHdrKindName(StreamHdrKind hdrKind) noexcept -> const char * {
+    switch (hdrKind) {
         case StreamHdrKind::Sdr:
             return "SDR";
         case StreamHdrKind::Hdr10:
@@ -305,72 +372,5 @@ struct AspectRatio {
     }
     return streamInterlaced || (frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
 }
-
-// ============================================================================
-// === RAII DELETERS ===
-// ============================================================================
-
-// For FFmpeg, whose functions take a double pointer and null it, hence the address-of (av_parser_close() excepted);
-// those for libdrm are in kms.h.
-
-/// Deleter for AVBufferRef (av_buffer_unref)
-struct FreeAVBufferRef {
-    /// Drops one reference; the buffer dies with the last one.
-    auto operator()(AVBufferRef *reference) const noexcept -> void { av_buffer_unref(&reference); }
-};
-
-/// Deleter for AVCodecContext (avcodec_free_context)
-struct FreeAVCodecContext {
-    /// Closes the codec before freeing the context.
-    auto operator()(AVCodecContext *ctx) const noexcept -> void { avcodec_free_context(&ctx); }
-};
-
-/// Deleter for AVCodecParameters (avcodec_parameters_free)
-struct FreeAVCodecParameters {
-    /// Frees the parameters and their extradata.
-    auto operator()(AVCodecParameters *codecpar) const noexcept -> void { avcodec_parameters_free(&codecpar); }
-};
-
-/// Deleter for AVCodecParserContext (av_parser_close)
-struct FreeAVCodecParserContext {
-    /// The exception: av_parser_close() takes the pointer itself.
-    auto operator()(AVCodecParserContext *ctx) const noexcept -> void { av_parser_close(ctx); }
-};
-
-/// Deleter for AVFilterGraph (avfilter_graph_free)
-struct FreeAVFilterGraph {
-    /// Frees the graph and every filter in it.
-    auto operator()(AVFilterGraph *graph) const noexcept -> void { avfilter_graph_free(&graph); }
-};
-
-/// Deleter for AVFilterGraphSegment (avfilter_graph_segment_free)
-struct FreeAVFilterGraphSegment {
-    /// Frees the parsed description; the filters it created belong to the graph.
-    auto operator()(AVFilterGraphSegment *segment) const noexcept -> void { avfilter_graph_segment_free(&segment); }
-};
-
-/// Deleter for AVFormatContext (avformat_close_input, the pairing for avformat_open_input)
-struct FreeAVFormatContext {
-    /// Closes the input before freeing the context.
-    auto operator()(AVFormatContext *ctx) const noexcept -> void { avformat_close_input(&ctx); }
-};
-
-/// Deleter for AVFrame (av_frame_free)
-struct FreeAVFrame {
-    /// Releases the frame's buffer references, then frees it.
-    auto operator()(AVFrame *frame) const noexcept -> void { av_frame_free(&frame); }
-};
-
-/// Deleter for AVIOContext (avio_closep, the pairing for avio_open2)
-struct FreeAVIOContext {
-    /// Closes the input; it was only read, so an error loses nothing.
-    auto operator()(AVIOContext *ctx) const noexcept -> void { (void)avio_closep(&ctx); }
-};
-
-/// Deleter for AVPacket (av_packet_free)
-struct FreeAVPacket {
-    /// Releases the payload reference, then frees the packet.
-    auto operator()(AVPacket *packet) const noexcept -> void { av_packet_free(&packet); }
-};
 
 #endif // VDR_VAAPIVIDEO_COMMON_H

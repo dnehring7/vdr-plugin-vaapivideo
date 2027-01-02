@@ -174,7 +174,7 @@ enum class VppDeintMode : uint8_t {
 inline constexpr int CONFIG_VPP_DEINT_MODE_COUNT = static_cast<int>(VppDeintMode::Bob) + 1;
 
 /// Value of deinterlace_vaapi's "mode" option for a VppDeintMode; it goes into the filter string as it is.
-[[nodiscard]] constexpr auto VppDeintModeArg(VppDeintMode mode) noexcept -> const char * {
+[[nodiscard]] constexpr auto VppDeintModeName(VppDeintMode mode) noexcept -> const char * {
     switch (mode) {
         case VppDeintMode::MotionCompensated:
             return "motion_compensated";
@@ -503,7 +503,7 @@ struct AmbientSetting {
 };
 
 /// "video", "off" or "effect <name>", untranslated, for the log and SVDRP.
-[[nodiscard]] auto AmbientDescription(const AmbientSetting &pick) -> std::string;
+[[nodiscard]] auto FormatAmbient(const AmbientSetting &pick) -> std::string;
 
 // --- Hyperion server ---
 inline constexpr std::string_view CONFIG_HYPERION_PORT_DEFAULT = "19400"; ///< Port of a server given without one

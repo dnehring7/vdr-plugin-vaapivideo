@@ -83,35 +83,37 @@ class cProbeVaDisplay {
 
 /// True if the driver allocates a surface with exactly @p fourcc, which scale_vaapi and the DRM plane need: an RT
 /// format is a class, for which it may pick YV12 or I010 instead of NV12 or P010.
-[[nodiscard]] auto CanCreateSurfaceFourcc(VADisplay display, unsigned int rtFormat, uint32_t fourcc) noexcept -> bool {
+[[nodiscard]] auto CanCreateSurfaceFourcc(VADisplay vaDisplay, unsigned int rtFormat, uint32_t fourcc) noexcept
+    -> bool {
     VASurfaceAttrib attrib{.type = VASurfaceAttribPixelFormat,
                            .flags = VA_SURFACE_ATTRIB_SETTABLE,
                            .value = {.type = VAGenericValueTypeInteger, .value = {.i = static_cast<int>(fourcc)}}};
 
     VASurfaceID surface = VA_INVALID_SURFACE;
-    if (vaCreateSurfaces(display, rtFormat, 64, 64, &surface, 1, &attrib, 1) != VA_STATUS_SUCCESS) {
+    if (vaCreateSurfaces(vaDisplay, rtFormat, 64, 64, &surface, 1, &attrib, 1) != VA_STATUS_SUCCESS) {
         return false;
     }
-    vaDestroySurfaces(display, &surface, 1);
+    vaDestroySurfaces(vaDisplay, &surface, 1);
     return true;
 }
 
 /// True if @p profile offers VLD (bitstream decode) with @p rtFormat, VA_RT_FORMAT_YUV420 (8-bit) or
 /// VA_RT_FORMAT_YUV420_10 (10-bit).
-[[nodiscard]] auto HasVldDecode(VADisplay display, VAProfile profile, unsigned int rtFormat) noexcept -> bool {
-    const int maxEp = vaMaxNumEntrypoints(display);
-    if (maxEp <= 0) [[unlikely]] {
+[[nodiscard]] auto HasVldDecode(VADisplay vaDisplay, VAProfile profile, unsigned int rtFormat) noexcept -> bool {
+    const int maxEntrypoints = vaMaxNumEntrypoints(vaDisplay);
+    if (maxEntrypoints <= 0) [[unlikely]] {
         return false;
     }
 
-    std::vector<VAEntrypoint> entrypoints(static_cast<size_t>(maxEp));
-    int epCount = 0;
-    if (vaQueryConfigEntrypoints(display, profile, entrypoints.data(), &epCount) != VA_STATUS_SUCCESS) {
+    std::vector<VAEntrypoint> entrypoints(static_cast<size_t>(maxEntrypoints));
+    int entrypointCount = 0;
+    if (vaQueryConfigEntrypoints(vaDisplay, profile, entrypoints.data(), &entrypointCount) != VA_STATUS_SUCCESS) {
         return false;
     }
 
     // Driver bug guard: more entrypoints than the maximum would walk past the buffer.
-    const size_t validCount = (epCount > 0) ? std::min(static_cast<size_t>(epCount), entrypoints.size()) : size_t{0};
+    const size_t validCount =
+        (entrypointCount > 0) ? std::min(static_cast<size_t>(entrypointCount), entrypoints.size()) : size_t{0};
     const std::span<const VAEntrypoint> valid{entrypoints.data(), validCount};
     if (std::ranges::find(valid, VAEntrypointVLD) == valid.end()) {
         return false;
@@ -119,7 +121,7 @@ class cProbeVaDisplay {
 
     VAConfigAttrib attrib{};
     attrib.type = VAConfigAttribRTFormat;
-    if (vaGetConfigAttributes(display, profile, VAEntrypointVLD, &attrib, 1) != VA_STATUS_SUCCESS) {
+    if (vaGetConfigAttributes(vaDisplay, profile, VAEntrypointVLD, &attrib, 1) != VA_STATUS_SUCCESS) {
         return false;
     }
 
@@ -266,7 +268,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     auto deintCapCount = static_cast<unsigned int>(deintCaps.size());
     if (vaQueryVideoProcFilterCaps(vaDisplay, vaContext, VAProcFilterDeinterlacing, deintCaps.data(), &deintCapCount) ==
         VA_STATUS_SUCCESS) {
-        // In quality order; the names come from VppDeintModeArg(), as for ClampDeintMode() and the log.
+        // In quality order; the names come from VppDeintModeName(), as for ClampDeintMode() and the log.
         struct DeintModeRow {
             VAProcDeinterlacingType type;
             VppDeintMode mode;
@@ -287,7 +289,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
             if (std::ranges::any_of(validDeintCaps, [type](const auto &c) -> bool { return c.type == type; })) {
                 caps.deintModeMask |= 1U << static_cast<unsigned>(mode);
                 if (caps.deintMode.empty()) {
-                    caps.deintMode = VppDeintModeArg(mode);
+                    caps.deintMode = VppDeintModeName(mode);
                 }
             }
         }
@@ -304,7 +306,7 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
             if (!deintModes.empty()) {
                 deintModes += ',';
             }
-            deintModes += VppDeintModeArg(static_cast<VppDeintMode>(rank));
+            deintModes += VppDeintModeName(static_cast<VppDeintMode>(rank));
         }
     }
     isyslog("vaapivideo/caps: VPP -- denoise=%s sharpen=%s deinterlace=%s p010=%s", YesNo(caps.vppDenoise),
@@ -326,11 +328,11 @@ auto DisplayCaps::CanDriveHdrPlane() const noexcept -> bool {
            planeEncodingBt709 && planeEncodingBt2020;
 }
 
-auto DisplayCaps::HasHdrKind(StreamHdrKind kind) const noexcept -> bool {
+auto DisplayCaps::HasHdrKind(StreamHdrKind hdrKind) const noexcept -> bool {
     if (!CanDriveHdrPlane()) {
         return false;
     }
-    switch (kind) {
+    switch (hdrKind) {
         case StreamHdrKind::Sdr:
             return true;
         case StreamHdrKind::Hdr10:
@@ -488,8 +490,8 @@ auto DisplayCaps::SelectDeepLink(uint32_t modeClockKhz) const noexcept -> DeepLi
 // === AUDIO SINK CAPABILITIES ===
 // ============================================================================
 
-auto AudioSinkCaps::CanDecode(AVCodecID codec) const noexcept -> bool {
-    switch (codec) {
+auto AudioSinkCaps::CanDecode(AVCodecID codecId) const noexcept -> bool {
+    switch (codecId) {
         case AV_CODEC_ID_AC3:
             return ac3;
         case AV_CODEC_ID_EAC3:

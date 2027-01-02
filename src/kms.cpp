@@ -244,6 +244,10 @@ cDrmProperties::cDrmProperties(int drmFdArg, uint32_t objectId, uint32_t objectT
     return {bytes.begin(), bytes.end()};
 }
 
+// ============================================================================
+// === PROPERTY BLOBS ===
+// ============================================================================
+
 cDrmBlob::cDrmBlob(int drmFdArg, std::span<const std::byte> data) : drmFd(drmFdArg) {
     (void)drmModeCreatePropertyBlob(drmFd, data.data(), data.size(), &blobId); // leaves the ID 0 on failure
 }
@@ -347,12 +351,12 @@ namespace {
         return {};
     }
     std::memcpy(&header, blob.data(), sizeof(header));
-    const size_t bytes = size_t{header.count_formats} * sizeof(uint32_t);
+    const uint64_t bytes = uint64_t{header.count_formats} * sizeof(uint32_t); // a 32-bit size_t would wrap
     if (header.formats_offset < sizeof(header) || header.formats_offset + bytes > blob.size()) [[unlikely]] {
         return {};
     }
     std::vector<uint32_t> formats(header.count_formats);
-    std::memcpy(formats.data(), blob.subspan(header.formats_offset).data(), bytes);
+    std::memcpy(formats.data(), blob.subspan(header.formats_offset).data(), formats.size() * sizeof(uint32_t));
     return formats;
 }
 

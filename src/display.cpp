@@ -87,51 +87,40 @@ extern "C" {
 
 namespace {
 
-/// The display whose events drmHandleEvent() dispatches on this thread, as user_data holds the commit serial.
-thread_local cVaapiDisplay *dispatchDisplay{};
+// --- Thread control ---
+/// Display-loop round that counts as a freeze: above the longest modeset, below the ~10 s for which a GPU hang blocks a
+/// VA call on i915.
+constexpr uint64_t DISPLAY_FREEZE_LOG_MIN_MS = 3000;
+constexpr int DISPLAY_SHUTDOWN_TIMEOUT_S = 3; ///< Wait for the display thread, which may be inside a modeset
 
-// --- Prerender queue ---
+// --- Frames ---
 /// Decoder->display queue depth. Synced play keeps at most one frame, as more would be lag the sync cannot see; the
 /// rest serves freerun, no-clock and trick play, paced by SubmitFrame()'s blocking.
 constexpr size_t DISPLAY_PRERENDER_CAPACITY = 8;
 
-// --- Page flip ---
-constexpr int DISPLAY_COMMIT_FAIL_LOG_MS = 1000; ///< Rate limit of the commit-failure log
-/// Every page-flip commit: nonblocking, with the event the display thread waits for.
-constexpr uint32_t DISPLAY_FLIP_COMMIT_FLAGS = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
-/// Gives up on a page-flip event, which the kernel can swallow.
-constexpr uint64_t DISPLAY_FLIP_STUCK_MS = 200;
-/// Longest single wait for that event: above the 41.7 ms between two flips at 23.976 Hz, so each costs one wakeup, and
-/// short enough for Shutdown() and the stuck check.
-constexpr int DISPLAY_FLIP_POLL_MS = 50;
-/// BeginStreamSwitch()'s flip wait: tolerates one missed flip. In VSyncs, as one flip takes 41.7 ms at 23.976 Hz.
-constexpr uint32_t DISPLAY_FLIP_TIMEOUT_VSYNCS = 2;
-/// Display-loop round that counts as a freeze: above the longest modeset, below the ~10 s for which a GPU hang blocks a
-/// VA call on i915.
-constexpr uint64_t DISPLAY_FREEZE_LOG_MIN_MS = 3000;
+// --- Underrun tracking ---
+// Display thread only.
+/// Gap beyond which repeats count as paused or stopped, not as an underrun: the catch-all behind the trick, sync-sleep
+/// and pause hints, for a radio or suspended stream.
+constexpr uint64_t DISPLAY_UNDERRUN_IDLE_MAX_MS = 10000;
+constexpr int DISPLAY_UNDERRUN_LOG_MS = 2000; ///< Min interval between underrun logs
+/// Empty-VSync streak that logs an underrun: the queue's slack, one VSync for the decoder to catch up and one to rule
+/// out a transient. The +2 does not scale with the queue: a 1-slot one would want +3.
+constexpr auto DISPLAY_UNDERRUN_MIN_VSYNCS = static_cast<unsigned>(DISPLAY_PRERENDER_CAPACITY + 2);
+/// No underrun logs for this long after a resume, while the pipeline re-anchors.
+constexpr int DISPLAY_WARMUP_GRACE_MS = 3000;
+/// Idle gap ahead of a fresh commit that starts the warmup grace.
+constexpr int DISPLAY_WARMUP_WINDOW_MS = 500;
+/// Gap that counts as an underrun at @p refreshMilliHz.
+[[nodiscard]] constexpr auto UnderrunThresholdMs(uint32_t refreshMilliHz) noexcept -> uint64_t {
+    return DISPLAY_UNDERRUN_MIN_VSYNCS * 1'000'000ULL / refreshMilliHz;
+}
 
 // --- Display mode ---
 /// RestoreDisplayMode() cadence; polled, as nothing signals the console taking the CRTC.
 constexpr int DISPLAY_MODE_CHECK_INTERVAL_MS = 1000;
 /// Limit on resizeWaitSinceMs, so a filter chain that never delivers the new size cannot leave the screen black.
 constexpr uint64_t DISPLAY_MODE_RESIZE_WAIT_MS = 2000;
-
-// --- Shutdown ---
-constexpr int DISPLAY_SHUTDOWN_TIMEOUT_S = 3; ///< Wait for the display thread, which may be inside a modeset
-
-// --- Underrun tracking ---
-// Display thread only.
-/// Empty-VSync streak that logs an underrun: the queue's slack, one VSync for the decoder to catch up and one to rule
-/// out a transient. The +2 does not scale with the queue: a 1-slot one would want +3.
-constexpr auto DISPLAY_UNDERRUN_MIN_VSYNCS = static_cast<unsigned>(DISPLAY_PRERENDER_CAPACITY + 2);
-/// Gap beyond which repeats count as paused or stopped, not as an underrun: the catch-all behind the trick, sync-sleep
-/// and pause hints, for a radio or suspended stream.
-constexpr uint64_t DISPLAY_UNDERRUN_IDLE_MAX_MS = 10000;
-constexpr int DISPLAY_UNDERRUN_LOG_MS = 2000; ///< Min interval between underrun logs
-/// No underrun logs for this long after a resume, while the pipeline re-anchors.
-constexpr int DISPLAY_WARMUP_GRACE_MS = 3000;
-/// Idle gap ahead of a fresh commit that starts the warmup grace.
-constexpr int DISPLAY_WARMUP_WINDOW_MS = 500;
 
 // --- Picture in picture ---
 /// Surfaces of the canvas: on screen, waiting for its flip, being drawn, and one each for GRAB and Hyperion.
@@ -140,14 +129,23 @@ constexpr int64_t DISPLAY_PIP_DUE_TOLERANCE_MS = 4; ///< See AdvancePipLocked()
 constexpr size_t DISPLAY_PIP_QUEUE_CAPACITY = 16;   ///< Bound while the display thread stands still (mode change)
 constexpr int DISPLAY_PIP_RETRY_MS = 1000;          ///< Not every frame, as a try may allocate the whole canvas
 
+// --- Presentation ---
+constexpr int DISPLAY_COMMIT_FAIL_LOG_MS = 1000; ///< Rate limit of the commit-failure log
+
+// --- Page flips ---
+/// Every page-flip commit: nonblocking, with the event the display thread waits for.
+constexpr uint32_t DISPLAY_FLIP_COMMIT_FLAGS = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
+/// Longest single wait for that event: above the 41.7 ms between two flips at 23.976 Hz, so each costs one wakeup, and
+/// short enough for Shutdown() and the stuck check.
+constexpr int DISPLAY_FLIP_POLL_MS = 50;
+/// Gives up on a page-flip event, which the kernel can swallow.
+constexpr uint64_t DISPLAY_FLIP_STUCK_MS = 200;
+/// BeginStreamSwitch()'s flip wait: tolerates one missed flip. In VSyncs, as one flip takes 41.7 ms at 23.976 Hz.
+constexpr uint32_t DISPLAY_FLIP_TIMEOUT_VSYNCS = 2;
+
 // --- Stream-start trace ---
 // See StreamStartTrace in common.h.
 constexpr uint32_t TRACE_FIRST_COMMIT = 1U << 0; ///< First fresh frame committed after the switch
-
-/// Gap that counts as an underrun at @p refreshMilliHz.
-[[nodiscard]] constexpr auto UnderrunThresholdMs(uint32_t refreshMilliHz) noexcept -> uint64_t {
-    return DISPLAY_UNDERRUN_MIN_VSYNCS * 1'000'000ULL / refreshMilliHz;
-}
 
 } // namespace
 
@@ -181,7 +179,7 @@ constexpr uint32_t TRACE_FIRST_COMMIT = 1U << 0; ///< First fresh frame committe
 }
 
 // ============================================================================
-// === VAAPI DISPLAY ===
+// === DISPLAY ===
 // ============================================================================
 
 // Without a description cThread neither names the thread nor logs its start and end.
@@ -193,9 +191,9 @@ cVaapiDisplay::~cVaapiDisplay() noexcept { Shutdown(); }
 // === LIFECYCLE ===
 // ============================================================================
 
-[[nodiscard]] auto cVaapiDisplay::Initialize(int drmFdArg, AVBufferRef *hwDeviceArg, uint32_t crtcIdArg,
+[[nodiscard]] auto cVaapiDisplay::Initialize(int drmFdArg, AVBufferRef *hwDeviceRefArg, uint32_t crtcIdArg,
                                              uint32_t connectorIdArg, const drmModeModeInfo &displayMode) -> bool {
-    if (drmFdArg < 0 || !hwDeviceArg || IsInitialized()) [[unlikely]] {
+    if (drmFdArg < 0 || !hwDeviceRefArg || IsInitialized()) [[unlikely]] {
         esyslog("vaapivideo/display: Initialize() without a device, or called twice");
         return false;
     }
@@ -206,7 +204,7 @@ cVaapiDisplay::~cVaapiDisplay() noexcept { Shutdown(); }
         const cMutexLock lock(&modeMutex);
         modeRequest = displayMode;
     }
-    hwDeviceRef.reset(av_buffer_ref(hwDeviceArg));
+    hwDeviceRef.reset(av_buffer_ref(hwDeviceRefArg));
     if (!hwDeviceRef) [[unlikely]] {
         esyslog("vaapivideo/display: failed to reference the VAAPI device");
         return false;
@@ -223,7 +221,12 @@ cVaapiDisplay::~cVaapiDisplay() noexcept { Shutdown(); }
         return false;
     }
     initialized.store(true, std::memory_order_release);
-    Start();
+    if (!Start()) [[unlikely]] {
+        esyslog("vaapivideo/display: failed to start the display thread");
+        hasExited.store(true, std::memory_order_release); // Action() never runs
+        Shutdown();
+        return false;
+    }
     return true;
 }
 
@@ -477,11 +480,13 @@ auto cVaapiDisplay::AdoptMode(const drmModeModeInfo &mode) -> void {
         const auto scale = [](int value, uint32_t from, uint32_t to) -> int {
             return static_cast<int>((static_cast<int64_t>(value) * to) / from);
         };
-        *rect = *rect == prev.GetRect() ? fullRect
-                                        : NormalizeVideoRect({scale(rect->X(), prev.width, mode.hdisplay),
-                                                              scale(rect->Y(), prev.height, mode.vdisplay),
-                                                              scale(rect->Width(), prev.width, mode.hdisplay),
-                                                              scale(rect->Height(), prev.height, mode.vdisplay)});
+        // At least 2 px: NormalizeVideoRect() takes an empty rect for full-screen.
+        *rect = *rect == prev.GetRect()
+                    ? fullRect
+                    : NormalizeVideoRect({scale(rect->X(), prev.width, mode.hdisplay),
+                                          scale(rect->Y(), prev.height, mode.vdisplay),
+                                          std::max(2, scale(rect->Width(), prev.width, mode.hdisplay)),
+                                          std::max(2, scale(rect->Height(), prev.height, mode.vdisplay))});
     }
 }
 
@@ -510,9 +515,9 @@ namespace {
 
 /// Log text for how a mode of @p modeClockKhz carries 10 bpc, or what prevents it. @p refused420: the kernel test ruled
 /// 4:2:0 out.
-[[nodiscard]] auto DeepLinkLabel(DeepLink link, const DisplayCaps &caps, uint32_t modeClockKhz, bool refused420)
+[[nodiscard]] auto DeepLinkLabel(DeepLink deepLink, const DisplayCaps &caps, uint32_t modeClockKhz, bool refused420)
     -> std::string {
-    switch (link) {
+    switch (deepLink) {
         case DeepLink::Rgb:
             return "possible as RGB";
         case DeepLink::Yuv420:
@@ -800,30 +805,21 @@ auto cVaapiDisplay::RequestDisplayMode(const drmModeModeInfo &mode) -> void {
 }
 
 [[nodiscard]] auto cVaapiDisplay::SetVideoRect(const cRect &rect) -> bool {
+    // Throughout: an AdoptMode() in between would leave a rect fitted to the old mode.
+    const cMutexLock lock(&videoRectMutex);
     // Clamping an off-screen window would leave a 2x2 sliver at the edge.
     if (IsVideoRectOffScreen(rect)) {
-        bool wasHidden = false;
-        {
-            const cMutexLock lock(&videoRectMutex);
-            wasHidden = std::exchange(videoHidden, true);
-        }
-        if (!wasHidden) {
+        if (!std::exchange(videoHidden, true)) {
             dsyslog("vaapivideo/display: video window (%d,%d %dx%d) off-screen -- video plane detached", rect.X(),
                     rect.Y(), rect.Width(), rect.Height());
         }
         return false;
     }
     const cRect normalized = NormalizeVideoRect(rect);
-    // PresentBuffer() promotes videoRect with the first framebuffer of the new size.
-    bool sizeChanged = false;
-    bool wasHidden = false;
-    {
-        const cMutexLock lock(&videoRectMutex);
-        sizeChanged = normalized.Width() != targetVideoRect.Width() || normalized.Height() != targetVideoRect.Height();
-        targetVideoRect = normalized;
-        wasHidden = std::exchange(videoHidden, false);
-    }
-    if (wasHidden) {
+    const bool sizeChanged =
+        normalized.Width() != targetVideoRect.Width() || normalized.Height() != targetVideoRect.Height();
+    targetVideoRect = normalized; // PresentBuffer() promotes videoRect with the first framebuffer of the new size
+    if (std::exchange(videoHidden, false)) {
         dsyslog("vaapivideo/display: video window back on screen");
     }
     return sizeChanged;
@@ -1194,7 +1190,6 @@ auto cVaapiDisplay::SetOsd(const OsdOverlay &osd) -> void {
 }
 
 auto cVaapiDisplay::WaitForOsdHidden(uint32_t fbId) -> void {
-    // An fbId that never reached the kernel returns at once.
     if (fbId == 0 || !initialized.load(std::memory_order_relaxed)) {
         return;
     }
@@ -1203,7 +1198,7 @@ auto cVaapiDisplay::WaitForOsdHidden(uint32_t fbId) -> void {
     while (!timeout.TimedOut()) {
         {
             const cMutexLock lock(&osdMutex);
-            if (shownOsdFbId != fbId) {
+            if (shownOsdFbId != fbId && committingOsdFbId != fbId) {
                 return;
             }
         }
@@ -1243,34 +1238,34 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
 
 /// Build a Static Metadata Type 1 infoframe from a stream's HDR side data. Missing parts stay zero, which the sink
 /// reads as "unknown" (HDMI 2.1 section 7.6.1).
-[[nodiscard]] auto BuildHdrInfoframe(const HdrStreamInfo &info) noexcept -> hdr_output_metadata {
+[[nodiscard]] auto BuildHdrInfoframe(const HdrStreamInfo &hdrInfo) noexcept -> hdr_output_metadata {
     hdr_output_metadata metadata{};
     metadata.metadata_type = 0; // HDMI_STATIC_METADATA_TYPE1
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access) -- DRM ABI union
     auto &infoframe = metadata.hdmi_metadata_type1;
     infoframe.metadata_type = 0;
-    infoframe.eotf = (info.kind == StreamHdrKind::Hlg) ? HDMI_EOTF_ARIB_STD_B67 : HDMI_EOTF_SMPTE_ST_2084;
-    if (info.hasMastering) {
-        if (info.mastering.has_primaries) {
+    infoframe.eotf = (hdrInfo.kind == StreamHdrKind::Hlg) ? HDMI_EOTF_ARIB_STD_B67 : HDMI_EOTF_SMPTE_ST_2084;
+    if (hdrInfo.hasMastering) {
+        if (hdrInfo.mastering.has_primaries) {
             // Both use (r, g, b) order: FFmpeg's HEVC decoder already reorders the SEI's (g, b, r).
             for (int i = 0; i < 3; ++i) {
-                infoframe.display_primaries[i].x = EncodePrimary(info.mastering.display_primaries[i][0]);
-                infoframe.display_primaries[i].y = EncodePrimary(info.mastering.display_primaries[i][1]);
+                infoframe.display_primaries[i].x = EncodePrimary(hdrInfo.mastering.display_primaries[i][0]);
+                infoframe.display_primaries[i].y = EncodePrimary(hdrInfo.mastering.display_primaries[i][1]);
             }
-            infoframe.white_point.x = EncodePrimary(info.mastering.white_point[0]);
-            infoframe.white_point.y = EncodePrimary(info.mastering.white_point[1]);
+            infoframe.white_point.x = EncodePrimary(hdrInfo.mastering.white_point[0]);
+            infoframe.white_point.y = EncodePrimary(hdrInfo.mastering.white_point[1]);
         }
-        if (info.mastering.has_luminance) {
+        if (hdrInfo.mastering.has_luminance) {
             // Units per drm_mode.h: max in cd/m^2, min in 0.0001 cd/m^2.
-            infoframe.max_display_mastering_luminance = RoundU16(av_q2d(info.mastering.max_luminance));
-            infoframe.min_display_mastering_luminance = RoundU16(av_q2d(info.mastering.min_luminance) * 10000.0);
+            infoframe.max_display_mastering_luminance = RoundU16(av_q2d(hdrInfo.mastering.max_luminance));
+            infoframe.min_display_mastering_luminance = RoundU16(av_q2d(hdrInfo.mastering.min_luminance) * 10000.0);
         }
     }
-    if (info.hasContentLight) {
+    if (hdrInfo.hasContentLight) {
         // The infoframe holds u16 values.
         constexpr unsigned int kLightMax = 0xFFFFU;
-        infoframe.max_cll = static_cast<uint16_t>(std::min(info.contentLight.MaxCLL, kLightMax));
-        infoframe.max_fall = static_cast<uint16_t>(std::min(info.contentLight.MaxFALL, kLightMax));
+        infoframe.max_cll = static_cast<uint16_t>(std::min(hdrInfo.contentLight.MaxCLL, kLightMax));
+        infoframe.max_fall = static_cast<uint16_t>(std::min(hdrInfo.contentLight.MaxFALL, kLightMax));
     }
     return metadata;
 }
@@ -1327,13 +1322,13 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
 
 } // namespace
 
-auto cVaapiDisplay::AppendColorOutput(cAtomicRequest &request, const HdrStreamInfo &hdr, const LinkFormat &link) const
-    -> void {
-    const bool isHdr = hdr.kind != StreamHdrKind::Sdr;
+auto cVaapiDisplay::AppendColorOutput(cAtomicRequest &request, const HdrStreamInfo &hdrInfo,
+                                      const LinkFormat &link) const -> void {
+    const bool isHdr = hdrInfo.kind != StreamHdrKind::Sdr;
     if (isHdr && connectorProps.hdrOutputMetadata != 0) {
         // Without the blob the whole commit fails: BT.2020 at 10 bpc without an EOTF is a crushed green picture on most
         // sinks.
-        const hdr_output_metadata metadata = BuildHdrInfoframe(hdr);
+        const hdr_output_metadata metadata = BuildHdrInfoframe(hdrInfo);
         request.AddBlob(connectorId, connectorProps.hdrOutputMetadata,
                         cDrmBlob{drmFd, std::as_bytes(std::span{&metadata, 1})});
     } else {
@@ -1359,12 +1354,12 @@ auto cVaapiDisplay::AppendColorOutput(cAtomicRequest &request, const HdrStreamIn
     return displayCaps.CanDriveDeepPlane() && (activeDeepLink != DeepLink::None || displayCaps.linkDithers);
 }
 
-[[nodiscard]] auto cVaapiDisplay::HasHdrPassthrough(StreamHdrKind kind) const noexcept -> bool {
+[[nodiscard]] auto cVaapiDisplay::HasHdrPassthrough(StreamHdrKind hdrKind) const noexcept -> bool {
     // DisplayCaps::HasHdrKind() reports Sdr as supported whenever the plane is drivable.
-    if (kind == StreamHdrKind::Sdr) {
+    if (hdrKind == StreamHdrKind::Sdr) {
         return false;
     }
-    return displayCaps.HasHdrKind(kind);
+    return displayCaps.HasHdrKind(hdrKind);
 }
 
 auto cVaapiDisplay::ProbeDisplayCaps(const cDrmProperties &connector) -> void {
@@ -1622,30 +1617,18 @@ auto cVaapiDisplay::AdoptBufferLocked(ScanoutBuffer buffer) -> void {
     pendingBufferShown.store(flipPendingSinceMs.load(std::memory_order_relaxed) == 0, std::memory_order_release);
 }
 
-auto cVaapiDisplay::AdoptOsd(const OsdCommit &osd) -> void {
-    if (!osd.staged) {
-        return;
-    }
-    const cMutexLock lock(&osdMutex);
-    shownOsdFbId = osd.fbId;
-    // Only for the generation the commit carries (see osdGen).
-    if (osdGen == osd.gen) {
-        osdDirty = osd.detached;
-    }
-}
-
 [[nodiscard]] auto cVaapiDisplay::AppendOsd(cAtomicRequest &request, bool deepScanout) -> OsdCommit {
     const bool suppressed = osdDeepSuppressed && deepScanout;
     const cMutexLock lock(&osdMutex);
-    OsdCommit commit{.fbId = shownOsdFbId, .gen = osdGen, .prevFbId = shownOsdFbId};
+    OsdCommit osd{.fbId = shownOsdFbId, .gen = osdGen, .prevFbId = shownOsdFbId};
     const bool wanted = currentOsd.fbId != 0;
     // A hide always lands. A blocked OSD stays dirty and lands once the video plane leaves P010.
     if (osdPlane.id == 0 || (suppressed && wanted ? shownOsdFbId == 0 : !osdDirty)) {
-        return commit;
+        return osd;
     }
-    commit.staged = true;
-    commit.detached = suppressed && wanted;
-    commit.fbId = 0;
+    osd.staged = true;
+    osd.detached = suppressed && wanted;
+    osd.fbId = 0;
 
     // Crop what lies off-screen at the left and top, then what KMS would reject at the right and bottom, and with it
     // the whole commit: right after a mode change the OSD is still sized for the old mode.
@@ -1654,9 +1637,10 @@ auto cVaapiDisplay::AdoptOsd(const OsdCommit &osd) -> void {
             .Intersected(GetOutput().GetRect());
     if (!wanted || suppressed || visible.IsEmpty()) {
         request.AddPlaneOff(osdPlane);
-        return commit;
+        return osd;
     }
-    commit.fbId = currentOsd.fbId;
+    osd.fbId = currentOsd.fbId;
+    committingOsdFbId = osd.fbId;
     request.AddPlane(osdPlane, crtcId, currentOsd.fbId,
                      {.dstX = static_cast<uint32_t>(visible.X()),
                       .dstY = static_cast<uint32_t>(visible.Y()),
@@ -1670,14 +1654,14 @@ auto cVaapiDisplay::AdoptOsd(const OsdCommit &osd) -> void {
     if (osdPlane.blendModeCoverage) {
         request.AddProp(osdPlane.id, osdPlane.blendMode, *osdPlane.blendModeCoverage);
     }
-    return commit;
+    return osd;
 }
 
 auto cVaapiDisplay::CommitOsdOnly() -> void {
     cAtomicRequest request;
     const OsdCommit osd = AppendOsd(request, videoPlaneDeep);
-    if (osd.staged && CommitRequest(request, /*modeset=*/false, /*osdDeepCommit=*/videoPlaneDeep)) {
-        AdoptOsd(osd);
+    if (osd.staged) {
+        FinishOsd(osd, CommitRequest(request, /*modeset=*/false, /*osdDeepCommit=*/videoPlaneDeep));
     }
 }
 
@@ -1748,11 +1732,27 @@ auto cVaapiDisplay::CommitOsdOnly() -> void {
     return false;
 }
 
-[[nodiscard]] auto cVaapiDisplay::MapVaapiFrame(std::unique_ptr<VaapiFrame> vaapiFrame) const -> ScanoutBuffer {
-    if (!vaapiFrame || !vaapiFrame->avFrame || vaapiFrame->avFrame->format != AV_PIX_FMT_VAAPI) [[unlikely]] {
+auto cVaapiDisplay::FinishOsd(const OsdCommit &osd, bool landed) -> void {
+    if (!osd.staged) {
+        return;
+    }
+    const cMutexLock lock(&osdMutex);
+    committingOsdFbId = 0;
+    if (!landed) {
+        return;
+    }
+    shownOsdFbId = osd.fbId;
+    // Only for the generation the commit carries (see osdGen).
+    if (osdGen == osd.gen) {
+        osdDirty = osd.detached;
+    }
+}
+
+[[nodiscard]] auto cVaapiDisplay::MapVaapiFrame(std::unique_ptr<VaapiFrame> frame) const -> ScanoutBuffer {
+    if (!frame || !frame->avFrame || frame->avFrame->format != AV_PIX_FMT_VAAPI) [[unlikely]] {
         return {};
     }
-    const AVFrame *surface = vaapiFrame->avFrame.get();
+    const AVFrame *surface = frame->avFrame.get();
 
     const std::unique_ptr<AVFrame, FreeAVFrame> mappedFrame{av_frame_alloc()};
     if (!mappedFrame) [[unlikely]] {
@@ -1782,7 +1782,11 @@ auto cVaapiDisplay::CommitOsdOnly() -> void {
     ScanoutBuffer buffer; // from here it cleans up after a failure
     DrmFramebuffer &fb = buffer.fb;
     fb.drmFd = drmFd;
-    if (drmPrimeFDToHandle(drmFd, descriptor->objects[0].fd, &fb.gemHandle) != 0) [[unlikely]] {
+    // Closed on return, as the framebuffer keeps the memory: two pictures of one surface (25 fps on 50 Hz) share the
+    // handle, and the first to go would close it for both.
+    DrmFramebuffer gemOwner;
+    gemOwner.drmFd = drmFd;
+    if (drmPrimeFDToHandle(drmFd, descriptor->objects[0].fd, &gemOwner.gemHandle) != 0) [[unlikely]] {
         esyslog("vaapivideo/display: drmPrimeFDToHandle failed: %s", std::strerror(errno));
         return {};
     }
@@ -1795,7 +1799,7 @@ auto cVaapiDisplay::CommitOsdOnly() -> void {
     for (const auto &layer : std::span{descriptor->layers, static_cast<size_t>(descriptor->nb_layers)}) {
         for (const auto &plane : std::span{layer.planes, static_cast<size_t>(layer.nb_planes)}) {
             if (planeCount < handles.size()) [[likely]] {
-                handles.at(planeCount) = fb.gemHandle;
+                handles.at(planeCount) = gemOwner.gemHandle;
                 pitches.at(planeCount) = static_cast<uint32_t>(plane.pitch);
                 offsets.at(planeCount) = static_cast<uint32_t>(plane.offset);
                 modifiers.at(planeCount) = descriptor->objects[0].format_modifier;
@@ -1828,7 +1832,7 @@ auto cVaapiDisplay::CommitOsdOnly() -> void {
         esyslog("vaapivideo/display: drmModeAddFB2WithModifiers failed: %s", std::strerror(errno));
         return {};
     }
-    buffer.frame = std::move(vaapiFrame);
+    buffer.frame = std::move(frame);
     return buffer;
 }
 
@@ -1864,8 +1868,8 @@ auto cVaapiDisplay::CommitOsdOnly() -> void {
         resizeWaitSinceMs = 0;
     }
 
-    const HdrStreamInfo &hdr = buffer.frame->hdrInfo;
-    const bool isHdr = hdr.kind != StreamHdrKind::Sdr;
+    const HdrStreamInfo &hdrInfo = buffer.frame->hdrInfo;
+    const bool isHdr = hdrInfo.kind != StreamHdrKind::Sdr;
     cAtomicRequest request;
     if (hidden) [[unlikely]] {
         // Off-screen window: every frame is still committed, as its flip event paces this thread and OSD and HDR state
@@ -1891,11 +1895,11 @@ auto cVaapiDisplay::CommitOsdOnly() -> void {
     {
         const cMutexLock lock(&hdrStateMutex);
         link = SelectLinkFormat(activeDeepLink, isHdr, deepLinkRequested);
-        outputChanged = link != appliedLink || !IsSameHdrOutputState(hdr, appliedHdrState);
+        outputChanged = link != appliedLink || !IsSameHdrOutputState(hdrInfo, appliedHdrState);
         deepMode = activeDeepLink != DeepLink::None;
     }
     if (outputChanged) {
-        AppendColorOutput(request, hdr, link);
+        AppendColorOutput(request, hdrInfo, link);
     }
 
     // The OSD rides in the same commit: with separate ones a plane could lag a vblank and tear over moving video.
@@ -1909,12 +1913,13 @@ auto cVaapiDisplay::CommitOsdOnly() -> void {
     const bool enteringDeepWithOsd = deepScanout && !videoPlaneDeep && osd.fbId != 0;
     const bool osdDeepCommit = enteringDeepWithOsd || (deepScanout && osd.staged);
     const bool osdTransition = enteringDeepWithOsd || osd.fbId != osd.prevFbId;
-    if (!CommitRequest(request, outputChanged || (osdDeepCommit && osdTransition && osdDeepNeedsModeset),
-                       osdDeepCommit)) {
+    const bool landed =
+        CommitRequest(request, outputChanged || (osdDeepCommit && osdTransition && osdDeepNeedsModeset), osdDeepCommit);
+    FinishOsd(osd, landed);
+    if (!landed) {
         return false;
     }
 
-    AdoptOsd(osd);
     videoPlaneDeep = deepScanout;
     videoPlaneDetached.store(hidden, std::memory_order_release);
     {
@@ -1924,13 +1929,13 @@ auto cVaapiDisplay::CommitOsdOnly() -> void {
     if (outputChanged) {
         {
             const cMutexLock lock(&hdrStateMutex);
-            appliedHdrState = hdr;
+            appliedHdrState = hdrInfo;
             appliedLink = link;
         }
         // "max bpc" is only a ceiling: the driver falls back to 8 bits.
-        dsyslog("vaapivideo/display: switched to %s output -- max_bpc=%llu format=%s%s", StreamHdrKindName(hdr.kind),
-                static_cast<unsigned long long>(link.bpc), link.yuv420 ? "4:2:0" : "auto",
-                isHdr && !deepMode ? ", the link carries 8 bits in this mode" : "");
+        dsyslog("vaapivideo/display: switched to %s output -- max_bpc=%llu format=%s%s",
+                StreamHdrKindName(hdrInfo.kind), static_cast<unsigned long long>(link.bpc),
+                link.yuv420 ? "4:2:0" : "auto", isHdr && !deepMode ? ", the link carries 8 bits in this mode" : "");
     }
     return true;
 }
@@ -2038,10 +2043,15 @@ auto cVaapiDisplay::RepeatFrame() -> void {
 // === PAGE FLIPS ===
 // ============================================================================
 
+namespace {
+/// The display whose events drmHandleEvent() dispatches on this thread, as user_data holds the commit serial.
+thread_local cVaapiDisplay *dispatchDisplay{};
+} // namespace
+
 auto cVaapiDisplay::DrainDrmEvents(int timeoutMs) -> void {
     // Only the display thread may call this (see the DRM fd rule in the file header).
-    pollfd pfd{.fd = drmFd, .events = POLLIN, .revents = 0};
-    if (poll(&pfd, 1, timeoutMs) <= 0 || (pfd.revents & POLLIN) == 0) {
+    pollfd entry{.fd = drmFd, .events = POLLIN, .revents = 0};
+    if (poll(&entry, 1, timeoutMs) <= 0 || (entry.revents & POLLIN) == 0) {
         return;
     }
     // Null handlers make libdrm skip every event but the page flip.

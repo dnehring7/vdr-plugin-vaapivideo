@@ -134,6 +134,10 @@ class cDrmProperties {
     std::vector<Entry> entries; ///< All properties of the object
 };
 
+// ============================================================================
+// === PROPERTY BLOBS ===
+// ============================================================================
+
 /// Owns a property blob. The kernel holds its own reference while a committed state uses the blob, so it has to live
 /// only until the last commit that names its ID. Move-only.
 class cDrmBlob {
@@ -176,7 +180,7 @@ struct DrmFramebuffer {
 
     int drmFd{-1};        ///< Borrowed DRM fd
     uint32_t fbId{};      ///< KMS framebuffer ID; 0 = none
-    uint32_t gemHandle{}; ///< GEM handle of the memory
+    uint32_t gemHandle{}; ///< GEM handle of the memory; 0 = none of its own
     uint32_t height{};    ///< Height (px)
     uint32_t width{};     ///< Width (px)
 };

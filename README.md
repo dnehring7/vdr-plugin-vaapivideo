@@ -282,7 +282,7 @@ TrueHD and DTS-HD Master Audio cannot be passed through on `default` nor on the 
   and 23–240 Hz. It is set at startup, serves as the fallback of
   [display mode switching](#display-mode-switching), and returns when playback ends. The rate is
   whole Hz: `@60` takes 60.000 where the display offers it, else 59.94. If the connector does not
-  offer the mode, the display's preferred mode is used.
+  offer the mode, the display's preferred mode is used. Interlaced modes are never chosen.
 - `-t`, `--trace`: log the A/V-sync and stream-start diagnostics; needs `vdr -l 3`, see
   [Troubleshooting](#troubleshooting).
 
@@ -729,11 +729,11 @@ picture does not wait for the next one. There is nothing to configure.
 
 ## HDR
 
-HDR10 and HLG streams of any codec are recognized by the color metadata of the first decoded frame
+HDR10 and HLG streams of any codec are recognized by the color metadata of the decoded frames
 (BT.2020 primaries, PQ or HLG transfer, at least 10 bits). With passthrough the whole chain switches
 together: the filter graph emits 10-bit P010, the video plane scans out BT.2020, and the connector
-carries the stream's HDR metadata to the sink. SDR streams stay in BT.709. Every transition is
-atomic, so no stale HDR signaling stays on the link.
+carries the stream's HDR metadata to the sink. Both follow a change within the stream. SDR streams
+stay in BT.709. Every transition is atomic, so no stale HDR signaling stays on the link.
 
 **`HDR`** in the setup menu:
 

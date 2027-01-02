@@ -178,16 +178,21 @@ class cVaapiPip : public cThread {
     cCondWait wakeup;                  ///< Ends a pacing wait in QueuePicture()
 
     // ========================================================================
+    // === LIFECYCLE ===
+    // ========================================================================
+    // Under controlMutex. The pip thread may read both: they never change while it runs.
+    cVaapiDisplay *display{};           ///< Borrowed; null while detached
+    const VaapiContext *vaapiContext{}; ///< Borrowed; null while detached
+
+    // ========================================================================
     // === WINDOW CONTROL ===
     // ========================================================================
-    // Under controlMutex, but for the atomics. The pip thread may read the pointers: they never change while it runs.
+    // Under controlMutex, but for the atomics. The pip thread may read the receiver: it never changes while it runs.
     std::string channelLabel;                                 ///< See GetChannelLabel()
-    cVaapiDisplay *display{};                                 ///< Borrowed; null while detached
     std::atomic<bool> hasPicture{false};                      ///< A picture was queued since OpenLocked()
     uint64_t openedMs{};                                      ///< cTimeMs::Now() of OpenLocked()
     std::atomic<PipPosition> position{PipPosition::TopRight}; ///< Corner of the window
     std::unique_ptr<cPipReceiver> receiver;                   ///< Null while closed
-    const VaapiContext *vaapiContext{};                       ///< Borrowed; null while detached
     tChannelID windowChannelID;                               ///< Channel in the window
 
     // ========================================================================

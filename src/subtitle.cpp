@@ -62,6 +62,7 @@ extern "C" {
 
 namespace {
 
+// --- Subtitle converter ---
 constexpr int64_t SUBTITLE_CUE_MAX_90K = 90000LL * 3600; ///< 1 h window cap: a far-future end would never be pruned
 constexpr int64_t SUBTITLE_CUE_DEFAULT_90K = 270000;     ///< 3 s for a cue without duration
 /// Sanity limit of start_display_time, normally about 0: a cue with a corrupt one never comes, but would hold a queue
@@ -78,7 +79,7 @@ constexpr size_t SUBTITLE_QUEUE_CAPACITY = 256;  ///< Pending cues, filled up by
 constexpr int SUBTITLE_SHUTDOWN_TIMEOUT_S = 2;   ///< Action() join timeout in Shutdown()
 constexpr int SUBTITLE_TICK_MS = 50;             ///< Interval at which Action() checks the cues against the clock
 
-// --- DVD subpictures ---
+// --- DVD subpicture decoder ---
 constexpr int SUBTITLE_SPU_CLOCK_STALL_MS = 500;      ///< Clock unchanged or absent this long: still frame or pause
 constexpr int32_t SUBTITLE_SPU_LEAD_MAX_90K = 900000; ///< Read position further from the screen: another timeline
 
@@ -93,7 +94,6 @@ cSubtitleConverter::cSubtitleConverter(cVaapiDevice *deviceArg) : cThread("vaapi
     if (!Start()) {
         // Shutdown() must not warn about a thread that never ran.
         esyslog("vaapivideo/subtitle: failed to start the subtitle thread");
-        stopping.store(true, std::memory_order_release);
         hasExited.store(true, std::memory_order_release);
     }
 }
@@ -143,10 +143,9 @@ auto cSubtitleConverter::Close() -> void {
 }
 
 auto cSubtitleConverter::Shutdown() -> void {
-    if (hasShutdown.exchange(true, std::memory_order_acq_rel)) {
+    if (stopping.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    stopping.store(true, std::memory_order_release);
     Cancel(SUBTITLE_SHUTDOWN_TIMEOUT_S); // from here this thread owns the OSD
     if (!hasExited.load(std::memory_order_acquire)) {
         // Cancel() killed Action() midway, so its OSD may be half torn down.

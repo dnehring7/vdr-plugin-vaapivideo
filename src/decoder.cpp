@@ -85,38 +85,54 @@ extern "C" {
 
 namespace {
 
-// --- Packet and present queues ---
+// --- Thread control ---
 /// Fallback bound of the decode and present waits. Every producer and control path broadcasts its condvar, so this only
 /// covers a broadcast racing a loop's lock-free reads and what nothing broadcasts (AV-delay knob, audio clock), and
 /// paces loopTickCallback. Do not lower it toward a poll.
 constexpr int DECODER_IDLE_WAIT_MS = 100;
-constexpr size_t DECODER_QUEUE_CAPACITY = 200; ///< Decode queue depth, ~4 s at 50 fps; overflow drops oldest
-constexpr int DECODER_SUBMIT_TIMEOUT_MS = 100; ///< VSync backpressure budget inside display->SubmitFrame()
 
-// --- Decode output ---
+// --- Packet queue ---
+constexpr size_t DECODER_QUEUE_CAPACITY = 200; ///< Decode queue depth, ~4 s at 50 fps; overflow drops oldest
+
+// --- Trick play ---
+/// Content one slow-reverse step may count (~one broadcast GOP). After a discontinuity, better faster than 1/speed than
+/// one picture held for many seconds.
+constexpr uint64_t DECODER_REVERSE_STEP_MAX_MS = 1000;
+/// Nominal content per reverse step, as dvbplayer.c steps back 0.4 * fps frames to an I-frame; slow reverse's fallback
+/// without two PTS.
+constexpr uint64_t DECODER_REVERSE_STEP_MS = 400;
+constexpr uint64_t DECODER_TRICK_HOLD_MIN_MS = 10; ///< Floor on a PTS-derived hold: a near-zero step would free-run
+/// Ceiling on a PTS-derived fast or slow-forward hold, as a discontinuity (recording join, PCR break) can measure
+/// minutes; slow reverse has DECODER_REVERSE_STEP_MAX_MS.
+constexpr uint64_t DECODER_TRICK_HOLD_MAX_MS = 2000;
+constexpr uint64_t DECODER_TRICK_HOLD_DEFAULT_MS = 20; ///< Fast-trick hold without two PTS, ~one field at 50 Hz
+
+// --- Parser ---
+/// Most MPEG-1/2 pictures dropped after a Clear() while waiting for an I-picture (~4 s at 25 fps), as an intra-refresh
+/// stream has none.
+constexpr size_t DECODER_RESYNC_DROP_LIMIT = 100;
+
+// --- Decode ---
 /// Most frames one decoded picture becomes: two at field-rate deinterlacing. The backpressure keeps room for both, or
 /// the second field would pass the cap and be dropped.
 constexpr size_t DECODER_BATCH_MAX_FRAMES = 2;
 /// Most frames an EOS codec drain flushes: the reorder delay and the deinterlacer's look-ahead, doubled at field rate.
 constexpr size_t DECODER_EOS_FLUSH_MAX_FRAMES = 8;
-/// Most MPEG-1/2 pictures dropped after a Clear() while waiting for an I-picture (~4 s at 25 fps), as an intra-refresh
-/// stream has none.
-constexpr size_t DECODER_RESYNC_DROP_LIMIT = 100;
 
-// --- Filter rebuild ---
+// --- Filter graph ---
 /// Quiet window before a RequestFilterRebuild() burst rebuilds the graph: swallows the several ScaleVideo() calls of a
 /// skin's menu transition without visibly lagging a real resize.
 constexpr uint64_t DECODER_REBUILD_DEBOUNCE_MS = 150;
 constexpr uint64_t DECODER_REBUILD_DEFER_MAX_MS = 500; ///< Cap on the deferral, so endless requests still rebuild
 
-// --- Sync controller: catch-up ---
+// --- A/V sync: catch-up ---
+constexpr uint64_t DECODER_CATCH_UP_FREEZE_MS = 500; ///< Limit for a screen without a picture, see IsCatchUpFutile()
 /// Min interval between catch-up log pairs, against floods from sustained cycling (VVC software decode); suppressed
 /// cycles go into a summary.
 constexpr int DECODER_CATCH_UP_LOG_MS = 2000;
-constexpr int DECODER_CATCH_UP_SUMMARY_MS = 10000;   ///< Summary interval while catch-up keeps cycling
-constexpr uint64_t DECODER_CATCH_UP_FREEZE_MS = 500; ///< Limit for a screen without a picture, see IsCatchUpFutile()
+constexpr int DECODER_CATCH_UP_SUMMARY_MS = 10000; ///< Summary interval while catch-up keeps cycling
 
-// --- Sync controller: corridor, EMA, hard transients ---
+// --- A/V sync: corridor, EMA, hard transients ---
 constexpr int DECODER_SYNC_COOLDOWN_MS = 5000; ///< Min interval between soft corrections: 5x the EMA time constant
 /// Soft half-width: 50 ms, below the ~80 ms lip-sync perception threshold.
 constexpr int64_t DECODER_SYNC_CORRIDOR_90K = 50 * PTS_TICKS_PER_MS;
@@ -132,7 +148,7 @@ constexpr int DECODER_SYNC_CORRECTION_MAX_MS = static_cast<int>(DECODER_SYNC_HAR
 constexpr int DECODER_SYNC_HINT_AGE_MAX_MS = DECODER_SYNC_COOLDOWN_MS;
 constexpr int DECODER_SYNC_WARMUP_SAMPLES = 50; ///< Their mean seeds the EMA, averaging out the 50p deinterlace bias
 
-// --- Sync controller: log ---
+// --- A/V sync: log ---
 /// EMA drift since the last sync line that justifies a new one: 1 ms, as smaller wobble buries real events.
 constexpr int64_t DECODER_SYNC_LOG_AVG_STEP_90K = PTS_TICKS_PER_MS;
 /// Max silence between sync lines, as a sign of life: corrections and drift log on their own.
@@ -140,7 +156,7 @@ constexpr uint64_t DECODER_SYNC_LOG_HEARTBEAT_MS = 60000;
 constexpr int DECODER_SYNC_LOG_MS = 2000;             ///< Sync-stats evaluation cadence (not every check emits a line)
 constexpr uint64_t DECODER_SYNC_LOG_TRACE_MS = 30000; ///< Max silence while tracing, to show the steady state too
 
-// --- Presentation drain ---
+// --- Presentation thread ---
 // DECODER_RESERVE_CAPACITY lives in decoder.h, as device.cpp checks its backpressure gate against it.
 /// Drop a head more than this far ahead of the audio clock: a real PTS discontinuity (ATTA anchor swap, PCR break,
 /// stale snd_pcm_delay() clamp). Must stay above legitimate offsets: a TS live recording can lead audio by ~1500 ms
@@ -153,19 +169,7 @@ constexpr uint64_t DECODER_DRAIN_MISS_GRACE_MS = 3000;
 /// ahead of the clock at VSync rate. Entered only once audio was queued since the Clear(), as none may come; bounded,
 /// so audio that never anchors cannot freeze video.
 constexpr uint64_t DECODER_NO_CLOCK_HOLD_MS = 1500;
-
-// --- Trick play ---
-/// Content one slow-reverse step may count (~one broadcast GOP). After a discontinuity, better faster than 1/speed than
-/// one picture held for many seconds.
-constexpr uint64_t DECODER_REVERSE_STEP_MAX_MS = 1000;
-/// Nominal content per reverse step, as dvbplayer.c steps back 0.4 * fps frames to an I-frame; slow reverse's fallback
-/// without two PTS.
-constexpr uint64_t DECODER_REVERSE_STEP_MS = 400;
-constexpr uint64_t DECODER_TRICK_HOLD_MIN_MS = 10; ///< Floor on a PTS-derived hold: a near-zero step would free-run
-/// Ceiling on a PTS-derived fast or slow-forward hold, as a discontinuity (recording join, PCR break) can measure
-/// minutes; slow reverse has DECODER_REVERSE_STEP_MAX_MS.
-constexpr uint64_t DECODER_TRICK_HOLD_MAX_MS = 2000;
-constexpr uint64_t DECODER_TRICK_HOLD_DEFAULT_MS = 20; ///< Fast-trick hold without two PTS, ~one field at 50 Hz
+constexpr int DECODER_SUBMIT_TIMEOUT_MS = 100; ///< VSync backpressure budget inside display->SubmitFrame()
 
 // --- Stream-start trace ---
 // Milestones of cVaapiDecoder::startTrace; see StreamStartTrace in common.h.
@@ -214,14 +218,14 @@ cVaapiDecoder::~cVaapiDecoder() noexcept { Shutdown(); }
 
     // Before Start(), so the spawned threads see a clean state.
     hasExited.store(false, std::memory_order_release);
-    presentExited.store(false, std::memory_order_release);
+    presenterExited.store(false, std::memory_order_release);
     initialized.store(true, std::memory_order_release);
     // Presenter first, so it waits on handoffCondition before the first handoff. On failure both threads count as
     // exited, so Shutdown() returns at once.
     if (!presenter.Start()) {
         esyslog("vaapivideo/decoder: failed to start presentation thread");
         hasExited.store(true, std::memory_order_release);
-        presentExited.store(true, std::memory_order_release);
+        presenterExited.store(true, std::memory_order_release);
         initialized.store(false, std::memory_order_release);
         return false;
     }
@@ -237,7 +241,7 @@ cVaapiDecoder::~cVaapiDecoder() noexcept { Shutdown(); }
             handoffCondition.Broadcast();
         }
         presenter.Stop(3);
-        presentExited.store(true, std::memory_order_release);
+        presenterExited.store(true, std::memory_order_release);
         return false;
     }
     return true;
@@ -286,7 +290,7 @@ auto cVaapiDecoder::Shutdown() -> void {
         if (!hasExited.load(std::memory_order_acquire)) {
             Cancel(3);
         }
-        if (!presentExited.load(std::memory_order_acquire)) {
+        if (!presenterExited.load(std::memory_order_acquire)) {
             presenter.Stop(3);
         }
     }
@@ -307,7 +311,7 @@ auto cVaapiDecoder::Shutdown() -> void {
         cCondWait::SleepMs(10);
     }
     const cTimeMs presentTimeout(SHUTDOWN_TIMEOUT_MS);
-    while (!presentExited.load(std::memory_order_acquire) && !presentTimeout.TimedOut()) {
+    while (!presenterExited.load(std::memory_order_acquire) && !presentTimeout.TimedOut()) {
         {
             const cMutexLock lock(&handoffMutex);
             handoffCondition.Broadcast();
@@ -320,17 +324,16 @@ auto cVaapiDecoder::Shutdown() -> void {
     {
         const cMutexLock lock(&handoffMutex);
         handoffQueue.clear();
-        // jitterBuffer is presenter-owned, but its frames pin surfaces that callers expect freed. Skipped when the
-        // presenter was killed by pthread_cancel (presentExited never set), as its state may be mid-mutation.
-        // handoffMutex serializes concurrent Shutdown() callers here.
-        if (presentExited.load(std::memory_order_acquire)) {
+        // The presenter's own, and half-changed if pthread_cancel killed it (presenterExited never set). handoffMutex
+        // serializes concurrent Shutdown() callers.
+        if (presenterExited.load(std::memory_order_acquire)) {
             jitterBuffer.clear();
         }
     }
 }
 
 // ============================================================================
-// === CODEC ===
+// === STREAM SETUP ===
 // ============================================================================
 
 [[nodiscard]] auto cVaapiDecoder::OpenCodecWithInfo(const VideoStreamInfo &info) -> bool {
@@ -489,7 +492,7 @@ auto cVaapiDecoder::SetStreamHints(AVCodecContext *ctx, const VideoStreamInfo &i
 }
 
 // ============================================================================
-// === PACKET FEED ===
+// === PACKET QUEUE ===
 // ============================================================================
 
 namespace {
@@ -602,7 +605,7 @@ auto cVaapiDecoder::EnqueuePacket(const AVPacket *packet) -> void {
     if (!clone) [[unlikely]] {
         return;
     }
-    (void)PushPacketToQueue(std::move(clone), QueueDepth::Bounded);
+    (void)PushPacket(std::move(clone), QueueDepth::Bounded);
 }
 
 [[nodiscard]] auto cVaapiDecoder::GetQueueSize() const -> size_t {
@@ -618,6 +621,29 @@ auto cVaapiDecoder::EnqueuePacket(const AVPacket *packet) -> void {
 [[nodiscard]] auto cVaapiDecoder::IsQueueFull() const -> bool {
     const cMutexLock lock(&packetMutex);
     return packetQueue.size() >= DECODER_QUEUE_CAPACITY;
+}
+
+[[nodiscard]] auto cVaapiDecoder::PushPacket(std::unique_ptr<AVPacket, FreeAVPacket> packet, QueueDepth depth) -> bool {
+    const cMutexLock lock(&packetMutex);
+    const bool isTrickMode = trickSpeed.load(std::memory_order_relaxed) != 0;
+    const size_t maxDepth = isTrickMode ? DECODER_TRICK_QUEUE_CAPACITY : DECODER_QUEUE_CAPACITY;
+    if (depth == QueueDepth::Bounded && packetQueue.size() >= maxDepth) {
+        if (isTrickMode) {
+            // A TrickSpeed() transition can bulk-feed dozens of stale packets within milliseconds: one log per 500 ms.
+            ++trickDropsSinceLog;
+            if (trickDropLogTimer.Elapsed() > 500) {
+                dsyslog("vaapivideo/decoder: trick packet queue full -- depth=%zu dropped=%zu", packetQueue.size(),
+                        trickDropsSinceLog);
+                trickDropsSinceLog = 0;
+                trickDropLogTimer.Set();
+            }
+            return false;
+        }
+        packetQueue.pop();
+    }
+    packetQueue.push(std::move(packet));
+    packetCondition.Broadcast();
+    return true;
 }
 
 // ============================================================================
@@ -707,14 +733,14 @@ auto cVaapiDecoder::FlushPipeline(bool forSeek) -> void {
     } else if (currentCodecId == AV_CODEC_ID_NONE) {
         parserCtx.reset();
     }
-    trickAwaitSecondField = false; // forget a pending PAFF field pair
+    trickAwaitingField = false;
 
     // Generation before NOPTS: an in-flight PublishLastPts() then sees the new one and aborts or undoes, instead of
     // overwriting NOPTS.
     clearGen.fetch_add(1, std::memory_order_release);
     lastPts.store(AV_NOPTS_VALUE, std::memory_order_release);
     lastEnqueuedPts.store(AV_NOPTS_VALUE, std::memory_order_relaxed); // new stream: no interleave measured yet
-    streamAvSkew.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
+    streamAvSkew90k.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
     codecDrainPending.store(false, std::memory_order_relaxed);
     stillPictureMode.store(false, std::memory_order_relaxed);
 
@@ -906,7 +932,7 @@ static_assert(SlowReverseSlowdown(24) == 2 && SlowReverseSlowdown(48) == 4 && Sl
 
         // Flags before the trickSpeed release-store, so an acquire reader seeing speed 0 sees a consistent mode and
         // direction; clearGen before NOPTS, as in FlushPipeline().
-        trickAwaitSecondField = false; // forget a pending PAFF field pair
+        trickAwaitingField = false;
         trickFastForward.store(false, std::memory_order_relaxed);
         trickReverse.store(false, std::memory_order_relaxed);
         prevTrickPts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
@@ -1036,7 +1062,7 @@ auto cVaapiDecoder::SetTrickSpeed(int speed, bool forward, bool fast) -> void {
 
         // Published under parserMutex, so an EnqueueData() right after the flush never filters against a stale
         // trickSpeed; flags before the trickSpeed release-store, as in PerformTrickExit().
-        trickAwaitSecondField = false; // forget a pending PAFF field pair
+        trickAwaitingField = false;
         trickFastForward.store(newFastForward, std::memory_order_relaxed);
         trickReverse.store(newReverse, std::memory_order_relaxed);
         prevTrickPts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
@@ -1167,10 +1193,10 @@ auto cVaapiDecoder::SetTrickSpeed(int speed, bool forward, bool fast) -> void {
     if (!codecCtx || codecCtx->width == 0 || codecCtx->height == 0) [[unlikely]] {
         return 0.0;
     }
-    const int sarNum = codecCtx->sample_aspect_ratio.num > 0 ? codecCtx->sample_aspect_ratio.num : 1;
-    const int sarDen = codecCtx->sample_aspect_ratio.den > 0 ? codecCtx->sample_aspect_ratio.den : 1;
+    const int sampleAspectNum = codecCtx->sample_aspect_ratio.num > 0 ? codecCtx->sample_aspect_ratio.num : 1;
+    const int sampleAspectDen = codecCtx->sample_aspect_ratio.den > 0 ? codecCtx->sample_aspect_ratio.den : 1;
     const int height = codecCtx->height * (fieldPictures ? 2 : 1);
-    return (static_cast<double>(codecCtx->width) * sarNum) / (static_cast<double>(height) * sarDen);
+    return (static_cast<double>(codecCtx->width) * sampleAspectNum) / (static_cast<double>(height) * sampleAspectDen);
 }
 
 [[nodiscard]] auto cVaapiDecoder::GetStreamFrameRate() const noexcept -> AVRational {
@@ -1211,7 +1237,7 @@ auto cVaapiDecoder::NoteAudioPts(int64_t audioPts) noexcept -> void {
     if (audioPts == AV_NOPTS_VALUE || videoPts == AV_NOPTS_VALUE) [[unlikely]] {
         return;
     }
-    streamAvSkew.store(videoPts - audioPts, std::memory_order_relaxed);
+    streamAvSkew90k.store(videoPts - audioPts, std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -1441,9 +1467,9 @@ struct Mpeg2Headers {
 }
 
 /// PAFF: the parser delimited one field of a complementary pair, not a frame.
-[[nodiscard]] auto IsFieldPicture(const AVCodecParserContext &parser) noexcept -> bool {
-    return parser.picture_structure == AV_PICTURE_STRUCTURE_TOP_FIELD ||
-           parser.picture_structure == AV_PICTURE_STRUCTURE_BOTTOM_FIELD;
+[[nodiscard]] auto IsFieldPicture(const AVCodecParserContext &parserCtx) noexcept -> bool {
+    return parserCtx.picture_structure == AV_PICTURE_STRUCTURE_TOP_FIELD ||
+           parserCtx.picture_structure == AV_PICTURE_STRUCTURE_BOTTOM_FIELD;
 }
 
 /// True when the AU's first MPEG-1/2 picture header codes an I-picture. parserCtx->pict_type is the AU's last header,
@@ -1531,11 +1557,11 @@ struct Mpeg2Headers {
     }
     const bool isField = IsFieldPicture(*parserCtx);
     if (parserCtx->key_frame != 0) {
-        trickAwaitSecondField = isField; // I-frame first field: keep its pair's second field
+        trickAwaitingField = isField; // I-frame first field: keep its pair's second field
         return true;
     }
-    const bool secondField = trickAwaitSecondField && isField;
-    trickAwaitSecondField = false;
+    const bool secondField = trickAwaitingField && isField;
+    trickAwaitingField = false;
     return secondField; // the second field completes the pair; anything else is an inter frame
 }
 
@@ -1577,17 +1603,17 @@ struct Mpeg2Headers {
 auto cVaapiDecoder::EnqueueAccessUnit(std::span<const uint8_t> accessUnit, QueueDepth depth) -> void {
     // The second field of a kept PAFF I-frame has to follow its first, which may still fill the one-packet trick queue.
     // Decided before the gate, which consumes the pairing flag.
-    const bool completesPair = trickAwaitSecondField && parserCtx->key_frame == 0 && IsFieldPicture(*parserCtx);
+    const bool completesPair = trickAwaitingField && parserCtx->key_frame == 0 && IsFieldPicture(*parserCtx);
     if (!AdmitAccessUnit(accessUnit) || !AdmitInFastForward()) {
         return;
     }
     auto packet = CreateAccessUnitPacket(accessUnit);
     if (!packet) [[unlikely]] {
-        trickAwaitSecondField = false; // a lost first field must not let its mate in alone
+        trickAwaitingField = false; // a lost first field must not let its mate in alone
         return;
     }
-    if (!PushPacketToQueue(std::move(packet), completesPair ? QueueDepth::Unbounded : depth)) {
-        trickAwaitSecondField = false;
+    if (!PushPacket(std::move(packet), completesPair ? QueueDepth::Unbounded : depth)) {
+        trickAwaitingField = false;
     }
 }
 
@@ -1619,35 +1645,7 @@ auto cVaapiDecoder::RecreateParser() -> void {
         esyslog("vaapivideo/decoder: parser re-init failed for %s", avcodec_get_name(currentCodecId));
     }
     parserHeadKept = false;
-    trickAwaitSecondField = false; // forget a pending PAFF field pair
-}
-
-// ============================================================================
-// === PACKET QUEUE ===
-// ============================================================================
-
-[[nodiscard]] auto cVaapiDecoder::PushPacketToQueue(std::unique_ptr<AVPacket, FreeAVPacket> packet, QueueDepth depth)
-    -> bool {
-    const cMutexLock lock(&packetMutex);
-    const bool isTrickMode = trickSpeed.load(std::memory_order_relaxed) != 0;
-    const size_t maxDepth = isTrickMode ? DECODER_TRICK_QUEUE_CAPACITY : DECODER_QUEUE_CAPACITY;
-    if (depth == QueueDepth::Bounded && packetQueue.size() >= maxDepth) {
-        if (isTrickMode) {
-            // A TrickSpeed() transition can bulk-feed dozens of stale packets within milliseconds: one log per 500 ms.
-            ++trickDropsSinceLog;
-            if (trickDropLogTimer.Elapsed() > 500) {
-                dsyslog("vaapivideo/decoder: trick packet queue full -- depth=%zu dropped=%zu", packetQueue.size(),
-                        trickDropsSinceLog);
-                trickDropsSinceLog = 0;
-                trickDropLogTimer.Set();
-            }
-            return false;
-        }
-        packetQueue.pop();
-    }
-    packetQueue.push(std::move(packet));
-    packetCondition.Broadcast();
-    return true;
+    trickAwaitingField = false;
 }
 
 // ============================================================================
@@ -1819,23 +1817,23 @@ auto cVaapiDecoder::ApplyColorHints(AVFrame *frame) const noexcept -> void {
 }
 
 auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrStreamInfo {
-    HdrStreamInfo info = ExtractHdrInfo(frame);
+    HdrStreamInfo hdrInfo = ExtractHdrInfo(frame);
     // The container fills only what the frame lacks (VP9/AV1 keep it in the MKV/MP4 header).
-    if (info.kind != StreamHdrKind::Sdr) {
-        if (!info.hasMastering && hintHasMastering) {
-            info.hasMastering = true;
-            info.mastering = hintMastering;
+    if (hdrInfo.kind != StreamHdrKind::Sdr) {
+        if (!hdrInfo.hasMastering && hintHasMastering) {
+            hdrInfo.hasMastering = true;
+            hdrInfo.mastering = hintMastering;
         }
-        if (!info.hasContentLight && hintHasContentLight) {
-            info.hasContentLight = true;
-            info.contentLight = hintContentLight;
+        if (!hdrInfo.hasContentLight && hintHasContentLight) {
+            hdrInfo.hasContentLight = true;
+            hdrInfo.contentLight = hintContentLight;
         }
     }
-    return info;
+    return hdrInfo;
 }
 
-[[nodiscard]] auto cVaapiDecoder::WantsHdrPassthrough(const HdrStreamInfo &info) const noexcept -> bool {
-    if (info.kind == StreamHdrKind::Sdr) {
+[[nodiscard]] auto cVaapiDecoder::WantsHdrPassthrough(const HdrStreamInfo &hdrInfo) const noexcept -> bool {
+    if (hdrInfo.kind == StreamHdrKind::Sdr) {
         return false;
     }
     const HdrMode userMode = vaapiConfig.hdrMode.load(std::memory_order_relaxed);
@@ -1848,7 +1846,7 @@ auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrSt
     }
     // On skips the EDID gate but still needs every KMS prerequisite (a partial set shows black); Auto also needs the
     // sink's EDID EOTF for this kind.
-    return (userMode == HdrMode::On) ? display->CanDriveHdrPlane() : display->HasHdrPassthrough(info.kind);
+    return (userMode == HdrMode::On) ? display->CanDriveHdrPlane() : display->HasHdrPassthrough(hdrInfo.kind);
 }
 
 // ============================================================================
@@ -1954,10 +1952,23 @@ auto cVaapiDecoder::CancelFilterRebuild() noexcept -> void {
     rebuildLastMs.store(0, std::memory_order_relaxed);
 }
 
-[[nodiscard]] auto cVaapiDecoder::CreateVaapiFrame(std::unique_ptr<AVFrame, FreeAVFrame> surface) const
+[[nodiscard]] auto cVaapiDecoder::CreateVaapiFrame(std::unique_ptr<AVFrame, FreeAVFrame> surface)
     -> std::unique_ptr<VaapiFrame> {
     if (!surface || surface->format != AV_PIX_FMT_VAAPI) [[unlikely]] {
         return nullptr;
+    }
+    // It can change while the graph stays. A picture without any keeps the last, as many streams send it only now and
+    // then, and the output must not flap.
+    if (outputHdrInfo.kind != StreamHdrKind::Sdr) {
+        const HdrStreamInfo hdrInfo = ExtractHdrInfo(surface.get());
+        if (hdrInfo.hasContentLight) {
+            outputHdrInfo.hasContentLight = true;
+            outputHdrInfo.contentLight = hdrInfo.contentLight;
+        }
+        if (hdrInfo.hasMastering) {
+            outputHdrInfo.hasMastering = true;
+            outputHdrInfo.mastering = hdrInfo.mastering;
+        }
     }
     auto vaapiFrame = std::make_unique<VaapiFrame>();
     // Null for an unfiltered surface.
@@ -1992,6 +2003,10 @@ auto cVaapiDecoder::FilterDecodedFrame(std::vector<std::unique_ptr<VaapiFrame>> 
     // No catch-up shortcut here: the present-thread controller drops what it must, and the reserve absorbs the VPP
     // cost.
     FillMissingFramePts(decodedFrame.get());
+    // A new picture format retires the graph: save the pictures it still holds.
+    if (filterChain.HasInputChanged(decodedFrame.get()) && !IsSeekingTrick()) {
+        FlushFilterChain(outFrames, /*compactRebuild=*/false);
+    }
     const size_t prevCount = outFrames.size();
     bool filterRebuilt = false;
     {
@@ -2162,7 +2177,7 @@ auto cVaapiDecoder::RetireFilterGraph(bool compactRebuild) noexcept -> void {
     lastCatchUpEntryMs = nowMs;
     if (runActive) {
         // Suppress this entry; its exit adds the cycle to the summary.
-        catchUpLogThisCycle = false;
+        catchUpEntryLogged = false;
         return false;
     }
     // A run that just ended logs its "settled" summary first.
@@ -2174,7 +2189,7 @@ auto cVaapiDecoder::RetireFilterGraph(bool compactRebuild) noexcept -> void {
         mutedCatchUpWallMs = 0;
     }
     nextCatchUpSummaryMs = 0; // re-armed by the next run's first suppressed exit
-    catchUpLogThisCycle = true;
+    catchUpEntryLogged = true;
     return true;
 }
 
@@ -2282,14 +2297,14 @@ auto cVaapiDecoder::LogSyncStats(int64_t rawDelta90k, int64_t latency90k, const 
         (rawDeltaCountSinceLog > 0) ? (rawDeltaSumSinceLog90k / rawDeltaCountSinceLog) : rawDelta90k;
     const auto meanTenths = static_cast<long long>(meanRawDelta90k * 10 / PTS_TICKS_PER_MS);
     const auto avgTenths = static_cast<long long>(smoothedDelta90k * 10 / PTS_TICKS_PER_MS);
-    // Fields: AVSYNC.md "Diagnostic log". GetQueueSizeRelaxed(), as this hot thread takes no audio lock for a log
-    // field. Ungated (dsyslog), as the counters sum up the gated lines.
-    const int64_t skew90k = streamAvSkew.load(std::memory_order_relaxed);
+    // Fields: AVSYNC.md "Diagnostic log". GetQueueSize(), as this hot thread takes no audio lock for a log field.
+    // Ungated (dsyslog), as the counters sum up the gated lines.
+    const int64_t skew90k = streamAvSkew90k.load(std::memory_order_relaxed);
     dsyslog("vaapivideo/decoder: sync -- d=%+lld.%01lldms avg=%+lld.%01lldms av=%+lldms lat=%lldms buf=%zu aq=%zu "
             "miss=%d drop=%d skip=%d",
             meanTenths / 10, std::abs(meanTenths % 10), avgTenths / 10, std::abs(avgTenths % 10),
             static_cast<long long>((skew90k == AV_NOPTS_VALUE ? 0 : skew90k) / PTS_TICKS_PER_MS),
-            static_cast<long long>(latency90k / PTS_TICKS_PER_MS), jitterBuffer.size(), audio->GetQueueSizeRelaxed(),
+            static_cast<long long>(latency90k / PTS_TICKS_PER_MS), jitterBuffer.size(), audio->GetQueueSize(),
             drainMissCount, syncDropsSinceLog, syncSkipsSinceLog);
     rawDeltaSumSinceLog90k = 0;
     rawDeltaCountSinceLog = 0;
@@ -2304,7 +2319,7 @@ auto cVaapiDecoder::LogSyncStats(int64_t rawDelta90k, int64_t latency90k, const 
 auto cVaapiDecoder::ResetSmoothedDelta() noexcept -> void {
     smoothedDeltaValid = false;
     smoothedDelta90k = 0;
-    emaResidual90k = 0;
+    smoothedResidual90k = 0;
     warmupSampleCount = 0;
     warmupSampleSum90k = 0;
     rawDeltaSumSinceLog90k = 0;
@@ -2328,7 +2343,6 @@ auto cVaapiDecoder::ResetSmoothedDelta() noexcept -> void {
     // Snapshot once, as a decode-thread rebuild may rewrite it.
     const int frameDurationMs = outputFrameMs.load(std::memory_order_relaxed);
 
-    // --- Trick mode ---
     // A deferred trick exit past its grace resolves here too, as the loop-top call may not have run since this frame
     // became due; the frame then re-anchors normal play.
     if (trickSpeed.load(std::memory_order_acquire) != 0 && !PerformTrickExit()) {
@@ -2395,9 +2409,9 @@ auto cVaapiDecoder::ResetSmoothedDelta() noexcept -> void {
     // threshold, against a lone outlier), a stale pre-roll backlog during the warmup, or a sustained lag that
     // soft-behind cannot clear. The EMA reset on exit forces a fresh warmup before re-entry.
     if (catchingUp) {
-        // Exit at -DECODER_SYNC_CORRIDOR_90K, not +halfFrame: a drop gains on the clock only while jitterBuffer holds
-        // cached frames. Once drained, each drop waits a VPP cycle, and on marginal hardware (UHD upscale at ~50 fps)
-        // the clock advances as fast as the PTS, so catch-up would never end. The residual stays below lip-sync
+        // Exit at -DECODER_SYNC_CORRIDOR_90K, not +halfFrame90k: a drop gains on the clock only while jitterBuffer
+        // holds cached frames. Once drained, each drop waits a VPP cycle, and on marginal hardware (UHD upscale at ~50
+        // fps) the clock advances as fast as the PTS, so catch-up would never end. The residual stays below lip-sync
         // perception.
         if (rawDelta90k > -DECODER_SYNC_CORRIDOR_90K) {
             // Target: with a seek hint the converged pre-seek offset, so nothing settles afterward. Otherwise half a
@@ -2406,7 +2420,7 @@ auto cVaapiDecoder::ResetSmoothedDelta() noexcept -> void {
             const int64_t frameDuration90k = static_cast<int64_t>(frameDurationMs) * PTS_TICKS_PER_MS;
             const int64_t halfFrame90k = frameDuration90k / 2;
             const bool hasHint = (seekHintDelta90k != AV_NOPTS_VALUE);
-            // The hint may reach +DECODER_SYNC_CORRIDOR_90K, not just halfFrame: low-fps content (15 fps on 50 Hz)
+            // The hint may reach +DECODER_SYNC_CORRIDOR_90K, not just halfFrame90k: low-fps content (15 fps on 50 Hz)
             // settles well above that, and a tighter clamp would leave the EMA drifting back up for seconds.
             const int64_t hintClamped = hasHint ? std::clamp<int64_t>(seekHintDelta90k, -DECODER_SYNC_CORRIDOR_90K + 1,
                                                                       DECODER_SYNC_CORRIDOR_90K)
@@ -2420,7 +2434,7 @@ auto cVaapiDecoder::ResetSmoothedDelta() noexcept -> void {
             const auto targetMs = static_cast<long long>(targetRaw / PTS_TICKS_PER_MS);
             const uint64_t exitNowMs = cTimeMs::Now();
             const uint64_t cycleWallMs = exitNowMs - catchUpStartMs;
-            if (catchUpLogThisCycle) {
+            if (catchUpEntryLogged) {
                 tsyslog("vaapivideo/decoder: catch-up complete -- dropped=%d wall=%llums exit_raw=%+lldms "
                         "follow_up=%d target=%+lldms hint=%s",
                         catchUpDrops, static_cast<unsigned long long>(cycleWallMs),
@@ -2616,7 +2630,7 @@ auto cVaapiDecoder::UpdateSmoothedDelta(int64_t rawDelta90k) noexcept -> void {
             smoothedDeltaValid = true;
             warmupSampleCount = 0;
             warmupSampleSum90k = 0;
-            emaResidual90k = 0;
+            smoothedResidual90k = 0;
             return;
         }
         warmupSampleSum90k += rawDelta90k;
@@ -2628,13 +2642,13 @@ auto cVaapiDecoder::UpdateSmoothedDelta(int64_t rawDelta90k) noexcept -> void {
         smoothedDeltaValid = true;
         warmupSampleCount = 0;
         warmupSampleSum90k = 0;
-        emaResidual90k = 0;
+        smoothedResidual90k = 0;
         return;
     }
-    emaResidual90k += rawDelta90k - smoothedDelta90k;
-    const int64_t step90k = emaResidual90k / DECODER_SYNC_EMA_SAMPLES;
+    smoothedResidual90k += rawDelta90k - smoothedDelta90k;
+    const int64_t step90k = smoothedResidual90k / DECODER_SYNC_EMA_SAMPLES;
     smoothedDelta90k += step90k;
-    emaResidual90k -= step90k * DECODER_SYNC_EMA_SAMPLES;
+    smoothedResidual90k -= step90k * DECODER_SYNC_EMA_SAMPLES;
 }
 
 auto cVaapiDecoder::WaitForAudioCatchUp(cAudioProcessor *audio, int64_t pts, int64_t latency90k, int64_t delta90k)
@@ -2724,7 +2738,7 @@ auto cVaapiDecoder::PerformJitterFlush(uint64_t &lastDrainMs, bool preserveSeekH
     lastDrainMs = 0;
     // "since_catch_up" is only meaningful within one playback session.
     lastCatchUpExitMs = 0;
-    catchUpLogThisCycle = false;
+    catchUpEntryLogged = false;
     // A seek keeps the log-throttle state, so a rapid seek burst counts as one throttled run instead of logging a pair
     // per seek, which would block this hot thread on syslog I/O.
     if (!preserveSeekHint) {
@@ -3001,7 +3015,7 @@ auto cVaapiDecoder::PresentAction() -> void {
         }
     }
 
-    presentExited.store(true, std::memory_order_release);
+    presenterExited.store(true, std::memory_order_release);
 }
 
 auto cVaapiDecoder::PublishLastPts(int64_t pts) noexcept -> void {
@@ -3051,7 +3065,7 @@ auto cVaapiDecoder::TracePresent(int64_t pts, const cAudioProcessor *audio, cons
         if (const int64_t traceMs = startTrace.Fire(TRACE_PACED); traceMs >= 0) [[unlikely]] {
             // av is the multiplex's own interleave (NoteAudioPts()), lat and raw the pipeline's answer to it, vbuf/abuf
             // the cushions that absorb it.
-            const int64_t skew90k = streamAvSkew.load(std::memory_order_relaxed);
+            const int64_t skew90k = streamAvSkew90k.load(std::memory_order_relaxed);
             const int64_t streamAv90k = (skew90k == AV_NOPTS_VALUE) ? 0 : skew90k;
             const int frameDurationMs = std::max(1, outputFrameMs.load(std::memory_order_relaxed));
             tsyslog(

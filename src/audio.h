@@ -75,6 +75,14 @@ struct PassthroughCarrier {
 };
 
 // ============================================================================
+// === HDMI CARD LOOKUP ===
+// ============================================================================
+
+/// The ALSA card behind @p alsaDevice if that is an HDMI or DisplayPort output, else -1. Opens the PCM briefly, so call
+/// it only while nothing else holds the device.
+[[nodiscard]] auto ResolveHdmiAlsaCard(std::string_view alsaDevice) -> int;
+
+// ============================================================================
 // === AUDIO PROCESSOR ===
 // ============================================================================
 
@@ -94,8 +102,8 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === LIFECYCLE ===
     // ========================================================================
-    /// Opens @p alsaDevice and starts the processing thread; once per object.
-    [[nodiscard]] auto Initialize(std::string_view alsaDevice) -> bool;
+    /// Opens @p alsaDeviceArg and starts the processing thread; once per object.
+    [[nodiscard]] auto Initialize(std::string_view alsaDeviceArg) -> bool;
     [[nodiscard]] auto IsInitialized() const noexcept -> bool; ///< From Initialize() to Shutdown() or a fatal error
     auto Shutdown() -> void; ///< Stops the thread and closes ALSA, decoder and parser; idempotent
 
@@ -115,13 +123,13 @@ class cAudioProcessor : public cThread {
     }
 
     // ========================================================================
-    // === PACKET FEED ===
+    // === PACKET QUEUE ===
     // ========================================================================
     /// Parses raw PES payload into access units and enqueues them; PCM goes in as one packet per payload.
     auto EnqueueData(const uint8_t *data, size_t size, int64_t pts) -> void;
     [[nodiscard]] auto EnqueuePacket(const AVPacket *packet) -> bool; ///< Clones it; false = full: the caller retries
     /// Approximate queue depth, lock-free for the present thread and status paths; IsQueueFull() is exact.
-    [[nodiscard]] auto GetQueueSizeRelaxed() const noexcept -> size_t {
+    [[nodiscard]] auto GetQueueSize() const noexcept -> size_t {
         return publishedQueueSize.load(std::memory_order_relaxed);
     }
     /// True when a packet was queued since the last Clear(), so a clock is on its way. Lock-free (present thread).
@@ -132,16 +140,20 @@ class cAudioProcessor : public cThread {
     [[nodiscard]] auto IsQueueFull(size_t limit) const -> bool;
 
     // ========================================================================
-    // === PLAYBACK CONTROL ===
+    // === FLUSH AND DRAIN ===
     // ========================================================================
     auto Clear() -> void; ///< Drops buffered audio and resets the playback clock, for a seek or channel change
-    /// Silence at once, for Mute() and TrickSpeed(). Keeps the clock, as a Clear() would force freerun and underrun the
-    /// display. Ends a pause, though its clock pin stays until the next write.
-    auto DropOutput() -> void;
-    auto PauseOutput() -> void; ///< Freeze(): pauses (else drops) the ring, keeps the queue and pins the clock
     /// EOS: plays out the parser, codec, resampler and ring tails after the last packet. Counted by
     /// GetPendingWorkSize(); Clear() cancels it, a pause defers it.
     auto RequestDrain() -> void;
+
+    // ========================================================================
+    // === PLAYBACK CONTROL ===
+    // ========================================================================
+    /// Silence at once, for Mute() and TrickSpeed(). Keeps the clock, as a Clear() would force freerun and underrun the
+    /// display. Ends a pause, though its clock pin stays until the next write.
+    auto DropOutput() -> void;
+    auto PauseOutput() -> void;  ///< Freeze(): pauses (else drops) the ring, keeps the queue and pins the clock
     auto ResumeOutput() -> void; ///< Play(): ring and clock go on; after a lost ring the clock is NOPTS at first
     /// Volume in [0, 255], 255 = unity. 0 writes digital silence, so ALSA and the clock keep running; other values
     /// scale PCM only.
@@ -177,7 +189,8 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === STREAM SETUP ===
     // ========================================================================
-    auto AdoptStreamParams(const AudioStreamParams &params) -> void; ///< Copies them, extradata included (mutex held)
+    auto AdoptStreamParams(const AudioStreamParams &params)
+        -> void; ///< Copies them, extradata included (alsaMutex held)
     /// Reconfigures ALSA and decoder if the stream or the passthrough decision changed. False = no working pipeline.
     [[nodiscard]] auto ApplyStreamParams(const AudioStreamParams &params) -> bool;
     /// True when the spdif muxer can frame the codec. AudioSinkCaps::CanDecode() must mirror this set for Auto mode.
@@ -189,13 +202,38 @@ class cAudioProcessor : public cThread {
     /// The PassthroughMode decision: Auto follows the ELD, On takes any wrappable codec regardless of it, Off none.
     [[nodiscard]] auto WantsPassthrough(const AudioStreamParams &params) const -> bool;
     /// True when decoded PCM of @p channels goes out as S32_LE: the ELD takes more than 16 bits at that width, or there
-    /// is no ELD control; false once the device refused. Caller holds mutex.
+    /// is no ELD control; false once the device refused. Caller holds alsaMutex.
     [[nodiscard]] auto WantsS32Pcm(unsigned channels) const -> bool;
+
+    // ========================================================================
+    // === PACKET QUEUE ===
+    // ========================================================================
+    auto ClearQueue() -> void;       ///< Frees every queued packet; takes packetMutex
+    auto ClearQueueLocked() -> void; ///< ClearQueue() for a caller holding packetMutex
+    /// Queues @p payload as one packet: the path of EnqueueData() for codecs without a parser (PCM).
+    auto EnqueuePayload(std::span<const uint8_t> payload, int64_t pts) -> void;
+    auto FinishPacket() -> void; ///< Worker: clears packetInFlight and applies a pause that arrived meanwhile
+
+    // ========================================================================
+    // === FLUSH AND DRAIN ===
+    // ========================================================================
+    /// Worker, queue empty: writes the parser, codec and resampler tails, then calls StartPreparedTail().
+    auto PerformDrain(uint32_t gen, bool passthrough) -> void;
+    /// EOS: starts a ring stuck below its start threshold and publishes its clock. Returns the frames started or 0.
+    /// Caller holds alsaMutex.
+    [[nodiscard]] auto StartPreparedTail() -> long;
+
+    // ========================================================================
+    // === PLAYBACK CONTROL ===
+    // ========================================================================
+    /// Pauses (or drops) the ring and pins the clock, only while held with nothing in flight; idempotent.
+    auto ApplyOutputPause() -> void;
 
     // ========================================================================
     // === CLOCK AND STATUS ===
     // ========================================================================
-    auto ResetPlaybackClock() -> void; ///< Clears clock, pcmNextPts, pause pin, partial burst (mutex: seqlock writer)
+    auto ResetPlaybackClock()
+        -> void; ///< Clears clock, pcmNextPts, pause pin, partial burst (alsaMutex: seqlock writer)
 
     // ========================================================================
     // === AUDIO SINK CAPABILITIES ===
@@ -228,24 +266,17 @@ class cAudioProcessor : public cThread {
                                            bool allowResample) -> bool;
     /// Configures @p handle for @p carrier and opens the spdif muxer. After false, @p handle fits no other geometry.
     [[nodiscard]] auto ConfigurePassthrough(snd_pcm_t *handle, const PassthroughCarrier &carrier) -> bool;
-    /// Opens alsaDeviceName for passthrough when allowed and wanted, else for PCM (stereo if the layout is refused).
+    /// Opens alsaDevice for passthrough when allowed and wanted, else for PCM (stereo if the layout is refused).
     [[nodiscard]] auto OpenAlsaDevice(bool allowPassthrough = true) -> bool;
     /// Derives channelReorder from the device's channel order. The output adapts to the device, as plug and `default`
     /// reject snd_pcm_set_chmap(); otherwise HDA's default order would swap FC and LFE.
     auto ProbeChannelOrder(snd_pcm_t *handle, unsigned channels) -> void;
-    auto ReconfigurePcmOutput() -> void;  ///< Worker: reopens ALSA for the decoded channel count, if PCM. Takes mutex.
-    auto ReevaluatePassthrough() -> void; ///< Worker: reopens ALSA if the setting changes the decision. Takes mutex.
-    /// Closes @p handle when open and reopens alsaDeviceName with the snd_pcm_open() flags @p mode; null on failure.
+    auto ReconfigurePcmOutput()
+        -> void; ///< Worker: reopens ALSA for the decoded channel count, if PCM. Takes alsaMutex.
+    auto ReevaluatePassthrough()
+        -> void; ///< Worker: reopens ALSA if the setting changes the decision. Takes alsaMutex.
+    /// Closes @p handle when open and reopens alsaDevice with the snd_pcm_open() flags @p mode; null on failure.
     [[nodiscard]] auto ReopenAlsaHandle(snd_pcm_t *&handle, int mode) const -> bool;
-
-    // ========================================================================
-    // === PACKET QUEUE ===
-    // ========================================================================
-    auto ClearPacketQueue() -> void;       ///< Frees every queued packet; takes queueMutex
-    auto ClearPacketQueueLocked() -> void; ///< ClearPacketQueue() for a caller holding queueMutex
-    /// Queues @p payload as one packet: the path of EnqueueData() for codecs without a parser (PCM).
-    auto EnqueuePayload(std::span<const uint8_t> payload, int64_t pts) -> void;
-    auto FinishPacket() -> void; ///< Worker: clears packetInFlight and applies a pause that arrived meanwhile
 
     // ========================================================================
     // === PCM DECODE ===
@@ -263,7 +294,7 @@ class cAudioProcessor : public cThread {
                                         size_t sampleBytes, uint32_t expectedGen) -> bool;
     auto FlushDecoder() -> void;            ///< Flushes codec and resampler; resets the error count and log grace
     auto OpenDecoder() -> void;             ///< Opens the FFmpeg decoder and parser for streamParams
-    auto RecreateParser() -> void;          ///< Restarts the parser, which has no flush; caller holds mutex
+    auto RecreateParser() -> void;          ///< Restarts the parser, which has no flush; caller holds alsaMutex
     auto ResetResampler() noexcept -> void; ///< Frees swrCtx with its geometry; DecodeToPcm() rebuilds it
 
     // ========================================================================
@@ -276,7 +307,7 @@ class cAudioProcessor : public cThread {
     /// Feeds one access unit to the spdif muxer; false = rejected. A burst it completes is in spdifOutputBuffer.
     [[nodiscard]] auto WrapIec61937(std::span<const uint8_t> accessUnit) -> bool;
     /// Wraps one access unit and writes the burst it completes, dated from @p pts; @p gen gates the write as in
-    /// WritePcmToAlsa(). Caller holds mutex.
+    /// WritePcmToAlsa(). Caller holds alsaMutex.
     auto WritePassthroughUnit(std::span<const uint8_t> accessUnit, int64_t pts, uint32_t gen) -> void;
 
     // ========================================================================
@@ -290,26 +321,15 @@ class cAudioProcessor : public cThread {
     [[nodiscard]] auto WriteToAlsa(std::span<const uint8_t> data) -> bool;
 
     // ========================================================================
-    // === PAUSE AND EOS DRAIN ===
-    // ========================================================================
-    /// Pauses (or drops) the ring and pins the clock, only while held with nothing in flight; idempotent.
-    auto ApplyOutputPause() -> void;
-    /// Worker, queue empty: writes the parser, codec and resampler tails, then calls StartPreparedTail().
-    auto PerformDrain(uint32_t gen, bool passthrough) -> void;
-    /// EOS: starts a ring stuck below its start threshold and publishes its clock. Returns the frames started or 0.
-    /// Caller holds mutex.
-    [[nodiscard]] auto StartPreparedTail() -> long;
-
-    // ========================================================================
     // === SYNCHRONIZATION ===
     // ========================================================================
-    mutable std::unique_ptr<cMutex> mutex; ///< Serializes the ALSA handle, decoder state and clock writes
-    /// Serializes DecodeToPcm() with codec teardown and rebuild (decoder, parsers, swrCtx). Lock order: mutex, then
-    /// decoderMutex; DecodeToPcm() releases it across the ALSA write, which takes mutex.
+    mutable cMutex alsaMutex; ///< Serializes the ALSA handle, decoder state and clock writes
+    /// Serializes DecodeToPcm() with codec teardown and rebuild (decoder, parsers, swrCtx). Lock order: alsaMutex, then
+    /// decoderMutex, so DecodeToPcm() releases it for the ALSA write and leaves a reopen to Action().
     cMutex decoderMutex;
-    /// Guards packetQueue, packetCondition and the queue-side flags, apart from mutex so that a producer never waits
-    /// behind the ALSA write. Lock order: mutex, then queueMutex.
-    mutable std::unique_ptr<cMutex> queueMutex;
+    /// Guards packetQueue, packetCondition and the queue-side flags. Apart from alsaMutex, as a producer waiting behind
+    /// the ALSA write would stall the mediaplayer's video reads too. Lock order: alsaMutex, then packetMutex.
+    mutable cMutex packetMutex;
     cCondVar packetCondition; ///< Wakes Action() on enqueue
 
     // ========================================================================
@@ -323,13 +343,43 @@ class cAudioProcessor : public cThread {
     // === STREAM SETUP ===
     // ========================================================================
     std::atomic<bool> codecRedetectPending{false}; ///< The opened codec is wrong; see TakeCodecRedetect()
+    std::atomic<bool> passthroughPending{false};   ///< RefreshPassthrough() asks for ReevaluatePassthrough()
     std::vector<uint8_t> storedExtradata; ///< Owned copy of the active extradata, as the caller may free its buffer
     AudioStreamParams streamParams;       ///< Active codec and format; its extradata points into storedExtradata
 
     // ========================================================================
-    // === CLOCK AND STATUS ===
+    // === PACKET QUEUE ===
+    // ========================================================================
+    std::atomic<bool> packetInFlight{false}; ///< A popped packet is not in ALSA yet: an empty queue is not the end
+    std::queue<std::unique_ptr<AVPacket, FreeAVPacket>> packetQueue; ///< Compressed packets awaiting decode
+    std::atomic<size_t> publishedQueueSize{0};                       ///< packetQueue.size() for GetQueueSize()
+    std::atomic<bool> queuedSinceClear{false}; ///< A packet was queued since the last Clear() (packetMutex writes)
+    cTimeMs queueFullLogTimer;                 ///< Limits the "queue full" log to one line per 500 ms
+    size_t queueLimitScale{1};                 ///< Packets per AC-3-sized queue slot: 38 for TrueHD (packetMutex)
+
+    // ========================================================================
+    // === FLUSH AND DRAIN ===
     // ========================================================================
     std::atomic<uint32_t> clearGen{0}; ///< Era of packets and writes; bumped on Clear(), drops and codec swaps
+    bool drainPending{false};          ///< RequestDrain() is pending (packetMutex)
+    /// The EOS drain ran: GetClock() extrapolates past AUDIO_CLOCK_STALE_MS, so the video tail after the last sample
+    /// stays paced. Cleared by the next write or clock reset.
+    std::atomic<bool> eosClockHold{false};
+
+    // ========================================================================
+    // === PLAYBACK CONTROL ===
+    // ========================================================================
+    /// The ring was dropped but the clock kept (mute, trick, pause without hardware pause): GetPendingWorkSize() must
+    /// not take the two for an unplayed tail. Cleared by the next write or clock reset.
+    std::atomic<bool> outputDropped{false};
+    /// From PauseOutput() to ResumeOutput(), DropOutput() or Clear(): the worker pops nothing, so the queue survives.
+    /// Changed under packetMutex like packetInFlight, so that exactly one side applies the pause.
+    std::atomic<bool> outputHeld{false};
+    std::atomic<int> volume{255}; ///< 255 = unity, 0 = mute; see SetVolume()
+
+    // ========================================================================
+    // === CLOCK AND STATUS ===
+    // ========================================================================
     /// Pause pin: GetClock() returns playbackPts as it is instead of extrapolating through the pause. Set by
     /// ApplyOutputPause(), cleared by every other clock publish, under the clockSequence seqlock.
     std::atomic<bool> clockPaused{false};
@@ -366,10 +416,10 @@ class cAudioProcessor : public cThread {
     // === OUTPUT DEVICE ===
     // ========================================================================
     std::atomic<snd_pcm_uframes_t> alsaBufferFrames{0}; ///< Negotiated ring size in frames
-    bool alsaCanPause{false};                           ///< The device supports snd_pcm_pause() (mutex)
+    bool alsaCanPause{false};                           ///< The device supports snd_pcm_pause() (alsaMutex)
     int alsaCardId{-1};                                 ///< ALSA card number from ProbeSinkCaps(); -1 = unknown
     std::atomic<unsigned> alsaChannels{0};              ///< Negotiated channel count
-    std::string alsaDeviceName;                         ///< ALSA PCM name, such as "plughw:0,3"
+    std::string alsaDevice;                             ///< ALSA PCM name, such as "plughw:0,3"
     /// Negotiated sample format: S16_LE, or S32_LE for decoded PCM that the sink takes wider.
     std::atomic<snd_pcm_format_t> alsaFormat{SND_PCM_FORMAT_UNKNOWN};
     std::atomic<size_t> alsaFrameBytes{0};          ///< Bytes per interleaved frame
@@ -377,7 +427,6 @@ class cAudioProcessor : public cThread {
     std::atomic<bool> alsaPassthroughActive{false}; ///< The device is open for IEC61937 passthrough
     std::atomic<unsigned> alsaSampleRate{0};        ///< Negotiated sample rate (Hz)
     std::string lastBufferReport;                   ///< Last logged buffer geometry: an unchanged one is not repeated
-    cTimeMs reopenTimer;                            ///< Limits device reopens to one per 1000 ms
 
     // --- Channel layout and reconfiguration ---
     std::atomic<bool> channelChangePending{false}; ///< The stream needs another channel count: Action() reopens
@@ -385,21 +434,10 @@ class cAudioProcessor : public cThread {
     /// channel count (0 = no reorder), nibble n the swr index that feeds device slot n - 1.
     std::atomic<uint64_t> channelReorder{0};
     std::atomic<int> inputChannels{2}; ///< Decoder input channels: the producer's hint, then the decoded layout
-    std::atomic<bool> passthroughPending{false}; ///< RefreshPassthrough() asks for ReevaluatePassthrough()
     /// Widest PCM layout the device is known to take: lowered when a wider open fails, so SelectOutputChannels()
     /// converges instead of reopening in a loop. Reset by CloseAlsaDevice().
     std::atomic<unsigned> pcmChannelCeiling{8};
-    bool pcmS32Refused{false}; ///< S32_LE refused where S16_LE opened: WantsS32Pcm() stops asking (mutex)
-
-    // ========================================================================
-    // === PACKET QUEUE ===
-    // ========================================================================
-    std::atomic<bool> packetInFlight{false}; ///< A popped packet is not in ALSA yet: an empty queue is not the end
-    std::queue<std::unique_ptr<AVPacket, FreeAVPacket>> packetQueue; ///< Compressed packets awaiting decode
-    std::atomic<size_t> publishedQueueSize{0};                       ///< packetQueue.size() for GetQueueSizeRelaxed()
-    std::atomic<bool> queuedSinceClear{false}; ///< A packet was queued since the last Clear() (queueMutex writes)
-    cTimeMs queueFullLogTimer;                 ///< Limits the "queue full" log to one line per 500 ms
-    size_t queueLimitScale{1};                 ///< Packets per AC-3-sized queue slot: 38 for TrueHD (queueMutex)
+    bool pcmS32Refused{false}; ///< S32_LE refused where S16_LE opened: WantsS32Pcm() stops asking (alsaMutex)
 
     // ========================================================================
     // === PCM DECODE ===
@@ -414,10 +452,8 @@ class cAudioProcessor : public cThread {
     /// decode reading it half-reset loses the frame (EINVAL).
     std::unique_ptr<AVCodecContext, FreeAVCodecContext> parserCodecCtx;
     std::unique_ptr<AVCodecParserContext, FreeAVCodecParserContext> parserCtx; ///< Yields access units; null for PCM
-    std::vector<uint8_t> parserInput; ///< EnqueueData() input + padding (mutex)
-    /// Action() saw an INVALIDDATA cascade: EnqueueData() recreates parserCtx under mutex, which Action() must not wait
-    /// for under decoderMutex.
-    std::atomic<bool> parserResetPending{false};
+    std::vector<uint8_t> parserInput;            ///< EnqueueData() input + padding (alsaMutex)
+    std::atomic<bool> parserResetPending{false}; ///< INVALIDDATA cascade: EnqueueData() recreates parserCtx
 
     // --- Resampler ---
     SwrContext *swrCtx{nullptr};                     ///< Converts to the device format (alsaFormat)
@@ -431,11 +467,11 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === IEC61937 PASSTHROUGH ===
     // ========================================================================
-    int64_t burstPendingFrames{0};          ///< TrueHD: carrier frames held by the muxer (mutex)
-    int64_t burstStartPts{AV_NOPTS_VALUE};  ///< PTS of the oldest unit in the burst being filled (mutex)
-    int dtsCorelessUnits{0};                ///< Consecutive coreless DTS-HD units the muxer rejected (mutex)
+    int64_t burstPendingFrames{0};          ///< TrueHD: carrier frames held by the muxer (alsaMutex)
+    int64_t burstStartPts{AV_NOPTS_VALUE};  ///< PTS of the oldest unit in the burst being filled (alsaMutex)
+    int dtsCorelessUnits{0};                ///< Consecutive coreless DTS-HD units the muxer rejected (alsaMutex)
     AVFormatContext *spdifMuxCtx{nullptr};  ///< FFmpeg spdif output context
-    bool spdifMuxFed{false};                ///< The muxer took a unit since it was opened (mutex)
+    bool spdifMuxFed{false};                ///< The muxer took a unit since it was opened (alsaMutex)
     std::vector<uint8_t> spdifOutputBuffer; ///< IEC61937 burst bytes; valid until the next WrapIec61937()
 
     // ========================================================================
@@ -443,30 +479,8 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     std::atomic<int> alsaErrorCount{0}; ///< Consecutive snd_pcm_writei failures
     unsigned alsaXrunsSinceLog{};       ///< XRUNs since the last report (audio thread only)
-    std::atomic<int> volume{255};       ///< 255 = unity, 0 = mute; see SetVolume()
+    cTimeMs reopenTimer;                ///< Limits device reopens to one per 1000 ms
     cTimeMs xrunLogTimer;               ///< Limits the xrun report to once per 5 s
-
-    // ========================================================================
-    // === PAUSE AND EOS DRAIN ===
-    // ========================================================================
-    bool drainPending{false}; ///< RequestDrain() is pending (queueMutex)
-    /// The EOS drain ran: GetClock() extrapolates past AUDIO_CLOCK_STALE_MS, so the video tail after the last sample
-    /// stays paced. Cleared by the next write or clock reset.
-    std::atomic<bool> eosClockHold{false};
-    /// The ring was dropped but the clock kept (mute, trick, pause without hardware pause): GetPendingWorkSize() must
-    /// not take the two for an unplayed tail. Cleared by the next write or clock reset.
-    std::atomic<bool> outputDropped{false};
-    /// From PauseOutput() to ResumeOutput(), DropOutput() or Clear(): the worker pops nothing, so the queue survives.
-    /// Changed under queueMutex like packetInFlight, so that exactly one side applies the pause.
-    std::atomic<bool> outputHeld{false};
 };
-
-// ============================================================================
-// === HDMI CARD LOOKUP ===
-// ============================================================================
-
-/// The ALSA card behind @p alsaDevice if that is an HDMI or DisplayPort output, else -1. Opens the PCM briefly, so call
-/// it only while nothing else holds the device.
-[[nodiscard]] auto ResolveHdmiAlsaCard(std::string_view alsaDevice) -> int;
 
 #endif // VDR_VAAPIVIDEO_AUDIO_H

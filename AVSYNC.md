@@ -191,7 +191,9 @@ Lock order is `codecMutex → parserMutex → packetMutex`. `handoffMutex` is a 
 frame under it may drop the last `FilterGraphToken`, whose deleter locks the display's
 `vaDriverMutex`. This only outgoing edge is safe, as `vaDriverMutex` never leads back to a
 decoder-side lock (see the lock-order comments in decoder.h / display.h). `jitterBuffer` and the
-sync controller are private to the present thread.
+sync controller are private to the present thread. `cAudioProcessor` has locks of its own: under
+`alsaMutex`, which the audio thread holds across its ALSA write, it may take `decoderMutex` or
+`packetMutex`, so a producer that takes only the latter never waits for the sound card.
 
 ## Filter pipeline
 
@@ -261,9 +263,10 @@ are queued would be a driver use-after-free on the display thread's next PRIME e
 graph is therefore retired: every frame carries a `FilterGraphToken`, a shared keep-alive on its
 graph, and the last one leaving the pipeline frees the graph under the VA driver mutex.
 
-A picture that differs from the graph's first one in size, aspect ratio, pixel format, matrix or
-range (`FrameFormat`) gets a new graph before it is sent, as the old one would keep its fit and its
-color conversion.
+A picture that differs from the graph's first one in size, aspect ratio, pixel format, matrix,
+range or HDR kind (`FrameFormat`) gets a new graph before it is sent, as the old one would keep its
+fit and its color conversion. The old graph first hands out the pictures its deinterlacer still
+holds, except in trick mode, which shows single pictures anyway.
 
 Rebuild *requests* (`ScaleVideo()` resize, zoom preset change) are debounced on the decode thread:
 the rebuild runs once the burst has been quiet for `DECODER_REBUILD_DEBOUNCE_MS` (150 ms), deferred
@@ -409,8 +412,8 @@ Entry (−100 ms) and exit (−50 ms) leave `CORRIDOR` of hysteresis. `−CORRID
 exit guaranteed reachable**: catch-up advances `rawDelta90k` only while frames are cached in
 `jitterBuffer`, where a drop is a fast pop. Once the cache is empty, each drop waits one VPP cycle
 for the next frame, and on marginal hardware (UHD upscale at ~50 fps, the audio rate) PTS and clock
-advance equally: a target of `+halfFrame` would hang catch-up forever. The residual stays well below
-the 80 ms lip-sync perception threshold.
+advance equally: a target of `+halfFrame90k` would hang catch-up forever. The residual stays well
+below the 80 ms lip-sync perception threshold.
 
 On exit the EMA is reset, the frame at hand is submitted normally, and a **follow-up burst** (≤ 8
 drops via `pendingDrops`) moves the head to `target=`: the seek hint, else half a frame ahead of the
@@ -755,8 +758,8 @@ the plugin's share to a few tens of milliseconds:
 
 - **A Dolby track switch outruns VDR's own PID switch.** VDR fires `SetDigitalAudioDevice(true)`
   *before* it assigns `currentAudioTrack` (device.c), so `PlayTs()` keeps routing the **old** PID
-  while the plugin's handler runs, tens of milliseconds if `cAudioProcessor::Clear()` blocks on the
-  ALSA mutex. Those complete PES would win the 2-of-2 vote for the old codec, and the wrong decoder
+  while the plugin's handler runs, tens of milliseconds if `cAudioProcessor::Clear()` waits for
+  `alsaMutex`. Those complete PES would win the 2-of-2 vote for the old codec, and the wrong decoder
   would starve on the new bitstream for seconds, until the cascade escalation re-detects. A DVB
   Dolby track always rides in `private_stream_1`, so `PlayAudio()` drops audio PES with any other
   stream id until the switch lands, bounded by `DEVICE_TRACK_SWITCH_GRACE_MS` (500 ms) so that an
@@ -996,9 +999,10 @@ Every tunable is a named `constexpr`, documented where it is defined.
 - **Qualifiers**: `_MIN` / `_MAX` / `_DEFAULT` come right before the unit
   (`DECODER_SYNC_CORRECTION_MAX_MS`, `MEDIAPLAYER_LOOKAHEAD_MAX_90K`), or last for a unitless value
   (`CONFIG_ZOOM_LEVEL_MAX`).
-- **Order**: by name within a group, a `_MIN` / `_MAX` / `_DEFAULT` family in that order. A derived
-  value follows its base and an enum's `_COUNT` its enum; the values of a specification, a bit set
-  or a scale keep their own order.
+- **Order**: a long `CONSTANTS` section is divided by the topics of its header, in their order, a
+  short one not at all. Inside a group by name, a `_MIN` / `_MAX` / `_DEFAULT` family in that order.
+  A derived value follows its base and an enum's `_COUNT` its enum; the values of a specification, a
+  bit set or a scale keep their own order.
 - **Exceptions**: plugin-wide values in `common.h` carry no module prefix (`PLUGIN_NAME`,
   `SHUTDOWN_TIMEOUT_MS`), nor does `PTS_TICKS_PER_MS` (config.h), where `_MS` means *per*
   millisecond. The stream-start milestone bits of every module share `TRACE_` and close its

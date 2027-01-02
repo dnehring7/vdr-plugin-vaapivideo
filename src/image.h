@@ -66,8 +66,8 @@ struct StillImage {
 [[nodiscard]] auto AllocateBlackCanvas(int width, int height, AVPixelFormat format)
     -> std::unique_ptr<AVFrame, FreeAVFrame>;
 
-/// True if this FFmpeg build can decode @p codec in software; AV1 needs libdav1d or libaom-av1.
-[[nodiscard]] auto CanDecodeStill(AVCodecID codec) -> bool;
+/// True if this FFmpeg build can decode @p codecId in software; AV1 needs libdav1d or libaom-av1.
+[[nodiscard]] auto CanDecodeStill(AVCodecID codecId) -> bool;
 
 /// LoadStillFromUri() on a demuxer already opened to tell a picture from a film: no second fetch, and the probed
 /// packets come from its buffer. @p formatCtx stays the caller's.

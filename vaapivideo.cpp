@@ -1038,7 +1038,7 @@ class cVaapiVideoPlugin : public cPlugin {
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    cString audioDevice;           ///< ALSA device (-a)
+    cString alsaDevice;            ///< ALSA device (-a)
     cString connectorName;         ///< DRM connector (-c); empty = first connected
     cVaapiDevice *device{nullptr}; ///< Non-owning: registered with VDR, which deletes it after every Stop()
     cString drmPath;               ///< DRM device path (-d); empty = auto-detect
@@ -1046,7 +1046,7 @@ class cVaapiVideoPlugin : public cPlugin {
     bool startDetached{false};     ///< -D: no hardware until ATTA or a primary-device switch
 };
 
-cVaapiVideoPlugin::cVaapiVideoPlugin() : audioDevice("default") {}
+cVaapiVideoPlugin::cVaapiVideoPlugin() : alsaDevice("default") {}
 
 cVaapiVideoPlugin::~cVaapiVideoPlugin() noexcept = default;
 
@@ -1089,14 +1089,14 @@ auto cVaapiVideoPlugin::Initialize() -> bool {
     // Start() calls, and skins query cOsdProvider::SupportsTrueColor() in their Start(), which needs the OSD provider
     // that MakePrimaryDevice() registers.
 
-    const cString resolvedDrm = ResolveDrmDevice();
-    if (isempty(*resolvedDrm)) {
+    const cString resolvedDrmPath = ResolveDrmDevice();
+    if (isempty(*resolvedDrmPath)) {
         return false;
     }
 
     device = new cVaapiDevice(); // VDR's device registry owns it from here on
 
-    if (!device->Initialize(*resolvedDrm, *audioDevice,
+    if (!device->Initialize(*resolvedDrmPath, *alsaDevice,
                             isempty(*connectorName) ? std::string_view{} : std::string_view{*connectorName},
                             startDetached)) {
         esyslog("vaapivideo: device initialization failed -- VDR exits, see the errors above");
@@ -1181,7 +1181,7 @@ auto cVaapiVideoPlugin::ProcessArgs(int argc, char **argv) -> bool {
                     esyslog("vaapivideo: empty audio device argument");
                     return false;
                 }
-                audioDevice = optarg;
+                alsaDevice = optarg;
                 break;
             case 'c':
                 if (optarg == nullptr || *optarg == '\0') {
@@ -1357,10 +1357,10 @@ auto cVaapiVideoPlugin::SVDRPCommand(const char *command, const char *option, in
         if (pick.empty()) {
             vaapiConfig.hyperionEffectsPending.store(true, std::memory_order_release); // fresh for the next query
             const HyperionStatus status = vaapiConfig.GetHyperionStatus();
-            std::string reply = std::format("Ambient light: {}\nStatus: {}{}{}{}\nEffects: {}",
-                                            AmbientDescription(vaapiConfig.GetAmbient()),
-                                            HyperionActivityName(status.activity), status.problem.empty() ? "" : " (",
-                                            status.problem, status.problem.empty() ? "" : ")", effects.size());
+            std::string reply =
+                std::format("Ambient light: {}\nStatus: {}{}{}{}\nEffects: {}", FormatAmbient(vaapiConfig.GetAmbient()),
+                            HyperionActivityName(status.activity), status.problem.empty() ? "" : " (", status.problem,
+                            status.problem.empty() ? "" : ")", effects.size());
             for (const std::string &effect : effects) {
                 reply += '\n';
                 reply += effect;
@@ -1382,7 +1382,7 @@ auto cVaapiVideoPlugin::SVDRPCommand(const char *command, const char *option, in
             return "Hyperion lists no such effect (AMBI without an argument lists them)";
         }
         replyCode = 900;
-        return cString::sprintf("Ambient light: %s", AmbientDescription(vaapiConfig.GetAmbient()).c_str());
+        return cString::sprintf("Ambient light: %s", FormatAmbient(vaapiConfig.GetAmbient()).c_str());
     }
 
     if (strcasecmp(command, "ATTA") == 0) {

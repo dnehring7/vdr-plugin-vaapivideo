@@ -5,10 +5,10 @@
  * @brief ALSA audio sink: IEC61937 compressed passthrough with decoded-PCM fallback.
  *
  * Threading model:
- *   - Producers: EnqueueData() parses under `mutex`; EnqueuePacket() takes only queueMutex, so the mediaplayer, which
- *     calls it directly, never waits behind the ALSA write.
- *   - Consumer Action(): PCM decode holds `decoderMutex` against codec teardown, released across the ALSA write (which
- *     takes `mutex`); passthrough holds `mutex` across WritePassthroughUnit() against CloseSpdifMuxer().
+ *   - Producers: EnqueueData() parses under alsaMutex; EnqueuePacket() takes only packetMutex, so the mediaplayer,
+ *     which calls it directly, never waits behind the ALSA write.
+ *   - Consumer Action(): PCM decode holds decoderMutex against codec teardown, released across the ALSA write (which
+ *     takes alsaMutex); passthrough holds alsaMutex across WritePassthroughUnit() against CloseSpdifMuxer().
  *   - GetClock() is lock-free, a seqlock reader of the clock published by WritePcmToAlsa() and the pause paths.
  */
 
@@ -85,39 +85,50 @@ static_assert(PTS_TICKS_PER_MS == PTSTICKS / 1000, "PTS_TICKS_PER_MS must equal 
 
 namespace {
 
+// --- Packet queue ---
+/// TrueHD access units (1/1200 s at 48 kHz) per ~32 ms AC-3 packet, the unit of the audio.h queue limits.
+constexpr size_t AUDIO_QUEUE_TRUEHD_SCALE = 38;
+
+// --- Clock and status ---
+/// Age at which GetClock() gives up on a clock without writes (channel switch, dead device): video freeruns instead of
+/// following a frozen clock.
+constexpr uint64_t AUDIO_CLOCK_STALE_MS = 1000;
+
+// --- Output device ---
 /// Requested ring size, which the device may round. Not the running level, which stays at AUDIO_ALSA_START_MS.
 constexpr int AUDIO_ALSA_BUFFER_MS = 800;
-/// Consecutive full-ring waits (~2 s) before -EAGAIN counts as a write error. A running DAC frees space every slice, so
-/// only a sink that stopped draining without an error gets here.
-constexpr int AUDIO_ALSA_EAGAIN_WAIT_LIMIT = 400;
-constexpr int AUDIO_ALSA_EAGAIN_WAIT_MS = 5; ///< One wait slice while the ring has no room
-constexpr int AUDIO_ALSA_ERROR_LIMIT = 5;    ///< Consecutive snd_pcm_writei() failures before a device reopen
 /// snd_pcm_open() mode for IEC61937, whose words must reach the link unchanged: a plug PCM would convert or downmix
 /// them, softvol scale them.
 constexpr int AUDIO_ALSA_OPEN_EXACT =
     SND_PCM_NO_AUTO_RESAMPLE | SND_PCM_NO_AUTO_CHANNELS | SND_PCM_NO_AUTO_FORMAT | SND_PCM_NO_SOFTVOL;
-/// Ring room Action() waits for, unlocked, before each packet; covers the usual write (E-AC-3 32 ms, FLAC 93 ms).
-constexpr int AUDIO_ALSA_WRITE_ROOM_MS = 200;
-static_assert(AUDIO_ALSA_START_MS < AUDIO_ALSA_BUFFER_MS, "the ring must hold the start cushion plus write headroom");
-static_assert(AUDIO_ALSA_START_MS + AUDIO_ALSA_WRITE_ROOM_MS <= AUDIO_ALSA_BUFFER_MS,
-              "a ring at the start cushion must not wait for room");
+
+// --- PCM decode ---
 /// Recovery cascades without a decoded frame before the PES feed must detect the codec again. Each is
 /// AUDIO_DECODER_ERROR_LIMIT failures, so 150 packets yielded nothing: a wrong codec, not a discontinuity.
 constexpr int AUDIO_CASCADE_RECOVERY_LIMIT = 3;
-/// Age at which GetClock() gives up on a clock without writes (channel switch, dead device): video freeruns instead of
-/// following a frozen clock.
-constexpr uint64_t AUDIO_CLOCK_STALE_MS = 1000;
 constexpr int AUDIO_DECODER_ERROR_LIMIT = 50; ///< Consecutive send failures before flush + parser reset
 /// Minimum interval between decode-error log lines.
 constexpr int AUDIO_DECODER_ERROR_LOG_MS = 2000;
 /// Send errors not logged after a decoder (re)init or flush: the parser's first frames may be garbage.
 constexpr int AUDIO_DECODER_GRACE_PACKETS = 3;
+
+// --- IEC61937 passthrough ---
 /// Consecutive coreless DTS-HD units before passthrough gives up; a single one may be a stray extension after a seek.
 constexpr int AUDIO_DTS_CORELESS_LIMIT = 2;
-/// TrueHD access units (1/1200 s at 48 kHz) per ~32 ms AC-3 packet, the unit of the audio.h queue limits.
-constexpr size_t AUDIO_QUEUE_TRUEHD_SCALE = 38;
 /// Carrier frames of one TrueHD access unit (40 samples, 4 frames each) on either HBR carrier.
 constexpr int64_t AUDIO_TRUEHD_UNIT_FRAMES = 160;
+
+// --- ALSA write ---
+/// Consecutive full-ring waits (~2 s) before -EAGAIN counts as a write error. A running DAC frees space every slice, so
+/// only a sink that stopped draining without an error gets here.
+constexpr int AUDIO_ALSA_EAGAIN_WAIT_LIMIT = 400;
+constexpr int AUDIO_ALSA_EAGAIN_WAIT_MS = 5; ///< One wait slice while the ring has no room
+constexpr int AUDIO_ALSA_ERROR_LIMIT = 5;    ///< Consecutive snd_pcm_writei() failures before a device reopen
+/// Ring room Action() waits for, unlocked, before each packet; covers the usual write (E-AC-3 32 ms, FLAC 93 ms).
+constexpr int AUDIO_ALSA_WRITE_ROOM_MS = 200;
+static_assert(AUDIO_ALSA_START_MS < AUDIO_ALSA_BUFFER_MS, "the ring must hold the start cushion plus write headroom");
+static_assert(AUDIO_ALSA_START_MS + AUDIO_ALSA_WRITE_ROOM_MS <= AUDIO_ALSA_BUFFER_MS,
+              "a ring at the start cushion must not wait for room");
 
 // --- Stream-start trace ---
 // Milestones of cAudioProcessor::startTrace (StreamStartTrace in common.h).
@@ -127,11 +138,37 @@ constexpr uint32_t TRACE_DAC_RUNNING = 1U << 1; ///< The ring crossed the start 
 } // namespace
 
 // ============================================================================
+// === HDMI CARD LOOKUP ===
+// ============================================================================
+
+[[nodiscard]] auto ResolveHdmiAlsaCard(std::string_view alsaDevice) -> int {
+    const std::string name{alsaDevice};
+    snd_pcm_t *pcmRaw = nullptr;
+    if (const int err = snd_pcm_open(&pcmRaw, name.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK); err < 0) {
+        dsyslog("vaapivideo/audio: failed to open '%s' for its card number: %s", name.c_str(), snd_strerror(err));
+        return -1;
+    }
+    const std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm{pcmRaw, snd_pcm_close};
+
+    snd_pcm_info_t *info = nullptr;
+    snd_pcm_info_alloca(&info);
+    if (const int err = snd_pcm_info(pcm.get(), info); err < 0) {
+        dsyslog("vaapivideo/audio: snd_pcm_info('%s') failed: %s", name.c_str(), snd_strerror(err));
+        return -1;
+    }
+    // HDA names its display-audio PCMs "HDMI <n>", DisplayPort ones included.
+    const char *pcmId = snd_pcm_info_get_id(info);
+    if (pcmId == nullptr || std::strstr(pcmId, "HDMI") == nullptr) {
+        return -1;
+    }
+    return snd_pcm_info_get_card(info);
+}
+
+// ============================================================================
 // === AUDIO PROCESSOR ===
 // ============================================================================
 
-cAudioProcessor::cAudioProcessor()
-    : cThread("vaapivideo/audio"), mutex(std::make_unique<cMutex>()), queueMutex(std::make_unique<cMutex>()) {}
+cAudioProcessor::cAudioProcessor() : cThread("vaapivideo/audio") {}
 
 cAudioProcessor::~cAudioProcessor() noexcept { Shutdown(); }
 
@@ -139,14 +176,14 @@ cAudioProcessor::~cAudioProcessor() noexcept { Shutdown(); }
 // === LIFECYCLE ===
 // ============================================================================
 
-[[nodiscard]] auto cAudioProcessor::Initialize(std::string_view alsaDevice) -> bool {
-    if (alsaDevice.empty()) {
+[[nodiscard]] auto cAudioProcessor::Initialize(std::string_view alsaDeviceArg) -> bool {
+    if (alsaDeviceArg.empty()) {
         esyslog("vaapivideo/audio: empty ALSA device name");
         return false;
     }
 
-    const cMutexLock lock(mutex.get());
-    alsaDeviceName = std::string(alsaDevice);
+    const cMutexLock lock(&alsaMutex);
+    alsaDevice = std::string(alsaDeviceArg);
     ProbeSinkCaps();
     if (!OpenAlsaDevice()) {
         return false;
@@ -155,7 +192,12 @@ cAudioProcessor::~cAudioProcessor() noexcept { Shutdown(); }
     // Before Start(), so the thread sees them.
     initialized.store(true, std::memory_order_release);
     hasExited.store(false, std::memory_order_release);
-    Start();
+    if (!Start()) [[unlikely]] {
+        esyslog("vaapivideo/audio: failed to start the audio thread");
+        hasExited.store(true, std::memory_order_release); // Action() never runs
+        initialized.store(false, std::memory_order_release);
+        return false;
+    }
     return true;
 }
 
@@ -214,7 +256,7 @@ auto DropAndPreparePcm(snd_pcm_t *handle) -> void {
 
 /// IEC61937 carrier for @p params. Only with @p withDtsHd and an HD profile DTS sends more than its core: Master Audio
 /// (up to 24.5 Mbit/s) needs the 8-channel HBR carrier, High Resolution (up to 6 Mbit/s) the stereo 192 kHz one.
-[[nodiscard]] constexpr auto PassthroughCarrierFor(const AudioStreamParams &params, bool withDtsHd) noexcept
+[[nodiscard]] constexpr auto PassthroughCarrierOf(const AudioStreamParams &params, bool withDtsHd) noexcept
     -> PassthroughCarrier {
     const unsigned streamRate = params.sampleRate > 0 ? static_cast<unsigned>(params.sampleRate) : 48000U;
     // The 44.1 kHz family uses the 176.4 kHz carriers, every other rate the 192 kHz ones.
@@ -266,7 +308,7 @@ auto DropAndPreparePcm(snd_pcm_t *handle) -> void {
         return false;
     }
 
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
 
     if (!initialized.load(std::memory_order_relaxed)) [[unlikely]] {
         return false; // after a fatal ALSA error the worker is gone: a reopened device would only stay silent
@@ -322,8 +364,8 @@ auto DropAndPreparePcm(snd_pcm_t *handle) -> void {
     const bool decoderConfigChanged = prevCodecId != params.codecId || !extradataMatches || containerFormatChanged;
 
     {
-        const cMutexLock queueLock(queueMutex.get());
-        ClearPacketQueueLocked();
+        const cMutexLock packetLock(&packetMutex);
+        ClearQueueLocked();
         queueLimitScale = params.codecId == AV_CODEC_ID_TRUEHD ? AUDIO_QUEUE_TRUEHD_SCALE : 1;
     }
 
@@ -337,7 +379,7 @@ auto DropAndPreparePcm(snd_pcm_t *handle) -> void {
     const unsigned currentAlsaChannels = alsaChannels.load(std::memory_order_relaxed);
     // The geometry tells every carrier apart, DTS core from DTS-HD included. For PCM the output count matters: 5.1
     // mixed down to stereo is no change on a 2ch handle.
-    const PassthroughCarrier carrier = PassthroughCarrierFor(params, sinkCaps.dtshd);
+    const PassthroughCarrier carrier = PassthroughCarrierOf(params, sinkCaps.dtshd);
     const unsigned targetRate = wantsPassthrough ? carrier.rate : static_cast<unsigned>(params.sampleRate);
     const unsigned targetChannels = wantsPassthrough ? carrier.channels : SelectOutputChannels(params.channels);
     // The muxer is bound to its codec: a swap on the same carrier (AC-3 to DTS at 48 kHz 2ch) needs the reopen too, or
@@ -385,7 +427,7 @@ auto DropAndPreparePcm(snd_pcm_t *handle) -> void {
 }
 
 [[nodiscard]] auto cAudioProcessor::IsSupportedBySink(AVCodecID codecId) const -> bool {
-    // True for the DTS core on a DTS-HD sink too; PassthroughCarrierFor() decides whether the HD extension goes along.
+    // True for the DTS core on a DTS-HD sink too; PassthroughCarrierOf() decides whether the HD extension goes along.
     return sinkCaps.CanDecode(codecId);
 }
 
@@ -460,15 +502,25 @@ auto DropAndPreparePcm(snd_pcm_t *handle) -> void {
 }
 
 // ============================================================================
-// === PACKET FEED ===
+// === PACKET QUEUE ===
 // ============================================================================
+
+auto cAudioProcessor::ClearQueue() -> void {
+    const cMutexLock lock(&packetMutex);
+    ClearQueueLocked();
+}
+
+auto cAudioProcessor::ClearQueueLocked() -> void {
+    packetQueue = {};
+    publishedQueueSize.store(0, std::memory_order_relaxed);
+}
 
 auto cAudioProcessor::EnqueueData(const uint8_t *data, size_t size, int64_t pts) -> void {
     if (!data || size == 0) [[unlikely]] {
         return;
     }
 
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
 
     if (!codecCtx) [[unlikely]] {
         return;
@@ -479,7 +531,7 @@ auto cAudioProcessor::EnqueueData(const uint8_t *data, size_t size, int64_t pts)
         dsyslog("vaapivideo/audio: cascade recovery -- recreating parser for %s",
                 avcodec_get_name(streamParams.codecId));
         RecreateParser();
-        ClearPacketQueue();
+        ClearQueue();
         clearGen.fetch_add(1, std::memory_order_release);
         // Without a decoded frame in between, the opened codec is wrong, which no parser reset fixes. Stop parsing: the
         // next PlayAudio() takes the verdict first.
@@ -538,13 +590,11 @@ auto cAudioProcessor::EnqueueData(const uint8_t *data, size_t size, int64_t pts)
     }
 
     {
-        // Not `mutex`, which the audio thread holds across its blocking ALSA write: on the mediaplayer's single demux
-        // cursor a blocked enqueue would stall video reads too.
-        const cMutexLock lock(queueMutex.get());
+        const cMutexLock lock(&packetMutex);
 
         if (packetQueue.size() >= AUDIO_QUEUE_CAPACITY * queueLimitScale) [[unlikely]] {
             if (queueFullLogTimer.Elapsed() > 500) {
-                // Depth only: streamParams needs `mutex`.
+                // Depth only: streamParams needs alsaMutex.
                 esyslog("vaapivideo/audio: packet queue full (%zu) -- dropping packets", packetQueue.size());
                 queueFullLogTimer.Set();
             }
@@ -560,17 +610,40 @@ auto cAudioProcessor::EnqueueData(const uint8_t *data, size_t size, int64_t pts)
     return true;
 }
 
+auto cAudioProcessor::EnqueuePayload(std::span<const uint8_t> payload, int64_t pts) -> void {
+    const std::unique_ptr<AVPacket, FreeAVPacket> packet{av_packet_alloc()};
+    if (!packet || av_new_packet(packet.get(), static_cast<int>(payload.size())) < 0) [[unlikely]] {
+        esyslog("vaapivideo/audio: failed to allocate a %zu-byte packet", payload.size());
+        return;
+    }
+    std::ranges::copy(payload, packet->data);
+    packet->pts = pts;
+    (void)EnqueuePacket(packet.get()); // refcounted: the queued clone shares the buffer
+}
+
+auto cAudioProcessor::FinishPacket() -> void {
+    bool held = false;
+    {
+        const cMutexLock packetLock(&packetMutex);
+        packetInFlight.store(false, std::memory_order_release);
+        held = outputHeld.load(std::memory_order_acquire);
+    }
+    if (held) [[unlikely]] {
+        ApplyOutputPause(); // PauseOutput() came while this packet was in flight
+    }
+}
+
 [[nodiscard]] auto cAudioProcessor::IsQueueFull(size_t limit) const -> bool {
-    const cMutexLock lock(queueMutex.get());
+    const cMutexLock lock(&packetMutex);
     return packetQueue.size() >= limit * queueLimitScale;
 }
 
 // ============================================================================
-// === PLAYBACK CONTROL ===
+// === FLUSH AND DRAIN ===
 // ============================================================================
 
 auto cAudioProcessor::Clear() -> void {
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
 
     if (alsaHandle) {
         DropAndPreparePcm(alsaHandle);
@@ -582,8 +655,8 @@ auto cAudioProcessor::Clear() -> void {
     {
         // One critical section: a packet EnqueuePacket() queued in between would stay queued with queuedSinceClear
         // reset, on which the decoder's no-clock hold relies.
-        const cMutexLock queueLock(queueMutex.get());
-        ClearPacketQueueLocked();
+        const cMutexLock packetLock(&packetMutex);
+        ClearQueueLocked();
         drainPending = false; // the cDevice::Drain() contract; DropOutput() keeps it
         queuedSinceClear.store(false, std::memory_order_relaxed);
         // Ends a pause too: a stop while paused (SetPlayMode() without Play()) must not leave the worker parked.
@@ -607,10 +680,162 @@ auto cAudioProcessor::Clear() -> void {
     RecreateParser();
 }
 
+auto cAudioProcessor::PerformDrain(uint32_t gen, bool passthrough) -> void {
+    // Tails first, then the ring: below its start threshold ALSA never starts on its own, and no write will follow.
+    const cMutexLock lock(&alsaMutex);
+    if (clearGen.load(std::memory_order_acquire) != gen) {
+        return; // still requested: the worker retries with the current generation
+    }
+    {
+        // Under both locks, so a Clear() (cancels) or a pause (defers; the tail would lift its pin) lands entirely
+        // before or after this drain.
+        const cMutexLock packetLock(&packetMutex);
+        if (!drainPending || outputHeld.load(std::memory_order_acquire)) {
+            return;
+        }
+        drainPending = false; // packetInFlight carries the depth from here
+    }
+    if (outputDropped.load(std::memory_order_acquire)) {
+        // The drop left pcmNextPts past what was heard: anchored on it, the clock would jump ahead and the presenter
+        // cut the video tail as stale.
+        RecreateParser();
+        eosClockHold.store(true, std::memory_order_release);
+        tsyslog(
+            "vaapivideo/audio: EOS drain -- output dropped since the last write, tail skipped, clock held past EOS");
+        return;
+    }
+    int parserTailBytes = 0;
+    if (parserCtx && codecCtx) {
+        uint8_t *parsedData = nullptr;
+        int parsedSize = 0;
+        const int parsed = av_parser_parse2(parserCtx.get(), parserCodecCtx.get(), &parsedData, &parsedSize, nullptr, 0,
+                                            AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+        if (parsed >= 0 && parsedSize > 0 && parsedData) {
+            parserTailBytes = parsedSize;
+            if (passthrough) {
+                WritePassthroughUnit({parsedData, static_cast<size_t>(parsedSize)}, parserCtx->pts, gen);
+            } else {
+                if (parserCtx->pts != AV_NOPTS_VALUE) {
+                    pcmNextPts.store(parserCtx->pts, std::memory_order_relaxed);
+                }
+                (void)DecodeToPcm({parsedData, static_cast<size_t>(parsedSize)}, parserCtx->pts, gen);
+            }
+        }
+        RecreateParser(); // a flushed parser keeps stale framing state
+    }
+    // Read again: a coreless DTS-HD tail can have switched passthrough to PCM.
+    if (!alsaPassthroughActive.load(std::memory_order_relaxed) && codecCtx) {
+        (void)DecodeToPcm({}, AV_NOPTS_VALUE, gen); // codec + resampler tails
+    }
+    const long started = StartPreparedTail();
+    eosClockHold.store(true, std::memory_order_release);
+    tsyslog("vaapivideo/audio: EOS drain -- parser tail %d bytes, %s, unplayed tail %dms, clock held past EOS",
+            parserTailBytes, started > 0 ? "DAC started by hand" : "DAC already running or ring empty",
+            GetBufferedMs());
+}
+
+auto cAudioProcessor::RequestDrain() -> void {
+    const cMutexLock lock(&packetMutex);
+    if (!initialized.load(std::memory_order_acquire)) {
+        return; // no worker to consume it: the EOS depth would never reach 0
+    }
+    drainPending = true;
+    packetCondition.Broadcast();
+}
+
+namespace {
+/// Largest believable snd_pcm_delay(), 2x the ring: some drivers report stale delays of several seconds for a few
+/// writes after a drop and prepare.
+[[nodiscard]] constexpr auto MaxSaneDelayFrames(unsigned rate) noexcept -> snd_pcm_sframes_t {
+    return static_cast<snd_pcm_sframes_t>(static_cast<uint64_t>(rate) * AUDIO_ALSA_BUFFER_MS * 2 / 1000);
+}
+} // namespace
+
+[[nodiscard]] auto cAudioProcessor::StartPreparedTail() -> long {
+    // Publishes the clock WritePcmToAlsa() withheld while the DAC stood still, so the tail counts down in
+    // GetPendingWorkSize() and GetSTC() advances.
+    if (!alsaHandle || snd_pcm_state(alsaHandle) != SND_PCM_STATE_PREPARED) {
+        return 0;
+    }
+    // After drop + prepare the delay is stale; the free space tells an empty ring.
+    const snd_pcm_sframes_t available = snd_pcm_avail_update(alsaHandle);
+    const auto ring = static_cast<snd_pcm_sframes_t>(alsaBufferFrames.load(std::memory_order_relaxed));
+    if (available < 0 || ring <= 0 || available >= ring) {
+        return 0;
+    }
+    const snd_pcm_sframes_t delayFrames = ring - available;
+    if (const int err = snd_pcm_start(alsaHandle); err < 0) {
+        dsyslog("vaapivideo/audio: snd_pcm_start for the EOS tail failed: %s", snd_strerror(err));
+        return 0;
+    }
+    const unsigned rate = alsaSampleRate.load(std::memory_order_relaxed);
+    const int64_t endPts = pcmNextPts.load(std::memory_order_relaxed);
+    if (rate == 0 || endPts == AV_NOPTS_VALUE) {
+        return delayFrames;
+    }
+    const auto delay90k = static_cast<int64_t>((static_cast<uint64_t>(delayFrames) * PTSTICKS) / rate);
+    clockSequence.fetch_add(1, std::memory_order_acq_rel);
+    playbackPts.store(endPts - delay90k, std::memory_order_relaxed);
+    lastClockUpdateMs.store(cTimeMs::Now(), std::memory_order_relaxed);
+    clockPaused.store(false, std::memory_order_relaxed);
+    clockSequence.fetch_add(1, std::memory_order_release);
+    return delayFrames;
+}
+
+// ============================================================================
+// === PLAYBACK CONTROL ===
+// ============================================================================
+
+auto cAudioProcessor::ApplyOutputPause() -> void {
+    const cMutexLock lock(&alsaMutex);
+    {
+        // The hold may have ended since, or a later hold's packet be in flight. Stable under alsaMutex: every release
+        // takes it, and a held worker pops nothing.
+        const cMutexLock packetLock(&packetMutex);
+        if (!outputHeld.load(std::memory_order_acquire) || packetInFlight.load(std::memory_order_acquire)) {
+            return;
+        }
+    }
+    // Fallback pin for a ring that is not running: the clock as it stands, NOPTS below the start threshold.
+    int64_t pinPts = GetClock();
+    if (alsaHandle && snd_pcm_state(alsaHandle) == SND_PCM_STATE_RUNNING) {
+        // Measured before the pause: afterward the kernel reports 0, and plugin delays are unreliable.
+        snd_pcm_sframes_t delayFrames = -1;
+        if (snd_pcm_delay(alsaHandle, &delayFrames) < 0) {
+            delayFrames = -1;
+        }
+        bool hardwarePaused = false;
+        if (alsaCanPause) {
+            if (const int err = snd_pcm_pause(alsaHandle, 1); err == 0) [[likely]] {
+                hardwarePaused = true;
+            } else {
+                dsyslog("vaapivideo/audio: snd_pcm_pause(pause) failed: %s -- dropping the ring", snd_strerror(err));
+            }
+        }
+        if (!hardwarePaused) {
+            // The ring would play on: lose it, keep the queue.
+            DropAndPreparePcm(alsaHandle);
+            outputDropped.store(true, std::memory_order_release);
+        }
+        // Pin at the sample that left the DAC. An implausible delay keeps the fallback, or its error lasts for the
+        // pause.
+        const int64_t endPts = pcmNextPts.load(std::memory_order_relaxed);
+        const unsigned rate = alsaSampleRate.load(std::memory_order_relaxed);
+        if (endPts != AV_NOPTS_VALUE && rate > 0 && delayFrames >= 0 && delayFrames <= MaxSaneDelayFrames(rate)) {
+            pinPts = endPts - static_cast<int64_t>((static_cast<uint64_t>(delayFrames) * PTSTICKS) / rate);
+        }
+    }
+    clockSequence.fetch_add(1, std::memory_order_acq_rel);
+    playbackPts.store(pinPts, std::memory_order_relaxed);
+    lastClockUpdateMs.store(cTimeMs::Now(), std::memory_order_relaxed);
+    clockPaused.store(true, std::memory_order_relaxed);
+    clockSequence.fetch_add(1, std::memory_order_release);
+}
+
 auto cAudioProcessor::DropOutput() -> void {
     // Clear() without the clock reset, so the decoder stays paced. Audio from another timeline (FF/REW exit) trips the
     // >5 s PTS-jump guard in Action(), which resets the clock.
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
     if (alsaHandle) {
         DropAndPreparePcm(alsaHandle);
     }
@@ -619,11 +844,11 @@ auto cAudioProcessor::DropOutput() -> void {
     // pcmNextPts and playbackPts survive: without the flag GetPendingWorkSize() reads them as a draining tail.
     outputDropped.store(true, std::memory_order_release);
     clearGen.fetch_add(1, std::memory_order_release);
-    ClearPacketQueue();
+    ClearQueue();
     {
         // Ends a pause: VDR enters slow motion from one without Play(), and a held worker would defer the EOS drain, so
         // DrainDevice() would never see the tail end.
-        const cMutexLock queueLock(queueMutex.get());
+        const cMutexLock packetLock(&packetMutex);
         outputHeld.store(false, std::memory_order_release);
         packetCondition.Broadcast();
     }
@@ -635,7 +860,7 @@ auto cAudioProcessor::PauseOutput() -> void {
     // written into a paused ring it would publish NOPTS over the pin, or stall into the write-error recovery.
     bool inFlight = false;
     {
-        const cMutexLock queueLock(queueMutex.get());
+        const cMutexLock packetLock(&packetMutex);
         if (outputHeld.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
@@ -646,17 +871,8 @@ auto cAudioProcessor::PauseOutput() -> void {
     }
 }
 
-auto cAudioProcessor::RequestDrain() -> void {
-    const cMutexLock lock(queueMutex.get());
-    if (!initialized.load(std::memory_order_acquire)) {
-        return; // no worker to consume it: the EOS depth would never reach 0
-    }
-    drainPending = true;
-    packetCondition.Broadcast();
-}
-
 auto cAudioProcessor::ResumeOutput() -> void {
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
     if (alsaHandle && snd_pcm_state(alsaHandle) == SND_PCM_STATE_PAUSED) {
         if (const int err = snd_pcm_pause(alsaHandle, 0); err < 0) [[unlikely]] {
             dsyslog("vaapivideo/audio: snd_pcm_pause(resume) failed: %s -- dropping the ring", snd_strerror(err));
@@ -667,7 +883,7 @@ auto cAudioProcessor::ResumeOutput() -> void {
     bool eosTail = eosClockHold.load(std::memory_order_acquire);
     {
         // The worker may pop again and run a deferred EOS drain.
-        const cMutexLock queueLock(queueMutex.get());
+        const cMutexLock packetLock(&packetMutex);
         eosTail = eosTail || drainPending;
         outputHeld.store(false, std::memory_order_release);
         packetCondition.Broadcast();
@@ -772,7 +988,7 @@ auto cAudioProcessor::SetVolume(int newVolume) -> void {
 [[nodiscard]] auto cAudioProcessor::GetPendingWorkSize() const -> size_t {
     size_t depth = 0;
     {
-        const cMutexLock lock(queueMutex.get());
+        const cMutexLock lock(&packetMutex);
         depth = packetQueue.size() + (drainPending ? 1U : 0U);
     }
     // The queue is empty while Action() still hands a popped packet to ALSA.
@@ -830,7 +1046,7 @@ auto cAudioProcessor::Action() -> void {
         bool drainNow = false;
         uint32_t dequeuedGen = 0;
 
-        // Wait for ring room unlocked: the ALSA write waits holding `mutex`, so a backlog larger than the ring
+        // Unlocked, as the ALSA write would wait for ring room holding alsaMutex: a backlog larger than the ring
         // (zapcache splice) would lock out Clear() and with it the next channel switch.
         for (int waits = 0; waits < AUDIO_ALSA_EAGAIN_WAIT_LIMIT && !stopping.load(std::memory_order_acquire) &&
                             GetBufferedMs() > AUDIO_ALSA_BUFFER_MS - AUDIO_ALSA_WRITE_ROOM_MS;
@@ -839,12 +1055,11 @@ auto cAudioProcessor::Action() -> void {
         }
 
         {
-            // Not `mutex`: popping must not hold the producer behind the ALSA write.
-            const cMutexLock lock(queueMutex.get());
+            const cMutexLock lock(&packetMutex);
             // A pause holds packets and an EOS drain alike.
             while ((outputHeld.load(std::memory_order_acquire) || (packetQueue.empty() && !drainPending)) &&
                    !stopping.load(std::memory_order_acquire)) {
-                packetCondition.TimedWait(*queueMutex, 100);
+                packetCondition.TimedWait(packetMutex, 100);
             }
 
             if (stopping.load(std::memory_order_acquire)) {
@@ -858,10 +1073,10 @@ auto cAudioProcessor::Action() -> void {
                 packetQueue.pop();
             }
             publishedQueueSize.store(packetQueue.size(), std::memory_order_relaxed);
-            // Under queueMutex, so GetPendingWorkSize() never sees an empty queue and nothing in flight.
+            // Under packetMutex, so GetPendingWorkSize() never sees an empty queue and nothing in flight.
             packetInFlight.store(true, std::memory_order_release);
             passthrough = alsaPassthroughActive.load(std::memory_order_relaxed);
-            // clearGen is bumped under `mutex`, so the paths below check it again there.
+            // clearGen is bumped under alsaMutex, so the paths below check it again there.
             dequeuedGen = clearGen.load(std::memory_order_relaxed);
         }
 
@@ -887,10 +1102,9 @@ auto cAudioProcessor::Action() -> void {
 
         const int64_t pts = packet->pts;
         if (pts != AV_NOPTS_VALUE) {
-            // Every pcmNextPts writer holds `mutex`, here across read, decision and store: outside it the store could
-            // race ResetPlaybackClock() and leave a pre-jump value.
-            const cMutexLock lock(mutex.get());
-            // The era may have changed while waiting for `mutex`.
+            // Across read, decision and store: with a ResetPlaybackClock() in between a pre-jump value would win.
+            const cMutexLock lock(&alsaMutex);
+            // The era may have changed while waiting for alsaMutex.
             if (clearGen.load(std::memory_order_acquire) != dequeuedGen) {
                 FinishPacket();
                 continue;
@@ -913,7 +1127,7 @@ auto cAudioProcessor::Action() -> void {
 
         if (passthrough) {
             // CloseSpdifMuxer() would free spdifMuxCtx mid-write. cMutex is recursive, so WritePcmToAlsa() nests.
-            const cMutexLock lock(mutex.get());
+            const cMutexLock lock(&alsaMutex);
             if (clearGen.load(std::memory_order_acquire) != dequeuedGen) {
                 FinishPacket();
                 continue;
@@ -922,7 +1136,7 @@ auto cAudioProcessor::Action() -> void {
         } else {
             // The packet, not its payload: its side data trims the encoder delay and tail.
             (void)DecodeToPcm(packet.get(), dequeuedGen);
-            // Not inside DecodeToPcm(): the reopen takes `mutex`, which must not be waited for under decoderMutex.
+            // Only now that decoderMutex is free: the reopen takes alsaMutex.
             if (channelChangePending.exchange(false, std::memory_order_acquire)) {
                 ReconfigurePcmOutput();
             }
@@ -1007,8 +1221,7 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
     if (alsaHandle == nullptr) {
         // A fast device swap may still hold the PCM: wait 100, then 200 ms.
         for (int retry = 0; retry < 3; ++retry) {
-            const int ret =
-                snd_pcm_open(&probeHandle, alsaDeviceName.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
+            const int ret = snd_pcm_open(&probeHandle, alsaDevice.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
 
             if (ret == 0) {
                 break;
@@ -1125,7 +1338,7 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
         sinkCapsCached = false;
     }
 
-    // For the decode thread: sinkCaps itself needs `mutex`.
+    // For the decode thread: sinkCaps itself needs alsaMutex.
     sinkHasEld.store(sinkCaps.hasEld, std::memory_order_release);
     sinkMaxPcmChannels.store(sinkCaps.pcmMaxChannels, std::memory_order_release);
 
@@ -1134,14 +1347,14 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
     // Once per verdict: without an ELD every open probes again, each seek included.
     std::string report;
     if (sinkCaps.hasEld) {
-        report = std::format("sink capabilities on '{}' -- {}", alsaDeviceName, SinkCapsLabel(sinkCaps));
+        report = std::format("sink capabilities on '{}' -- {}", alsaDevice, SinkCapsLabel(sinkCaps));
     } else if (sinkEldAbsent) {
         report = std::format("no sink capabilities on '{}' -- the device has no ELD, passthrough 'auto' uses PCM",
-                             alsaDeviceName);
+                             alsaDevice);
     } else {
         report = std::format("no sink capabilities on '{}' yet -- no valid ELD, passthrough 'auto' stays PCM until a "
                              "later probe finds one",
-                             alsaDeviceName);
+                             alsaDevice);
     }
     if (report == lastSinkReport) {
         return;
@@ -1365,13 +1578,13 @@ auto cAudioProcessor::ResolveIec958Ctl(snd_ctl_t *ctl, int deviceId) -> void {
 // ============================================================================
 
 auto cAudioProcessor::CloseAlsaDevice() -> void {
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
 
     {
         // First: a worker parked in WritePcmToAlsa() would otherwise go on with the freed decoder.
-        const cMutexLock queueLock(queueMutex.get());
+        const cMutexLock packetLock(&packetMutex);
         clearGen.fetch_add(1, std::memory_order_release);
-        ClearPacketQueueLocked();
+        ClearQueueLocked();
     }
     CloseSpdifMuxer();
     CloseDecoder();
@@ -1551,7 +1764,7 @@ auto cAudioProcessor::CloseAlsaHandle(snd_pcm_t *&handle) const -> void {
     const bool hbr = carrier.channels > 2;
     if (hbr && !alsaIec958CtlMatched) {
         isyslog("vaapivideo/audio: %s passthrough on %uch needs the IEC958 control of '%s' -- none matched",
-                avcodec_get_name(streamParams.codecId), carrier.channels, alsaDeviceName.c_str());
+                avcodec_get_name(streamParams.codecId), carrier.channels, alsaDevice.c_str());
         return false;
     }
     SetIec958NonAudio(true);
@@ -1562,7 +1775,7 @@ auto cAudioProcessor::CloseAlsaHandle(snd_pcm_t *&handle) const -> void {
     }
     if (hbr && !AccessIec958NonAudio(std::nullopt).value_or(false)) { // read back after prepare, which latches it
         isyslog("vaapivideo/audio: %s passthrough on %uch needs the IEC958 non-audio bit -- not settable on '%s'",
-                avcodec_get_name(streamParams.codecId), carrier.channels, alsaDeviceName.c_str());
+                avcodec_get_name(streamParams.codecId), carrier.channels, alsaDevice.c_str());
         return false;
     }
     if (!OpenSpdifMuxer(streamParams.codecId, streamParams.sampleRate, carrier.dtshdRate)) {
@@ -1573,7 +1786,7 @@ auto cAudioProcessor::CloseAlsaHandle(snd_pcm_t *&handle) const -> void {
 }
 
 [[nodiscard]] auto cAudioProcessor::OpenAlsaDevice(bool allowPassthrough) -> bool {
-    if (alsaDeviceName.empty()) {
+    if (alsaDevice.empty()) {
         esyslog("vaapivideo/audio: empty ALSA device name");
         return false;
     }
@@ -1592,19 +1805,19 @@ auto cAudioProcessor::CloseAlsaHandle(snd_pcm_t *&handle) const -> void {
     snd_pcm_t *handle = nullptr;
     // Each attempt takes a fresh handle: a failed configuration leaves the old one unusable.
     if (wantsPassthrough) {
-        PassthroughCarrier carrier = PassthroughCarrierFor(streamParams, sinkCaps.dtshd);
+        PassthroughCarrier carrier = PassthroughCarrierOf(streamParams, sinkCaps.dtshd);
         bool opened = ReopenAlsaHandle(handle, AUDIO_ALSA_OPEN_EXACT) && ConfigurePassthrough(handle, carrier);
         if (!opened && carrier.dtshdRate != 0) {
             // Every DTS-HD decoder plays the core, and its stereo carrier may open where the HD one does not.
             isyslog("vaapivideo/audio: DTS-HD carrier %uHz %uch refused on '%s' -- passing the DTS core", carrier.rate,
-                    carrier.channels, alsaDeviceName.c_str());
-            carrier = PassthroughCarrierFor(streamParams, false);
+                    carrier.channels, alsaDevice.c_str());
+            carrier = PassthroughCarrierOf(streamParams, false);
             opened = ReopenAlsaHandle(handle, AUDIO_ALSA_OPEN_EXACT) && ConfigurePassthrough(handle, carrier);
         }
         if (opened) {
             alsaHandle = handle;
             alsaPassthroughActive.store(true, std::memory_order_release);
-            isyslog("vaapivideo/audio: opened '%s' -- passthrough carrier %uHz %uch%s", alsaDeviceName.c_str(),
+            isyslog("vaapivideo/audio: opened '%s' -- passthrough carrier %uHz %uch%s", alsaDevice.c_str(),
                     alsaSampleRate.load(std::memory_order_relaxed), alsaChannels.load(std::memory_order_relaxed),
                     carrier.dtshdRate != 0 ? " as DTS-HD" : "");
             return true;
@@ -1634,7 +1847,7 @@ auto cAudioProcessor::CloseAlsaHandle(snd_pcm_t *&handle) const -> void {
             }
             // Pinned for the same reason.
             pcmS32Refused = pcmS32Refused || (wantsS32 && format == SND_PCM_FORMAT_S16_LE);
-            isyslog("vaapivideo/audio: opened '%s' -- %s %uHz %uch %s", alsaDeviceName.c_str(),
+            isyslog("vaapivideo/audio: opened '%s' -- %s %uHz %uch %s", alsaDevice.c_str(),
                     wantsPassthrough ? "PCM fallback" : "PCM", alsaSampleRate.load(std::memory_order_relaxed), channels,
                     snd_pcm_format_name(format));
             return true;
@@ -1644,7 +1857,7 @@ auto cAudioProcessor::CloseAlsaHandle(snd_pcm_t *&handle) const -> void {
         }
     }
 
-    esyslog("vaapivideo/audio: all configuration attempts failed on '%s'", alsaDeviceName.c_str());
+    esyslog("vaapivideo/audio: all configuration attempts failed on '%s'", alsaDevice.c_str());
     CloseAlsaHandle(handle);
     return false;
 }
@@ -1713,8 +1926,8 @@ auto cAudioProcessor::ProbeChannelOrder(snd_pcm_t *handle, unsigned channels) ->
     uint64_t packed = channels & 0xFU;
     bool isIdentity = true;
     for (unsigned slot = 0; slot < channels; ++slot) {
-        const AVChannel ch = AlsaToAvChannel(pos.at(slot));
-        const int src = (ch != AV_CHAN_NONE) ? av_channel_layout_index_from_channel(&swrOrder, ch) : -1;
+        const AVChannel channel = AlsaToAvChannel(pos.at(slot));
+        const int src = (channel != AV_CHAN_NONE) ? av_channel_layout_index_from_channel(&swrOrder, channel) : -1;
         if (src < 0) {
             av_channel_layout_uninit(&swrOrder);
             return; // unknown position: keep swr's order rather than risk a wrong permutation
@@ -1732,7 +1945,7 @@ auto cAudioProcessor::ProbeChannelOrder(snd_pcm_t *handle, unsigned channels) ->
 }
 
 auto cAudioProcessor::ReconfigurePcmOutput() -> void {
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
 
     // A passthrough carrier depends on stream and sink only.
     if (alsaPassthroughActive.load(std::memory_order_relaxed) || alsaHandle == nullptr) {
@@ -1757,7 +1970,7 @@ auto cAudioProcessor::ReconfigurePcmOutput() -> void {
 }
 
 auto cAudioProcessor::ReevaluatePassthrough() -> void {
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
     if (alsaHandle == nullptr || streamParams.codecId == AV_CODEC_ID_NONE) {
         return; // the next open reads the mode anyway
     }
@@ -1784,50 +1997,13 @@ auto cAudioProcessor::ReevaluatePassthrough() -> void {
 
 [[nodiscard]] auto cAudioProcessor::ReopenAlsaHandle(snd_pcm_t *&handle, int mode) const -> bool {
     CloseAlsaHandle(handle);
-    if (const int err = snd_pcm_open(&handle, alsaDeviceName.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK | mode);
+    if (const int err = snd_pcm_open(&handle, alsaDevice.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK | mode);
         err < 0) {
-        esyslog("vaapivideo/audio: snd_pcm_open('%s') failed: %s", alsaDeviceName.c_str(), snd_strerror(err));
+        esyslog("vaapivideo/audio: snd_pcm_open('%s') failed: %s", alsaDevice.c_str(), snd_strerror(err));
         handle = nullptr;
         return false;
     }
     return true;
-}
-
-// ============================================================================
-// === PACKET QUEUE ===
-// ============================================================================
-
-auto cAudioProcessor::ClearPacketQueue() -> void {
-    const cMutexLock lock(queueMutex.get());
-    ClearPacketQueueLocked();
-}
-
-auto cAudioProcessor::ClearPacketQueueLocked() -> void {
-    packetQueue = {};
-    publishedQueueSize.store(0, std::memory_order_relaxed);
-}
-
-auto cAudioProcessor::EnqueuePayload(std::span<const uint8_t> payload, int64_t pts) -> void {
-    const std::unique_ptr<AVPacket, FreeAVPacket> packet{av_packet_alloc()};
-    if (!packet || av_new_packet(packet.get(), static_cast<int>(payload.size())) < 0) [[unlikely]] {
-        esyslog("vaapivideo/audio: failed to allocate a %zu-byte packet", payload.size());
-        return;
-    }
-    std::ranges::copy(payload, packet->data);
-    packet->pts = pts;
-    (void)EnqueuePacket(packet.get()); // refcounted: the queued clone shares the buffer
-}
-
-auto cAudioProcessor::FinishPacket() -> void {
-    bool held = false;
-    {
-        const cMutexLock queueLock(queueMutex.get());
-        packetInFlight.store(false, std::memory_order_release);
-        held = outputHeld.load(std::memory_order_acquire);
-    }
-    if (held) [[unlikely]] {
-        ApplyOutputPause(); // PauseOutput() came while this packet was in flight
-    }
 }
 
 // ============================================================================
@@ -1910,8 +2086,8 @@ auto cAudioProcessor::CloseDecoder() -> void {
         const auto frameFormat = static_cast<AVSampleFormat>(frame->format);
         const int frameChannels = frame->ch_layout.nb_channels;
 
-        // The decoded layout is authoritative, the producer only guessed (stereo before the first AAC 5.1 frame).
-        // Action() reopens, as `mutex` must not be waited for under decoderMutex; this frame is dropped.
+        // The decoded layout is authoritative, the producer only guessed (stereo before the first AAC 5.1 frame). The
+        // reopen in Action() costs this frame.
         inputChannels.store(frameChannels, std::memory_order_relaxed);
         const unsigned outChannels = SelectOutputChannels(frameChannels);
         if (outChannels != alsaChannels.load(std::memory_order_relaxed)) {
@@ -2073,8 +2249,7 @@ template <typename T> auto ScaleSamples(std::span<uint8_t> pcm, int volume) noex
             PermuteChannels<int16_t>(pcm, outChannels, packed);
         }
     }
-    // Released for the write: a teardown holds `mutex` while it waits for decoderMutex, but bumps clearGen first
-    // (checked below).
+    // A teardown can slip in here; it has bumped clearGen, checked below.
     decoderMutex.Unlock();
     const bool written = WritePcmToAlsa(pcm, pcmNextPts.load(std::memory_order_relaxed), frames, expectedGen);
     decoderMutex.Lock();
@@ -2342,12 +2517,12 @@ auto cAudioProcessor::WritePassthroughUnit(std::span<const uint8_t> accessUnit, 
     }
     dtsCorelessUnits = 0;
 
-    const size_t bpf = alsaFrameBytes.load(std::memory_order_relaxed);
+    const size_t frameBytes = alsaFrameBytes.load(std::memory_order_relaxed);
     const unsigned rate = alsaSampleRate.load(std::memory_order_relaxed);
-    if (bpf == 0 || rate == 0) {
+    if (frameBytes == 0 || rate == 0) {
         return;
     }
-    const auto frames = static_cast<int64_t>(spdifOutputBuffer.size() / bpf);
+    const auto frames = static_cast<int64_t>(spdifOutputBuffer.size() / frameBytes);
     // A burst leaves with the unit completing it, whose rest may start the next MAT frame: date each burst from its
     // oldest unit, this one's PTS minus the muxer's backlog.
     if (pts != AV_NOPTS_VALUE) {
@@ -2371,12 +2546,6 @@ auto cAudioProcessor::WritePassthroughUnit(std::span<const uint8_t> accessUnit, 
 
 namespace {
 
-/// Largest believable snd_pcm_delay(), 2x the ring: some drivers report stale delays of several seconds for a few
-/// writes after a drop and prepare.
-[[nodiscard]] constexpr auto MaxSaneDelayFrames(unsigned rate) noexcept -> snd_pcm_sframes_t {
-    return static_cast<snd_pcm_sframes_t>(static_cast<uint64_t>(rate) * AUDIO_ALSA_BUFFER_MS * 2 / 1000);
-}
-
 /// snd_pcm_recover() outside a display modeset, as it prepares after an xrun.
 [[nodiscard]] auto RecoverPcm(snd_pcm_t *handle, int err) -> int {
     const cMutexLock lock(&HdmiModesetMutex());
@@ -2389,7 +2558,7 @@ namespace {
                                                    uint32_t expectedGen) -> bool {
     // Serializes write, clock publish and pcmNextPts advance against CloseAlsaDevice() and ResetPlaybackClock().
     // pcmNextPts advances here, not at the call sites, so an era change or a failed write leaves it intact.
-    const cMutexLock lock(mutex.get());
+    const cMutexLock lock(&alsaMutex);
 
     // No old-era bytes into a freshly prepared ring.
     if (clearGen.load(std::memory_order_acquire) != expectedGen) [[unlikely]] {
@@ -2488,8 +2657,8 @@ namespace {
         data = std::span<const uint8_t>(scaledBuffer.data(), scaledBuffer.size());
     }
 
-    const size_t bpf = alsaFrameBytes.load(std::memory_order_relaxed);
-    if (bpf == 0) {
+    const size_t frameBytes = alsaFrameBytes.load(std::memory_order_relaxed);
+    if (frameBytes == 0) {
         return false;
     }
 
@@ -2499,14 +2668,14 @@ namespace {
 
     // ALSA takes whole frames only. PCM drops the trailing sub-frame bytes (imperceptible); passthrough zero-pads,
     // as truncation would corrupt the burst.
-    if (size % bpf != 0) {
+    if (size % frameBytes != 0) {
         if (!passthrough) {
-            size -= size % bpf;
+            size -= size % frameBytes;
             if (size == 0) {
                 return true;
             }
         } else {
-            const size_t aligned = ((size + bpf - 1) / bpf) * bpf;
+            const size_t aligned = ((size + frameBytes - 1) / frameBytes) * frameBytes;
             alignedBuffer.assign(ptr, ptr + size);
             alignedBuffer.resize(aligned, 0);
             ptr = alignedBuffer.data();
@@ -2525,12 +2694,12 @@ namespace {
     //      Cancel(3) would self-join
     // A burst cut by a reset ring restarts at its preamble: its tail alone is noise to the receiver.
     while (offset < size) {
-        const auto frames = static_cast<snd_pcm_sframes_t>((size - offset) / bpf);
+        const auto frames = static_cast<snd_pcm_sframes_t>((size - offset) / frameBytes);
         const snd_pcm_sframes_t written =
             snd_pcm_writei(alsaHandle, ptr + offset, static_cast<snd_pcm_uframes_t>(frames));
 
         if (written > 0) {
-            offset += static_cast<size_t>(written) * bpf;
+            offset += static_cast<size_t>(written) * frameBytes;
             alsaErrorCount.store(0, std::memory_order_relaxed);
             eagainWaits = 0;
             continue;
@@ -2581,7 +2750,7 @@ namespace {
                 isyslog("vaapivideo/audio: ALSA write failed: %s -- reopening the device", snd_strerror(err));
                 reopenTimer.Set();
                 alsaErrorCount.store(0, std::memory_order_relaxed);
-                const cMutexLock lock(mutex.get());
+                const cMutexLock lock(&alsaMutex);
                 ResetPlaybackClock();
                 if (!OpenAlsaDevice()) {
                     esyslog("vaapivideo/audio: failed to reopen the device");
@@ -2593,7 +2762,7 @@ namespace {
         }
 
         if (alsaHandle) {
-            const cMutexLock lock(mutex.get());
+            const cMutexLock lock(&alsaMutex);
             if (snd_pcm_drop(alsaHandle) == 0 && PreparePcm(alsaHandle) == 0) {
                 if (passthrough) {
                     offset = 0;
@@ -2603,11 +2772,11 @@ namespace {
         }
 
         {
-            const cMutexLock lock(mutex.get());
+            const cMutexLock lock(&alsaMutex);
             CloseAlsaHandle(alsaHandle);
             ResetPlaybackClock();
             initialized.store(false, std::memory_order_release);
-            ClearPacketQueue(); // nobody drains it any more, and a full one holds back the mediaplayer's video too
+            ClearQueue(); // nobody drains it any more, and a full one holds back the mediaplayer's video too
         }
         stopping.store(true, std::memory_order_release);
         packetCondition.Broadcast();
@@ -2618,166 +2787,4 @@ namespace {
     }
 
     return true;
-}
-
-// ============================================================================
-// === PAUSE AND EOS DRAIN ===
-// ============================================================================
-
-auto cAudioProcessor::ApplyOutputPause() -> void {
-    const cMutexLock lock(mutex.get());
-    {
-        // The hold may have ended since, or a later hold's packet be in flight. Stable under `mutex`: every release
-        // takes it, and a held worker pops nothing.
-        const cMutexLock queueLock(queueMutex.get());
-        if (!outputHeld.load(std::memory_order_acquire) || packetInFlight.load(std::memory_order_acquire)) {
-            return;
-        }
-    }
-    // Fallback pin for a ring that is not running: the clock as it stands, NOPTS below the start threshold.
-    int64_t pinPts = GetClock();
-    if (alsaHandle && snd_pcm_state(alsaHandle) == SND_PCM_STATE_RUNNING) {
-        // Measured before the pause: afterward the kernel reports 0, and plugin delays are unreliable.
-        snd_pcm_sframes_t delayFrames = -1;
-        if (snd_pcm_delay(alsaHandle, &delayFrames) < 0) {
-            delayFrames = -1;
-        }
-        bool hardwarePaused = false;
-        if (alsaCanPause) {
-            if (const int err = snd_pcm_pause(alsaHandle, 1); err == 0) [[likely]] {
-                hardwarePaused = true;
-            } else {
-                dsyslog("vaapivideo/audio: snd_pcm_pause(pause) failed: %s -- dropping the ring", snd_strerror(err));
-            }
-        }
-        if (!hardwarePaused) {
-            // The ring would play on: lose it, keep the queue.
-            DropAndPreparePcm(alsaHandle);
-            outputDropped.store(true, std::memory_order_release);
-        }
-        // Pin at the sample that left the DAC. An implausible delay keeps the fallback, or its error lasts for the
-        // pause.
-        const int64_t endPts = pcmNextPts.load(std::memory_order_relaxed);
-        const unsigned rate = alsaSampleRate.load(std::memory_order_relaxed);
-        if (endPts != AV_NOPTS_VALUE && rate > 0 && delayFrames >= 0 && delayFrames <= MaxSaneDelayFrames(rate)) {
-            pinPts = endPts - static_cast<int64_t>((static_cast<uint64_t>(delayFrames) * PTSTICKS) / rate);
-        }
-    }
-    clockSequence.fetch_add(1, std::memory_order_acq_rel);
-    playbackPts.store(pinPts, std::memory_order_relaxed);
-    lastClockUpdateMs.store(cTimeMs::Now(), std::memory_order_relaxed);
-    clockPaused.store(true, std::memory_order_relaxed);
-    clockSequence.fetch_add(1, std::memory_order_release);
-}
-
-auto cAudioProcessor::PerformDrain(uint32_t gen, bool passthrough) -> void {
-    // Tails first, then the ring: below its start threshold ALSA never starts on its own, and no write will follow.
-    const cMutexLock lock(mutex.get());
-    if (clearGen.load(std::memory_order_acquire) != gen) {
-        return; // still requested: the worker retries with the current generation
-    }
-    {
-        // Under both locks, so a Clear() (cancels) or a pause (defers; the tail would lift its pin) lands entirely
-        // before or after this drain.
-        const cMutexLock queueLock(queueMutex.get());
-        if (!drainPending || outputHeld.load(std::memory_order_acquire)) {
-            return;
-        }
-        drainPending = false; // packetInFlight carries the depth from here
-    }
-    if (outputDropped.load(std::memory_order_acquire)) {
-        // The drop left pcmNextPts past what was heard: anchored on it, the clock would jump ahead and the presenter
-        // cut the video tail as stale.
-        RecreateParser();
-        eosClockHold.store(true, std::memory_order_release);
-        tsyslog(
-            "vaapivideo/audio: EOS drain -- output dropped since the last write, tail skipped, clock held past EOS");
-        return;
-    }
-    int parserTailBytes = 0;
-    if (parserCtx && codecCtx) {
-        uint8_t *parsedData = nullptr;
-        int parsedSize = 0;
-        const int parsed = av_parser_parse2(parserCtx.get(), parserCodecCtx.get(), &parsedData, &parsedSize, nullptr, 0,
-                                            AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-        if (parsed >= 0 && parsedSize > 0 && parsedData) {
-            parserTailBytes = parsedSize;
-            if (passthrough) {
-                WritePassthroughUnit({parsedData, static_cast<size_t>(parsedSize)}, parserCtx->pts, gen);
-            } else {
-                if (parserCtx->pts != AV_NOPTS_VALUE) {
-                    pcmNextPts.store(parserCtx->pts, std::memory_order_relaxed);
-                }
-                (void)DecodeToPcm({parsedData, static_cast<size_t>(parsedSize)}, parserCtx->pts, gen);
-            }
-        }
-        RecreateParser(); // a flushed parser keeps stale framing state
-    }
-    // Read again: a coreless DTS-HD tail can have switched passthrough to PCM.
-    if (!alsaPassthroughActive.load(std::memory_order_relaxed) && codecCtx) {
-        (void)DecodeToPcm({}, AV_NOPTS_VALUE, gen); // codec + resampler tails
-    }
-    const long started = StartPreparedTail();
-    eosClockHold.store(true, std::memory_order_release);
-    tsyslog("vaapivideo/audio: EOS drain -- parser tail %d bytes, %s, unplayed tail %dms, clock held past EOS",
-            parserTailBytes, started > 0 ? "DAC started by hand" : "DAC already running or ring empty",
-            GetBufferedMs());
-}
-
-[[nodiscard]] auto cAudioProcessor::StartPreparedTail() -> long {
-    // Publishes the clock WritePcmToAlsa() withheld while the DAC stood still, so the tail counts down in
-    // GetPendingWorkSize() and GetSTC() advances.
-    if (!alsaHandle || snd_pcm_state(alsaHandle) != SND_PCM_STATE_PREPARED) {
-        return 0;
-    }
-    // After drop + prepare the delay is stale; the free space tells an empty ring.
-    const snd_pcm_sframes_t available = snd_pcm_avail_update(alsaHandle);
-    const auto ring = static_cast<snd_pcm_sframes_t>(alsaBufferFrames.load(std::memory_order_relaxed));
-    if (available < 0 || ring <= 0 || available >= ring) {
-        return 0;
-    }
-    const snd_pcm_sframes_t delayFrames = ring - available;
-    if (const int err = snd_pcm_start(alsaHandle); err < 0) {
-        dsyslog("vaapivideo/audio: snd_pcm_start for the EOS tail failed: %s", snd_strerror(err));
-        return 0;
-    }
-    const unsigned rate = alsaSampleRate.load(std::memory_order_relaxed);
-    const int64_t endPts = pcmNextPts.load(std::memory_order_relaxed);
-    if (rate == 0 || endPts == AV_NOPTS_VALUE) {
-        return delayFrames;
-    }
-    const auto delay90k = static_cast<int64_t>((static_cast<uint64_t>(delayFrames) * PTSTICKS) / rate);
-    clockSequence.fetch_add(1, std::memory_order_acq_rel);
-    playbackPts.store(endPts - delay90k, std::memory_order_relaxed);
-    lastClockUpdateMs.store(cTimeMs::Now(), std::memory_order_relaxed);
-    clockPaused.store(false, std::memory_order_relaxed);
-    clockSequence.fetch_add(1, std::memory_order_release);
-    return delayFrames;
-}
-
-// ============================================================================
-// === HDMI CARD LOOKUP ===
-// ============================================================================
-
-[[nodiscard]] auto ResolveHdmiAlsaCard(std::string_view alsaDevice) -> int {
-    const std::string name{alsaDevice};
-    snd_pcm_t *pcmRaw = nullptr;
-    if (const int err = snd_pcm_open(&pcmRaw, name.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK); err < 0) {
-        dsyslog("vaapivideo/audio: failed to open '%s' for its card number: %s", name.c_str(), snd_strerror(err));
-        return -1;
-    }
-    const std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm{pcmRaw, snd_pcm_close};
-
-    snd_pcm_info_t *info = nullptr;
-    snd_pcm_info_alloca(&info);
-    if (const int err = snd_pcm_info(pcm.get(), info); err < 0) {
-        dsyslog("vaapivideo/audio: snd_pcm_info('%s') failed: %s", name.c_str(), snd_strerror(err));
-        return -1;
-    }
-    // HDA names its display-audio PCMs "HDMI <n>", DisplayPort ones included.
-    const char *pcmId = snd_pcm_info_get_id(info);
-    if (pcmId == nullptr || std::strstr(pcmId, "HDMI") == nullptr) {
-        return -1;
-    }
-    return snd_pcm_info_get_card(info);
 }

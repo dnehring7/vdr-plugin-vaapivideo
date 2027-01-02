@@ -202,6 +202,8 @@ class cVaapiDummyOsd : public cOsd {
 } // namespace
 
 [[nodiscard]] auto cVaapiOsdProvider::CreateOsd(const int left, const int top, const uint level) -> cOsd * {
+    // A detach would free the display in use here.
+    const cMutexLock lock(&state->mutex);
     // VDR's cOsdProvider::NewOsd() uses the result unchecked, so every failure returns a cVaapiDummyOsd, not nullptr.
     const auto *currentDisplay = GetDisplay();
     if (!currentDisplay || !currentDisplay->IsInitialized()) [[unlikely]] {
@@ -315,21 +317,21 @@ auto cVaapiOsd::Flush() -> void {
     {
         LOCK_PIXMAPS;
         while (auto *pixmap = dynamic_cast<cPixmapMemory *>(RenderPixmaps())) {
-            const cRect vp = pixmap->ViewPort();
+            const cRect viewport = pixmap->ViewPort();
             const uint8_t *src = pixmap->Data();
-            const size_t srcStride = static_cast<size_t>(vp.Width()) * 4;
+            const size_t srcStride = static_cast<size_t>(viewport.Width()) * 4;
 
             // Skins place pixmaps partly off-screen (animated slides); unclamped, the writes would overrun the mapping.
-            const int dstX = std::max(vp.X(), 0);
-            const int dstY = std::max(vp.Y(), 0);
-            const int dstRight = std::min(vp.X() + vp.Width(), fbWidth);
-            const int dstBottom = std::min(vp.Y() + vp.Height(), fbHeight);
+            const int dstX = std::max(viewport.X(), 0);
+            const int dstY = std::max(viewport.Y(), 0);
+            const int dstRight = std::min(viewport.X() + viewport.Width(), fbWidth);
+            const int dstBottom = std::min(viewport.Y() + viewport.Height(), fbHeight);
 
             if (dstX < dstRight && dstY < dstBottom) [[likely]] {
                 const size_t copyBytes = static_cast<size_t>(dstRight - dstX) * 4;
                 uint8_t *dst = pixels + (static_cast<size_t>(dstY) * stride) + (static_cast<size_t>(dstX) * 4);
-                const uint8_t *srcRow =
-                    src + (static_cast<size_t>(dstY - vp.Y()) * srcStride) + (static_cast<size_t>(dstX - vp.X()) * 4);
+                const uint8_t *srcRow = src + (static_cast<size_t>(dstY - viewport.Y()) * srcStride) +
+                                        (static_cast<size_t>(dstX - viewport.X()) * 4);
                 for (int y = dstY; y < dstBottom; ++y) {
                     std::memcpy(dst, srcRow, copyBytes);
                     dst += stride;

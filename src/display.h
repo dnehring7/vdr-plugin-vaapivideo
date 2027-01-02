@@ -49,7 +49,7 @@ struct VideoPlacement {
 [[nodiscard]] auto FitVideoToRect(uint32_t srcWidth, uint32_t srcHeight, const cRect &rect) noexcept -> VideoPlacement;
 
 // ============================================================================
-// === VAAPI DISPLAY ===
+// === DISPLAY ===
 // ============================================================================
 
 /// Zero-copy VAAPI->DRM display: imports decoded surfaces as PRIME framebuffers and flips them at the refresh rate,
@@ -118,8 +118,8 @@ class cVaapiDisplay : public cThread {
     // === LIFECYCLE ===
     // ========================================================================
     /// Bind the planes, cache the DRM property IDs, program @p displayMode and start the thread. Once per object.
-    [[nodiscard]] auto Initialize(int drmFdArg, AVBufferRef *hwDeviceArg, uint32_t crtcIdArg, uint32_t connectorIdArg,
-                                  const drmModeModeInfo &displayMode) -> bool;
+    [[nodiscard]] auto Initialize(int drmFdArg, AVBufferRef *hwDeviceRefArg, uint32_t crtcIdArg,
+                                  uint32_t connectorIdArg, const drmModeModeInfo &displayMode) -> bool;
     [[nodiscard]] auto IsInitialized() const noexcept -> bool; ///< True from Initialize() to Shutdown()
     auto Shutdown() -> void; ///< Stop the thread, disable the CRTC and release everything; idempotent
 
@@ -162,7 +162,7 @@ class cVaapiDisplay : public cThread {
     [[nodiscard]] auto SubmitFrame(std::unique_ptr<VaapiFrame> frame, int timeoutMs = -1) -> bool;
 
     // ========================================================================
-    // === UNDERRUN HINTS ===
+    // === UNDERRUN TRACKING ===
     // ========================================================================
     /// Device paused: the underrun detector ignores the repeats, which are deliberate.
     auto SetDevicePaused(bool enable) noexcept -> void { devicePaused.store(enable, std::memory_order_relaxed); }
@@ -250,8 +250,8 @@ class cVaapiDisplay : public cThread {
     [[nodiscard]] auto GetActiveHdrKind() const noexcept -> StreamHdrKind;
     /// True if 10 bits improve SDR in the active mode: the link carries 10 bpc, or the driver dithers down to 8.
     [[nodiscard]] auto HasDeepColor() const -> bool;
-    /// True if KMS stack and sink EDID both support @p kind (HdrMode::Auto); false for Sdr, which needs no passthrough.
-    [[nodiscard]] auto HasHdrPassthrough(StreamHdrKind kind) const noexcept -> bool;
+    /// True if KMS stack and sink EDID support @p hdrKind (HdrMode::Auto); false for Sdr, which needs no passthrough.
+    [[nodiscard]] auto HasHdrPassthrough(StreamHdrKind hdrKind) const noexcept -> bool;
     /// Request a 10 bpc link for SDR (DeepColorMode::Auto) where the active mode can carry it. A change rides the next
     /// video commit and retrains the link once. Callable before Initialize(), whose first modeset then programs it.
     auto SetDeepColorLink(bool enable) -> void;
@@ -306,7 +306,7 @@ class cVaapiDisplay : public cThread {
         [[nodiscard]] auto operator==(const LinkFormat &) const -> bool = default; ///< Equal requests need no retrain
     };
 
-    /// The OSD part of one commit, from AppendOsd() to AdoptOsd().
+    /// The OSD part of one commit, from AppendOsd() to FinishOsd().
     struct OsdCommit {
         bool detached{};     ///< The bandwidth does not allow the OSD now: it is staged again later
         uint32_t fbId{};     ///< OSD framebuffer in scanout once the commit lands; 0 = none
@@ -383,8 +383,8 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === HDR AND 10-BIT OUTPUT ===
     // ========================================================================
-    /// Add the signaling of @p hdr, which for SDR clears that of HDR, and the link format @p link to @p request.
-    auto AppendColorOutput(cAtomicRequest &request, const HdrStreamInfo &hdr, const LinkFormat &link) const -> void;
+    /// Add the signaling of @p hdrInfo, which for SDR clears that of HDR, and the link format @p link to @p request.
+    auto AppendColorOutput(cAtomicRequest &request, const HdrStreamInfo &hdrInfo, const LinkFormat &link) const -> void;
     /// Fill displayCaps and connectorProps from the @p connector's properties and EDID.
     auto ProbeDisplayCaps(const cDrmProperties &connector) -> void;
 
@@ -401,7 +401,6 @@ class cVaapiDisplay : public cThread {
     // === PRESENTATION ===
     // ========================================================================
     auto AdoptBufferLocked(ScanoutBuffer buffer) -> void; ///< Make it the pendingBuffer: its commit was accepted
-    auto AdoptOsd(const OsdCommit &osd) -> void;          ///< The commit with @p osd was accepted
     /// Add the staged OSD to @p request, clipped to the screen. Over a 10-bit video plane (@p deepScanout) without the
     /// bandwidth for it, a shown OSD is detached, as an omitted plane keeps scanning out.
     [[nodiscard]] auto AppendOsd(cAtomicRequest &request, bool deepScanout) -> OsdCommit;
@@ -412,8 +411,9 @@ class cVaapiDisplay : public cThread {
     /// without a log. @p osdDeepCommit marks an OSD change over a P010 video plane, where EINVAL can mean missing
     /// bandwidth (see osdDeepNeedsModeset).
     [[nodiscard]] auto CommitRequest(cAtomicRequest &request, bool modeset, bool osdDeepCommit = false) -> bool;
+    auto FinishOsd(const OsdCommit &osd, bool landed) -> void; ///< Book the outcome of the commit with @p osd
     /// Export a VAAPI surface as a KMS framebuffer via PRIME; the result takes over the AVFrame reference.
-    [[nodiscard]] auto MapVaapiFrame(std::unique_ptr<VaapiFrame> vaapiFrame) const -> ScanoutBuffer;
+    [[nodiscard]] auto MapVaapiFrame(std::unique_ptr<VaapiFrame> frame) const -> ScanoutBuffer;
     /// Flip to @p buffer, with pending OSD and HDR changes.
     [[nodiscard]] auto PresentBuffer(const ScanoutBuffer &buffer) -> bool;
     auto RepeatFrame() -> void;                 ///< No new frame: keep flip cadence and OSD updates alive
@@ -436,7 +436,7 @@ class cVaapiDisplay : public cThread {
     mutable cMutex bufferMutex; ///< Guards pendingFrames, pendingBuffer, displayedBuffer and the PIP pictures
     mutable cMutex vaDriverMutex;  ///< Serializes the VA driver calls of all users; see GetVaDriverMutex()
     mutable cMutex hdrStateMutex;  ///< Guards the applied HDR state and the link state
-    mutable cMutex osdMutex;       ///< Guards currentOsd, osdDirty, osdGen and shownOsdFbId
+    mutable cMutex osdMutex;       ///< Guards committingOsdFbId, currentOsd, osdDirty, osdGen and shownOsdFbId
     mutable cMutex videoRectMutex; ///< Guards targetVideoRect, videoRect and videoHidden
     mutable cMutex modeMutex; ///< Guards activeMode, modeGen, modeRequest, modeRequestRejected and modeRequestPending
     cCondVar frameSlotCondition; ///< Broadcast on every push, pop and clear of pendingFrames
@@ -457,7 +457,7 @@ class cVaapiDisplay : public cThread {
     std::deque<std::unique_ptr<VaapiFrame>> pendingFrames; ///< Up to DISPLAY_PRERENDER_CAPACITY frames (bufferMutex)
 
     // ========================================================================
-    // === UNDERRUN HINTS ===
+    // === UNDERRUN TRACKING ===
     // ========================================================================
     std::atomic<bool> devicePaused{false};      ///< See SetDevicePaused()
     std::atomic<uint64_t> lastFrameCommitMs{0}; ///< cTimeMs::Now() of the last fresh commit; 0 = none since the switch
@@ -519,8 +519,9 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === OSD ===
     // ========================================================================
-    OsdOverlay currentOsd{}; ///< OSD staged for the next commit (osdMutex)
-    bool osdDirty{};         ///< currentOsd is not committed yet (osdMutex)
+    uint32_t committingOsdFbId{}; ///< OSD framebuffer in the commit under way, for WaitForOsdHidden() (osdMutex)
+    OsdOverlay currentOsd{};      ///< OSD staged for the next commit (osdMutex)
+    bool osdDirty{};              ///< currentOsd is not committed yet (osdMutex)
     /// Bumped on every staged OSD change (osdMutex). A commit clears osdDirty only for the generation it staged, so a
     /// racing SetOsd() stays queued.
     uint64_t osdGen{};

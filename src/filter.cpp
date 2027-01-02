@@ -126,32 +126,33 @@ auto ClassifyHdrKind(const AVFrame *frame) noexcept -> StreamHdrKind {
 }
 
 auto ExtractHdrInfo(const AVFrame *frame) noexcept -> HdrStreamInfo {
-    HdrStreamInfo info{};
-    info.kind = ClassifyHdrKind(frame);
-    if (info.kind == StreamHdrKind::Sdr) {
-        return info; // also the null-frame case
+    HdrStreamInfo hdrInfo{};
+    hdrInfo.kind = ClassifyHdrKind(frame);
+    if (hdrInfo.kind == StreamHdrKind::Sdr) {
+        return hdrInfo; // also the null-frame case
     }
     // The size check guards against header/runtime ABI skew; >= tolerates a larger future layout.
     if (const AVFrameSideData *sideData = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
         sideData != nullptr && sideData->size >= sizeof(AVMasteringDisplayMetadata)) {
-        info.hasMastering = true;
-        std::memcpy(&info.mastering, sideData->data, sizeof(info.mastering));
+        hdrInfo.hasMastering = true;
+        std::memcpy(&hdrInfo.mastering, sideData->data, sizeof(hdrInfo.mastering));
     }
     if (const AVFrameSideData *sideData = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
         sideData != nullptr && sideData->size >= sizeof(AVContentLightMetadata)) {
-        info.hasContentLight = true;
-        std::memcpy(&info.contentLight, sideData->data, sizeof(info.contentLight));
+        hdrInfo.hasContentLight = true;
+        std::memcpy(&hdrInfo.contentLight, sideData->data, sizeof(hdrInfo.contentLight));
     }
-    return info;
+    return hdrInfo;
 }
 
 auto FrameFormatOf(const AVFrame *frame) noexcept -> FrameFormat {
     return {.colorRange = frame->color_range,
+            .colorspace = frame->colorspace,
+            .hdrKind = ClassifyHdrKind(frame),
             .height = frame->height,
-            .matrix = frame->colorspace,
             .pixelFormat = ResolveSwPixelFormat(frame),
-            .sarDen = frame->sample_aspect_ratio.den,
-            .sarNum = frame->sample_aspect_ratio.num,
+            .sampleAspectDen = frame->sample_aspect_ratio.den,
+            .sampleAspectNum = frame->sample_aspect_ratio.num,
             .width = frame->width};
 }
 
@@ -173,10 +174,10 @@ auto ShowFieldAsFrame(AVCodecID codecId, AVFrame *frame) noexcept -> bool {
         return false;
     }
     frame->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
-    const AVRational sar = frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0
-                               ? frame->sample_aspect_ratio
-                               : AVRational{.num = 1, .den = 1};
-    frame->sample_aspect_ratio = av_mul_q(sar, AVRational{.num = 1, .den = 2});
+    const AVRational sampleAspect = frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0
+                                        ? frame->sample_aspect_ratio
+                                        : AVRational{.num = 1, .den = 1};
+    frame->sample_aspect_ratio = av_mul_q(sampleAspect, AVRational{.num = 1, .den = 2});
     return true;
 }
 
@@ -285,12 +286,12 @@ struct SourceFormat {
     for (int rank = firstRank; rank < CONFIG_VPP_DEINT_MODE_COUNT;
          ++rank) { // best supported mode no better than the limit
         if (supported(rank)) {
-            return VppDeintModeArg(static_cast<VppDeintMode>(rank));
+            return VppDeintModeName(static_cast<VppDeintMode>(rank));
         }
     }
     for (int rank = CONFIG_VPP_DEINT_MODE_COUNT - 1; rank >= 0; --rank) { // none: the cheapest one on offer
         if (supported(rank)) {
-            return VppDeintModeArg(static_cast<VppDeintMode>(rank));
+            return VppDeintModeName(static_cast<VppDeintMode>(rank));
         }
     }
     return gpuMode;
@@ -474,14 +475,14 @@ struct SourceFormat {
 }
 
 /// scale_vaapi for SDR output: full-range RGB for x2rgb10le, else limited-range BT.709. iHD picks the input matrix by
-/// the primaries alone, and takes untagged ones for BT.601, so they are set to fit @p matrix. BT.709 output names its
-/// own, as it would inherit the input's and shift the colors of SD. A @p width and @p height of 0 keep the input's.
-[[nodiscard]] auto SdrScaleFilter(AVColorSpace matrix, uint32_t width, uint32_t height, std::string_view mode,
+/// the primaries alone, and takes untagged ones for BT.601, so they are set to fit @p colorspace. BT.709 output names
+/// its own, as it would inherit the input's and shift the colors of SD. A @p width and @p height of 0 keep the input's.
+[[nodiscard]] auto SdrScaleFilter(AVColorSpace colorspace, uint32_t width, uint32_t height, std::string_view mode,
                                   std::string_view pixelFormat) -> std::string {
     const char *primaries = "bt470bg";
-    if (matrix == AVCOL_SPC_BT709) {
+    if (colorspace == AVCOL_SPC_BT709) {
         primaries = "bt709";
-    } else if (matrix == AVCOL_SPC_BT2020_NCL || matrix == AVCOL_SPC_BT2020_CL) {
+    } else if (colorspace == AVCOL_SPC_BT2020_NCL || colorspace == AVCOL_SPC_BT2020_CL) {
         primaries = "bt2020";
     }
     return std::format("setparams=color_primaries={},scale_vaapi=w={}:h={}:mode={}:format={}{}", primaries, width,
@@ -556,8 +557,8 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     // 1088, not 1080: MPEG-2/H.264 pad the height to 16-px macroblocks.
     const bool isUhd = (srcWidth > 1920 || srcHeight > 1088);
     const bool isSoftwareDecode = (srcPixelFormat != AV_PIX_FMT_VAAPI);
-    // A deeper source for 10-bit output keeps its low bits in system memory; an NV12 step would drop them.
-    const bool keepDepth = params.deepOutput && IsFrameBitDepthAtLeast(firstFrame, 9);
+    // A deeper source for HDR or 10-bit output keeps its low bits in system memory; an NV12 step would drop them.
+    const bool keepDepth = (params.hdrPassthrough || params.deepOutput) && IsFrameBitDepthAtLeast(firstFrame, 9);
     // RGB has no matrix. Left to the format filters, swscale would convert it with the one of BT.601, unnoticed.
     const AVPixFmtDescriptor *srcDescriptor = av_pix_fmt_desc_get(srcPixelFormat);
     const bool isRgbSource =
@@ -589,13 +590,13 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     } else {
         // BT.601 is converted to BT.709 in a small pass ahead of one that crops or scales, as iHD rounds the matrix so
         // coarsely there that it tints the grays. Its conversion to RGB does not.
-        AVColorSpace matrix = isRgbSource ? AVCOL_SPC_BT709 : firstFrame->colorspace;
-        if ((matrix == AVCOL_SPC_BT470BG || matrix == AVCOL_SPC_SMPTE170M) && (needsResize || wantsCrop) &&
+        AVColorSpace colorspace = isRgbSource ? AVCOL_SPC_BT709 : firstFrame->colorspace;
+        if ((colorspace == AVCOL_SPC_BT470BG || colorspace == AVCOL_SPC_SMPTE170M) && (needsResize || wantsCrop) &&
             !params.deepRgb) {
-            convertFilter = SdrScaleFilter(matrix, 0, 0, vppScaleMode, pixelFormat);
-            matrix = AVCOL_SPC_BT709;
+            convertFilter = SdrScaleFilter(colorspace, 0, 0, vppScaleMode, pixelFormat);
+            colorspace = AVCOL_SPC_BT709;
         }
-        scaleFilter = SdrScaleFilter(matrix, fit.width, fit.height, vppScaleMode, pixelFormat);
+        scaleFilter = SdrScaleFilter(colorspace, fit.width, fit.height, vppScaleMode, pixelFormat);
     }
     // Nothing to scale, crop or convert: behind a node that rendered the picture anew (a deinterlacer, an upload), the
     // scaler would only copy it, 50 times a second for 1080i on a 1080p screen.
@@ -685,8 +686,9 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const std::string cropFilter = std::format("crop={}:{}:{}:{}", fit.cropWidth, fit.cropHeight, fit.cropX, fit.cropY);
 
     if (isRgbSource) {
-        softwareFilters.push_back(
-            std::format("scale=out_color_matrix=bt709:out_range=tv,format={}", keepDepth ? "yuv420p10le" : "yuv420p"));
+        softwareFilters.push_back(std::format("scale=out_color_matrix={}:out_range=tv,format={}",
+                                              params.hdrPassthrough ? "bt2020" : "bt709",
+                                              keepDepth ? "yuv420p10le" : "yuv420p"));
     }
     if (useSwPost) {
         // --- Software post-processing: one download, one hwupload ---
@@ -746,7 +748,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
                 // whole graph. A temporal fallback adds 1-2 frames of latency, which trick's continuous frame flow
                 // absorbs.
                 const std::string_view deintMode = ClampDeintMode(
-                    VppDeintModeArg(VppDeintMode::Bob), static_cast<int>(VppDeintMode::Bob), params.deintModeMask);
+                    VppDeintModeName(VppDeintMode::Bob), static_cast<int>(VppDeintMode::Bob), params.deintModeMask);
                 filters.push_back(std::format("deinterlace_vaapi=mode={}:rate=frame:auto=1", deintMode));
             } else if (!frameRateDeint && hasHwDeint) {
                 // auto=1 passes progressive frames through, so progressive_frame toggles per GOP need no rebuild.
@@ -758,7 +760,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
 
         if (isSoftwareDecode) {
             // An 8-bit source goes up as NV12 even for 10-bit output, as scale_vaapi widens it.
-            softwareFilters.emplace_back((params.hdrPassthrough || keepDepth) ? "format=p010le" : "format=nv12");
+            softwareFilters.emplace_back(keepDepth ? "format=p010le" : "format=nv12");
             if (wantsCrop) {
                 softwareFilters.push_back(cropFilter);
             }
@@ -900,11 +902,11 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const bool chainDeinterlaces = interlaced && !params.stillPicture && (useSwPost || isSoftwareDecode || hasHwDeint);
     const std::string fpsLabel =
         fpsDeclared ? std::format("@{:.3f}Hz", static_cast<double>(fpsNum) / fpsDen) : std::string{};
-    const std::string sarLabel = sampleAspect.num != sampleAspect.den
-                                     ? std::format(" SAR {}:{}", sampleAspect.num, sampleAspect.den)
-                                     : std::string{};
+    const std::string sampleAspectLabel = sampleAspect.num != sampleAspect.den
+                                              ? std::format(" SAR {}:{}", sampleAspect.num, sampleAspect.den)
+                                              : std::string{};
     const std::string summary =
-        std::format("{}x{}{}{} -> {}x{} {}, format={}{}{}", srcWidth, srcHeight, fpsLabel, sarLabel, fit.width,
+        std::format("{}x{}{}{} -> {}x{} {}, format={}{}{}", srcWidth, srcHeight, fpsLabel, sampleAspectLabel, fit.width,
                     fit.height, params.hdrPassthrough ? StreamHdrKindName(params.hdrInfo.kind) : "SDR", pixelFormat,
                     chainDeinterlaces ? ", deinterlaced" : "", cadenceTag);
     // The source args carry what the summary leaves out: pixel format, time base, color matrix and range.
@@ -1097,26 +1099,9 @@ cVppContext::~cVppContext() noexcept {
     framesRef.reset(); // the last reference destroys the surfaces, which needs the lock too
 }
 
-auto cVppContext::CanBlendAlpha() const -> bool {
-    const cMutexLock lock(vaDriverMutex);
-    VAProcPipelineCaps caps{};
-    if (const VAStatus status = vaQueryVideoProcPipelineCaps(vaDisplay, vaContext, nullptr, 0, &caps);
-        status != VA_STATUS_SUCCESS) [[unlikely]] {
-        dsyslog("vaapivideo/filter: vaQueryVideoProcPipelineCaps failed: %s", vaErrorStr(status));
-        return false;
-    }
-    return (caps.blend_flags & VA_BLEND_GLOBAL_ALPHA) != 0;
-}
-
-auto cVppContext::GetSurface(AVFrame *frame) -> int {
-    const cMutexLock lock(vaDriverMutex);
-    return av_hwframe_get_buffer(framesRef.get(), frame, 0);
-}
-
-auto cVppContext::HasFormat(AVPixelFormat swFormat, int width, int height) const -> bool {
-    const auto *frames = HwFramesContextOf(framesRef.get());
-    return frames->sw_format == swFormat && frames->width == width && frames->height == height;
-}
+// ============================================================================
+// === LIFECYCLE ===
+// ============================================================================
 
 auto cVppContext::Initialize(AVBufferRef *hwDeviceRef, AVPixelFormat swFormat, int width, int height, int surfaceCount)
     -> std::string {
@@ -1148,6 +1133,31 @@ auto cVppContext::Initialize(AVBufferRef *hwDeviceRef, AVPixelFormat swFormat, i
         return std::format("context: {}", vaErrorStr(status));
     }
     return {};
+}
+
+// ============================================================================
+// === RENDERING ===
+// ============================================================================
+
+auto cVppContext::CanBlendAlpha() const -> bool {
+    const cMutexLock lock(vaDriverMutex);
+    VAProcPipelineCaps caps{};
+    if (const VAStatus status = vaQueryVideoProcPipelineCaps(vaDisplay, vaContext, nullptr, 0, &caps);
+        status != VA_STATUS_SUCCESS) [[unlikely]] {
+        dsyslog("vaapivideo/filter: vaQueryVideoProcPipelineCaps failed: %s", vaErrorStr(status));
+        return false;
+    }
+    return (caps.blend_flags & VA_BLEND_GLOBAL_ALPHA) != 0;
+}
+
+auto cVppContext::GetSurface(AVFrame *frame) -> int {
+    const cMutexLock lock(vaDriverMutex);
+    return av_hwframe_get_buffer(framesRef.get(), frame, 0);
+}
+
+auto cVppContext::HasFormat(AVPixelFormat swFormat, int width, int height) const -> bool {
+    const auto *frames = HwFramesContextOf(framesRef.get());
+    return frames->sw_format == swFormat && frames->width == width && frames->height == height;
 }
 
 auto cVppContext::Render(const AVFrame *output, std::span<VAProcPipelineParameterBuffer> layers) -> VAStatus {

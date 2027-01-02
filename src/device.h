@@ -85,7 +85,7 @@ struct StreamModeRequest {
 };
 
 // ============================================================================
-// === VAAPI DEVICE ===
+// === DEVICE ===
 // ============================================================================
 
 /// Primary VDR output device: demuxes PES, decodes via VAAPI, and renders over DRM/KMS. With `--detached` the hardware
@@ -110,7 +110,7 @@ class cVaapiDevice : public cDevice {
     auto Detach() -> bool;
     /// Latch the device arguments and attach the hardware now, or with @p deferred at the first primary promotion or
     /// ATTA.
-    [[nodiscard]] auto Initialize(std::string_view drmPathArg, std::string_view audioDeviceArg,
+    [[nodiscard]] auto Initialize(std::string_view drmPathArg, std::string_view alsaDeviceArg,
                                   std::string_view connectorNameFilter = {}, bool deferred = false) -> bool;
     /// True once the hardware is attached: the acquire that makes the decoder, display and audio pointers safe to read.
     /// Not Ready(), VDR's startup poll.
@@ -192,10 +192,10 @@ class cVaapiDevice : public cDevice {
     [[nodiscard]] auto IsMediaplayerTrickDue() const noexcept -> bool;
     /// Open the codecs from the demuxer's stream descriptors. False when the hardware is not attached or the video
     /// codec fails; an audio codec failure degrades to video-only.
-    [[nodiscard]] auto OpenForMediaplayer(const VideoStreamInfo &video, const AudioStreamInfo &audio) -> bool;
+    [[nodiscard]] auto OpenForMediaplayer(const VideoStreamInfo &videoInfo, const AudioStreamInfo &audioInfo) -> bool;
     /// Switch only the audio path to a new stream; false on codec/ALSA failure. Demux thread only; FlushForSeek() must
     /// follow to re-anchor.
-    [[nodiscard]] auto ReopenMediaplayerAudio(const AudioStreamInfo &audio) -> bool;
+    [[nodiscard]] auto ReopenMediaplayerAudio(const AudioStreamInfo &audioInfo) -> bool;
     /// Flush the parser's held AU, the codec reorder buffer and the temporal-filter hold into the present reserve, and
     /// drain the audio tails. Safe with packets still queued, which the decode thread takes first.
     auto RequestEosDrain() -> void;
@@ -297,7 +297,7 @@ class cVaapiDevice : public cDevice {
     /// Arm @p request, due for PollPendingDisplayMode() at @p dueMs (non-zero): the end of its stability window, or the
     /// cooldown boundary of a throttled switch.
     auto ArmModeLocked(const StreamModeRequest &request, uint64_t nowMs, uint64_t dueMs) -> void;
-    /// Disarm the stability window. With ArmModeLocked() the only writer, so due time and modeCandidate agree.
+    /// Disarm the stability window. With ArmModeLocked() the only writer, so due time and armedModeRequest agree.
     auto DisarmModeLocked() -> void;
     auto ResetDisplayModeLocked(uint64_t nowMs) -> void; ///< Back to defaultMode where mode switching is not in charge
     [[nodiscard]] auto SelectStereoTwinLocked(const drmModeModeInfo &mode) const
@@ -306,8 +306,8 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === STILL PICTURES ===
     // ========================================================================
-    /// Whether a still of @p kind may go out as HDR: hdrMode, the KMS prerequisites and (Auto) the sink's EDID.
-    [[nodiscard]] auto IsHdrStillAllowed(StreamHdrKind kind) const noexcept -> bool;
+    /// Whether a still of @p hdrKind may go out as HDR: hdrMode, the KMS prerequisites and (Auto) the sink's EDID.
+    [[nodiscard]] auto IsHdrStillAllowed(StreamHdrKind hdrKind) const noexcept -> bool;
     [[nodiscard]] auto PaintHeldStillLocked() -> bool; ///< Queue the held still for the current mode (stillMutex held)
     auto PollHeldStill() -> void; ///< Decoder tick: repaint the held still and radio splash a mode change dropped
 
@@ -316,9 +316,6 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     [[nodiscard]] auto AttachHardware() -> bool; ///< Open the hardware, start the subsystems; refuses a double attach
     auto CloseHardware() -> void;                ///< Close VAAPI device reference and DRM file descriptor
-    /// Start audio, display, decoder, ambient light and PIP; after a failure DestroySubsystems() clears the rest.
-    [[nodiscard]] auto CreateSubsystems() -> bool;
-    auto DestroySubsystems() -> void; ///< Shut down the subsystems in dependency order
     auto DetachHardware() -> void; ///< Release DRM/VAAPI/ALSA/OSD for SetPlayMode(pmExtern); cControl and the VT stay
     /// Open the DRM fd and the VAAPI device and read the GPU's capabilities; after a failure CloseHardware() clears the
     /// rest.
@@ -329,10 +326,17 @@ class cVaapiDevice : public cDevice {
     [[nodiscard]] auto SelectDrmConnector()
         -> bool; ///< Scan connectors, pick a display mode, and store crtcId/connectorId
     /// Validate one connector and latch crtcId, connectorId, connectorName and the modes. Without @p allowModeFallback
-    /// only with the --resolution mode, so a partial cached mode list cannot lock in another one before the full EDID
+    /// only with the `--resolution` mode, so a partial cached mode list cannot lock in another one before the full EDID
     /// probe finds it.
     [[nodiscard]] auto TryAcceptConnector(const drmModeConnector &connector, const drmModeRes &resources,
                                           bool allowModeFallback) -> bool;
+
+    // ========================================================================
+    // === SUBSYSTEMS ===
+    // ========================================================================
+    /// Start audio, display, decoder, ambient light and PIP; after a failure DestroySubsystems() clears the rest.
+    [[nodiscard]] auto CreateSubsystems() -> bool;
+    auto DestroySubsystems() -> void; ///< Shut down the subsystems in dependency order
 
     // ========================================================================
     // === AUDIO CODEC DETECTION ===
@@ -344,33 +348,33 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === PES TIMELINE ===
     // ========================================================================
-    /// Map @p pts back to the 33-bit domain VDR and the stream count in. Mediaplayer positions pass unchanged.
-    [[nodiscard]] auto ToPesDomain(int64_t pts) const noexcept -> int64_t;
     /// Place a 33-bit PES @p pts next to the last PES of either stream, so the 26.5 h wrap is no jump downstream. May
     /// go below 0 right after a wrap; NOPTS passes.
     [[nodiscard]] auto UnwrapPesPts(int64_t pts) noexcept -> int64_t;
+    /// Map @p pts back to the 33-bit domain VDR and the stream count in. Mediaplayer positions pass unchanged.
+    [[nodiscard]] auto WrapPesPts(int64_t pts) const noexcept -> int64_t;
 
     // ========================================================================
-    // === PLAYBACK CONTROL ===
+    // === FLUSH AND DRAIN ===
     // ========================================================================
+#if APIVERSNUM >= 30014
+    auto CancelEosDrain(const char *by) noexcept -> void; ///< End DrainDevice(); logs @p by if a drain was pending
+#endif
     /// Drop everything queued and the codec state, keep the hardware. Clear() without its log line, which would come
     /// once per channel change and bury the unexpected callers.
     auto FlushPlayback() -> void;
     /// Empty decoder, display and audio. @p forSeek stays in the stream, see cVaapiDecoder::FlushForSeek().
     auto FlushSubsystems(bool forSeek) -> void;
+    /// Reset the drain state on replay data after DrainDevice(), so the real EOF requests its own codec drain. A
+    /// growing recording can hit EOF and resume without a Clear().
+    auto NoteDataAfterEosDrain() noexcept -> void;
 
     // ========================================================================
     // === REPLAY FEED ===
     // ========================================================================
-#if APIVERSNUM >= 30014
-    auto CancelEosDrain(const char *by) noexcept -> void; ///< End DrainDevice(); logs @p by if a drain was pending
-#endif
     /// Poll() gate: true when the decoder can take another packet. Trick mode (@p currentSpeed != 0) also waits for the
     /// per-frame pacing timer; normal play also checks the audio high-water and the trick-exit grace.
     [[nodiscard]] auto HasFeedSpace(int currentSpeed) const -> bool;
-    /// Reset the drain state on replay data after DrainDevice(), so the real EOF requests its own codec drain. A
-    /// growing recording can hit EOF and resume without a Clear().
-    auto NoteDataAfterEosDrain() noexcept -> void;
     /// PlayAudio()'s trick branch for an audio-only replay: paces cDvbPlayer's feed and latches the step PTS for
     /// GetSTC(). 0 while the step is not due.
     [[nodiscard]] auto PlayTrickAudio(const uchar *Data, int Length) -> int;
@@ -440,22 +444,23 @@ class cVaapiDevice : public cDevice {
     // === DISPLAY MODE ===
     // ========================================================================
     // The plain members are guarded by displayModeMutex.
+    /// cTimeMs::Now() at which armedModeRequest is due; 0 = none. Atomic, so the decode-loop poll takes no mutex.
+    std::atomic<uint64_t> armedModeDueMs{0};
+    StreamModeRequest armedModeRequest{}; ///< Format currently aging toward the stability gate
+    uint64_t armedModeSinceMs{};          ///< When armedModeRequest was first observed (0 = none pending)
     /// Full mode list of the selected connector. Not re-enumerated while attached: a fresh drmModeGetConnector() forces
     /// DDC and costs 100-500 ms per port (seconds on a CEC-standby sink).
     std::vector<drmModeModeInfo> connectorModes;
-    drmModeModeInfo defaultMode{};   ///< Mode of the first modeset: matcher fallback, ResetDisplayMode() target
-    uint64_t lastModeChangeMs{};     ///< cTimeMs::Now() of the last applied change; enforces the minimum interval
-    StreamModeRequest lastRequest{}; ///< Last published format; replayed by ReevaluateDisplayMode()
-    PlaybackSource lastRequestSource{PlaybackSource::LiveTv}; ///< Source that published lastRequest
+    drmModeModeInfo defaultMode{};       ///< Mode of the first modeset: matcher fallback, ResetDisplayMode() target
+    uint64_t lastModeChangeMs{};         ///< cTimeMs::Now() of the last applied change; enforces the minimum interval
+    StreamModeRequest lastModeRequest{}; ///< Last published format; replayed by ReevaluateDisplayMode()
+    PlaybackSource lastModeSource{PlaybackSource::LiveTv}; ///< Source that published lastModeRequest
     std::atomic<uint32_t> mediaStereo3d{0}; ///< 3D layout the open mediaplayer file declares (DRM_MODE_FLAG_3D_*)
-    StreamModeRequest modeCandidate{};      ///< Format currently aging toward the stability gate
-    /// cTimeMs::Now() at which modeCandidate is due; 0 = nothing armed. Atomic, so the decode-loop poll takes no mutex.
-    std::atomic<uint64_t> modeCandidateDueMs{0};
     std::vector<DisplayModeCandidate> modeCandidates; ///< connectorModes digested for matching
-    uint64_t modeCandidateSinceMs{};                  ///< When modeCandidate was first observed (0 = none pending)
     /// cTimeMs::Now() at which an idle output returns to defaultMode; 0 = disarmed. For playback that ends into a
     /// source that decodes nothing (radio, scrambled, no free tuner) and so publishes no format.
     std::atomic<uint64_t> modeIdleRestoreDueMs{0};
+    std::atomic<uint64_t> osdModeGen{0}; ///< Mode generation GetOsdSize() last logged
 
     // ========================================================================
     // === MEDIAPLAYER FEED ===
@@ -476,7 +481,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === HARDWARE ===
     // ========================================================================
-    std::string audioDevice;           ///< ALSA device name
+    std::string alsaDevice;            ///< ALSA device name
     uint32_t connectorId{};            ///< DRM connector ID
     std::string connectorName;         ///< Selected connector: -c or auto-latched; empty = auto
     bool connectorUserSupplied{false}; ///< From -c: connectorName stays; DetachHardware() clears only a latched one
@@ -513,7 +518,7 @@ class cVaapiDevice : public cDevice {
     uint16_t lastHandledAudioPid{};           ///< PID of the last handled hook; dedups PMT-churn repeats
     eTrackType lastHandledAudioTrack{ttNone}; ///< Track of the last handled hook; dedups PMT-churn repeats
     /// Last confirmed audio codec. Survives Clear(): a re-detect after a scrub logs nothing. A track change clears it.
-    std::atomic<AVCodecID> prevAudioCodec{AV_CODEC_ID_NONE};
+    std::atomic<AVCodecID> prevAudioCodecId{AV_CODEC_ID_NONE};
 
     // ========================================================================
     // === PES TIMELINE ===
@@ -521,15 +526,22 @@ class cVaapiDevice : public cDevice {
     std::atomic<int64_t> pesPtsReference{AV_NOPTS_VALUE}; ///< Last PES PTS, unwrapped; AV_NOPTS_VALUE = start over
 
     // ========================================================================
+    // === FLUSH AND DRAIN ===
+    // ========================================================================
+    std::atomic<unsigned> clearsSinceLog{0}; ///< Clear()s coalesced since the last burst log
+#if APIVERSNUM >= 30014
+    std::atomic<uint64_t> eosDrainSinceMs{0}; ///< Time of the drain request; 0 = none, DEVICE_EOS_DRAIN_REPORTED = done
+#endif
+    std::atomic<uint64_t> lastClearLogMs{0}; ///< cTimeMs::Now() of the last Clear() log line (rate limit)
+    std::atomic<uint64_t> lastFlushMs{0};    ///< cTimeMs::Now() of the last FlushPlayback() (diagnostic)
+
+    // ========================================================================
     // === PLAYBACK CONTROL ===
     // ========================================================================
-    std::atomic<int> audioVolume{255};       ///< Last SetVolumeDevice() value; survives DETA for the next renderer
-    std::atomic<unsigned> clearsSinceLog{0}; ///< Clear()s coalesced since the last burst log
+    std::atomic<int> audioVolume{255}; ///< Last SetVolumeDevice() value; survives DETA for the next renderer
     /// One-shot, live only: release the first keyframe AU with its last PES chunk instead of waiting for the next
     /// picture's start code. See PlayVideo().
     std::atomic<bool> firstReleasePending{false};
-    std::atomic<uint64_t> lastClearLogMs{0};               ///< cTimeMs::Now() of the last Clear() log line (rate limit)
-    std::atomic<uint64_t> lastFlushMs{0};                  ///< cTimeMs::Now() of the last FlushPlayback() (diagnostic)
     std::atomic<bool> liveMode{false};                     ///< True in Transfer Mode (live TV)
     std::atomic<bool> paused{false};                       ///< True while frozen via Freeze()
     std::atomic<bool> rawVolumePending{false};             ///< MakePrimaryDevice(true): the next volume is the raw one
@@ -539,9 +551,6 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === REPLAY FEED ===
     // ========================================================================
-#if APIVERSNUM >= 30014
-    std::atomic<uint64_t> eosDrainSinceMs{0}; ///< Time of the drain request; 0 = none, DEVICE_EOS_DRAIN_REPORTED = done
-#endif
 #if APIVERSNUM < 30014
     /// PTS of the last replay audio PES queued, 90 kHz: PlayAudio() drops an exact repeat, which is cDvbPlayer's EOF
     /// re-push. From API 30014 on Drain() plays the tail out and nothing is re-pushed.
@@ -571,11 +580,6 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     StreamStartTrace startTrace; ///< Device-side stream-start milestones; decoder, audio and display share its epoch
     std::atomic<uint32_t> traceVideoPesCount{0}; ///< Video PES since Arm(): how deep into a GOP the switch landed
-
-    // ========================================================================
-    // === OSD ===
-    // ========================================================================
-    std::atomic<uint64_t> osdModeGen{0}; ///< Mode generation GetOsdSize() last logged
 
     // ========================================================================
     // === SUBSYSTEMS ===

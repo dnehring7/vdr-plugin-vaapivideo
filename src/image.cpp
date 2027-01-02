@@ -106,9 +106,9 @@ struct StillLoadAbort {
     const std::atomic<bool> *stopFlag{nullptr};      ///< Player shutdown
 };
 
-/// Software decoder for @p codec. AV1 by name: the native decoder only drives a hardware accelerator.
-[[nodiscard]] auto FindStillDecoder(AVCodecID codec) -> const AVCodec * {
-    if (codec == AV_CODEC_ID_AV1) {
+/// Software decoder for @p codecId. AV1 by name: the native decoder only drives a hardware accelerator.
+[[nodiscard]] auto FindStillDecoder(AVCodecID codecId) -> const AVCodec * {
+    if (codecId == AV_CODEC_ID_AV1) {
         constexpr std::array<const char *, 2> kAv1Decoders{{"libdav1d", "libaom-av1"}};
         for (const char *name : kAv1Decoders) {
             if (const AVCodec *decoder = avcodec_find_decoder_by_name(name); decoder != nullptr) {
@@ -117,7 +117,7 @@ struct StillLoadAbort {
         }
         return nullptr;
     }
-    return avcodec_find_decoder(codec);
+    return avcodec_find_decoder(codecId);
 }
 
 /// Opened software decoder for @p codecpar; nullptr on failure (logged).
@@ -429,8 +429,9 @@ namespace {
     const bool swapsAxes = orientation.starts_with("transpose");
     int64_t shownWidth = decoded->width;
     const int64_t shownHeight = decoded->height;
-    if (const AVRational sar = decoded->sample_aspect_ratio; sar.num > 0 && sar.den > 0 && sar.num != sar.den) {
-        shownWidth = std::max<int64_t>(1, av_rescale(shownWidth, sar.num, sar.den));
+    if (const AVRational sampleAspect = decoded->sample_aspect_ratio;
+        sampleAspect.num > 0 && sampleAspect.den > 0 && sampleAspect.num != sampleAspect.den) {
+        shownWidth = std::max<int64_t>(1, av_rescale(shownWidth, sampleAspect.num, sampleAspect.den));
     }
     const int64_t uprightWidth = swapsAxes ? shownHeight : shownWidth;
     const int64_t uprightHeight = swapsAxes ? shownWidth : shownHeight;
@@ -874,7 +875,7 @@ auto AllocateBlackCanvas(int width, int height, AVPixelFormat format) -> std::un
     return canvas;
 }
 
-auto CanDecodeStill(AVCodecID codec) -> bool { return FindStillDecoder(codec) != nullptr; }
+auto CanDecodeStill(AVCodecID codecId) -> bool { return FindStillDecoder(codecId) != nullptr; }
 
 auto LoadStillFromDemuxer(AVFormatContext *formatCtx, std::string_view uri, const std::atomic<bool> *stopFlag,
                           const std::atomic<bool> *interruptFlag) -> std::shared_ptr<const StillImage> {

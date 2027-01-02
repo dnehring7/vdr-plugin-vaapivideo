@@ -188,11 +188,11 @@ constexpr auto PROBE_DECODE_PROFILES = std::to_array<DecodeProbe>({
 });
 
 /// True if the driver offers full hardware decode (the VLD entrypoint) for @p profile.
-[[nodiscard]] auto HasVldDecode(VADisplay display, VAProfile profile) -> bool {
+[[nodiscard]] auto HasVldDecode(VADisplay vaDisplay, VAProfile profile) -> bool {
     // Some drivers report a count larger than the buffer, or refuse a profile they do not know.
-    std::vector<VAEntrypoint> entrypoints(static_cast<size_t>(std::max(vaMaxNumEntrypoints(display), 0)));
+    std::vector<VAEntrypoint> entrypoints(static_cast<size_t>(std::max(vaMaxNumEntrypoints(vaDisplay), 0)));
     int count = 0;
-    if (vaQueryConfigEntrypoints(display, profile, entrypoints.data(), &count) != VA_STATUS_SUCCESS) {
+    if (vaQueryConfigEntrypoints(vaDisplay, profile, entrypoints.data(), &count) != VA_STATUS_SUCCESS) {
         return false;
     }
     entrypoints.resize(std::min(static_cast<size_t>(std::max(count, 0)), entrypoints.size()));
@@ -212,7 +212,7 @@ constexpr auto PROBE_DECODE_PROFILES = std::to_array<DecodeProbe>({
 }
 
 /// Print the decode matrix.
-auto ProbeDecodeProfiles(VADisplay display) -> void {
+auto ProbeDecodeProfiles(VADisplay vaDisplay) -> void {
     PrintSection("VAAPI: hardware decoding");
     VAProfile prev = VAProfileNone;
     unsigned int formats = 0;
@@ -225,8 +225,8 @@ auto ProbeDecodeProfiles(VADisplay display) -> void {
             std::array<VAConfigAttrib, 3> attributes{{{.type = VAConfigAttribRTFormat, .value = 0},
                                                       {.type = VAConfigAttribMaxPictureWidth, .value = 0},
                                                       {.type = VAConfigAttribMaxPictureHeight, .value = 0}}};
-            if (HasVldDecode(display, row.profile) &&
-                vaGetConfigAttributes(display, row.profile, VAEntrypointVLD, attributes.data(),
+            if (HasVldDecode(vaDisplay, row.profile) &&
+                vaGetConfigAttributes(vaDisplay, row.profile, VAEntrypointVLD, attributes.data(),
                                       static_cast<int>(attributes.size())) == VA_STATUS_SUCCESS) {
                 const auto &[rt, width, height] = attributes;
                 formats = rt.value == VA_ATTRIB_NOT_SUPPORTED ? 0U : rt.value;
@@ -253,21 +253,21 @@ constexpr int PROBE_SURFACE_WIDTH = 64;
 ///@}
 
 /// Create a CPU image of the probe surfaces' size in layout @p fourcc.
-[[nodiscard]] auto CreateImageFourcc(VADisplay display, uint32_t fourcc, VAImage &image) -> bool {
-    std::vector<VAImageFormat> formats(static_cast<size_t>(std::max(vaMaxNumImageFormats(display), 0)));
+[[nodiscard]] auto CreateImageFourcc(VADisplay vaDisplay, uint32_t fourcc, VAImage &image) -> bool {
+    std::vector<VAImageFormat> formats(static_cast<size_t>(std::max(vaMaxNumImageFormats(vaDisplay), 0)));
     int count = 0;
-    if (formats.empty() || vaQueryImageFormats(display, formats.data(), &count) != VA_STATUS_SUCCESS) {
+    if (formats.empty() || vaQueryImageFormats(vaDisplay, formats.data(), &count) != VA_STATUS_SUCCESS) {
         return false;
     }
     formats.resize(static_cast<size_t>(std::max(count, 0)));
     const auto format = std::ranges::find(formats, fourcc, &VAImageFormat::fourcc);
     return format != formats.end() &&
-           vaCreateImage(display, &*format, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, &image) == VA_STATUS_SUCCESS;
+           vaCreateImage(vaDisplay, &*format, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, &image) == VA_STATUS_SUCCESS;
 }
 
 /// Allocate one NV12, P010 or X2R10G10B10 surface, as scale_vaapi and the DRM plane need it. A class-only allocation
 /// may get another layout (YV12, I010).
-[[nodiscard]] auto CreateSurfaceFourcc(VADisplay display, uint32_t fourcc, VASurfaceID &surface) -> VAStatus {
+[[nodiscard]] auto CreateSurfaceFourcc(VADisplay vaDisplay, uint32_t fourcc, VASurfaceID &surface) -> VAStatus {
     unsigned int rtFormat = VA_RT_FORMAT_YUV420;
     if (fourcc == VA_FOURCC_P010) {
         rtFormat = VA_RT_FORMAT_YUV420_10;
@@ -277,76 +277,78 @@ constexpr int PROBE_SURFACE_WIDTH = 64;
     VASurfaceAttrib attrib{.type = VASurfaceAttribPixelFormat,
                            .flags = VA_SURFACE_ATTRIB_SETTABLE,
                            .value = {.type = VAGenericValueTypeInteger, .value = {.i = static_cast<int>(fourcc)}}};
-    return vaCreateSurfaces(display, rtFormat, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, &surface, 1, &attrib, 1);
+    return vaCreateSurfaces(vaDisplay, rtFormat, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, &surface, 1, &attrib, 1);
 }
 
 /// Fill an NV12 or P010 @p surface with a gray of 8-bit luma @p luma.
-[[nodiscard]] auto FillSurface(VADisplay display, VASurfaceID surface, uint32_t fourcc, uint8_t luma) -> bool {
+[[nodiscard]] auto FillSurface(VADisplay vaDisplay, VASurfaceID surface, uint32_t fourcc, uint8_t luma) -> bool {
     VAImage image{};
-    if (!CreateImageFourcc(display, fourcc, image)) {
+    if (!CreateImageFourcc(vaDisplay, fourcc, image)) {
         return false;
     }
     void *mapped = nullptr;
-    bool filled = vaMapBuffer(display, image.buf, &mapped) == VA_STATUS_SUCCESS;
+    bool filled = vaMapBuffer(vaDisplay, image.buf, &mapped) == VA_STATUS_SUCCESS;
     if (filled) {
         const std::span<uint8_t> bytes{static_cast<uint8_t *>(mapped), image.data_size};
         // Both bytes of a P010 sample alike: the high one is the 8-bit value, the low one adds less than one step.
         std::ranges::fill(bytes, uint8_t{128});
         std::ranges::fill(bytes.subspan(image.offsets[0], size_t{image.pitches[0]} * PROBE_SURFACE_HEIGHT), luma);
-        filled = vaUnmapBuffer(display, image.buf) == VA_STATUS_SUCCESS &&
-                 vaPutImage(display, surface, image.image_id, 0, 0, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, 0,
+        filled = vaUnmapBuffer(vaDisplay, image.buf) == VA_STATUS_SUCCESS &&
+                 vaPutImage(vaDisplay, surface, image.image_id, 0, 0, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, 0,
                             PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT) == VA_STATUS_SUCCESS;
     }
-    vaDestroyImage(display, image.image_id);
+    vaDestroyImage(vaDisplay, image.image_id);
     return filled;
 }
 
 /// The 8-bit luma of the pixel (@p pos, @p pos) of an NV12 or P010 @p surface, or nullopt.
-[[nodiscard]] auto ReadLuma(VADisplay display, VASurfaceID surface, uint32_t fourcc, size_t pos) -> std::optional<int> {
+[[nodiscard]] auto ReadLuma(VADisplay vaDisplay, VASurfaceID surface, uint32_t fourcc, size_t pos)
+    -> std::optional<int> {
     VAImage image{};
-    if (!CreateImageFourcc(display, fourcc, image)) {
+    if (!CreateImageFourcc(vaDisplay, fourcc, image)) {
         return std::nullopt;
     }
     std::optional<int> luma;
     void *mapped = nullptr;
-    if (vaGetImage(display, surface, 0, 0, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, image.image_id) ==
+    if (vaGetImage(vaDisplay, surface, 0, 0, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, image.image_id) ==
             VA_STATUS_SUCCESS &&
-        vaMapBuffer(display, image.buf, &mapped) == VA_STATUS_SUCCESS) {
+        vaMapBuffer(vaDisplay, image.buf, &mapped) == VA_STATUS_SUCCESS) {
         const std::span<const uint8_t> bytes{static_cast<const uint8_t *>(mapped), image.data_size};
         // Little-endian: the high byte of a P010 sample comes second.
         luma = bytes[image.offsets[0] + (image.pitches[0] * pos) + (fourcc == VA_FOURCC_P010 ? (2 * pos) + 1 : pos)];
-        vaUnmapBuffer(display, image.buf);
+        vaUnmapBuffer(vaDisplay, image.buf);
     }
-    vaDestroyImage(display, image.image_id);
+    vaDestroyImage(vaDisplay, image.image_id);
     return luma;
 }
 
 /// Draw @p layers, the lowest first, into @p output in one VPP job and wait for it.
-[[nodiscard]] auto RunVppJob(VADisplay display, VAContextID context, VASurfaceID output,
+[[nodiscard]] auto RunVppJob(VADisplay vaDisplay, VAContextID vaContext, VASurfaceID output,
                              std::span<VAProcPipelineParameterBuffer> layers) -> VAStatus {
-    VAStatus status = vaBeginPicture(display, context, output);
+    VAStatus status = vaBeginPicture(vaDisplay, vaContext, output);
     if (status != VA_STATUS_SUCCESS) {
         return status;
     }
     std::vector<VABufferID> buffers;
     for (VAProcPipelineParameterBuffer &layer : layers) {
         VABufferID buffer = VA_INVALID_ID;
-        status = vaCreateBuffer(display, context, VAProcPipelineParameterBufferType, sizeof(layer), 1, &layer, &buffer);
+        status =
+            vaCreateBuffer(vaDisplay, vaContext, VAProcPipelineParameterBufferType, sizeof(layer), 1, &layer, &buffer);
         if (status == VA_STATUS_SUCCESS) {
             buffers.push_back(buffer);
-            status = vaRenderPicture(display, context, &buffer, 1);
+            status = vaRenderPicture(vaDisplay, vaContext, &buffer, 1);
         }
         if (status != VA_STATUS_SUCCESS) {
             break;
         }
     }
-    const VAStatus endStatus = vaEndPicture(display, context); // a begun picture is ended even after an error
+    const VAStatus endStatus = vaEndPicture(vaDisplay, vaContext); // a begun picture is ended even after an error
     status = status == VA_STATUS_SUCCESS ? endStatus : status;
     if (status == VA_STATUS_SUCCESS) {
-        status = vaSyncSurface(display, output);
+        status = vaSyncSurface(vaDisplay, output);
     }
     for (const VABufferID buffer : buffers) {
-        vaDestroyBuffer(display, buffer);
+        vaDestroyBuffer(vaDisplay, buffer);
     }
     return status;
 }
@@ -386,20 +388,20 @@ constexpr auto PROBE_DEINT_ALGORITHMS = std::to_array<DeintAlgorithmRow>({
 });
 
 /// Print one row for a conversion job: allocating both surfaces does not prove that the driver converts between them.
-auto PrintConversion(VADisplay display, VAContextID context, const char *label, VASurfaceID input, VASurfaceID output)
-    -> void {
+auto PrintConversion(VADisplay vaDisplay, VAContextID vaContext, const char *label, VASurfaceID input,
+                     VASurfaceID output) -> void {
     std::array<VAProcPipelineParameterBuffer, 1> layers{};
     layers.front().surface = input;
-    const VAStatus status = RunVppJob(display, context, output, layers);
+    const VAStatus status = RunVppJob(vaDisplay, vaContext, output, layers);
     PrintYesNo(label, status == VA_STATUS_SUCCESS, status == VA_STATUS_SUCCESS ? "" : vaErrorStr(status));
 }
 
 /// Print the deinterlacers the VPP advertises.
-auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
+auto ProbeDeinterlacing(VADisplay vaDisplay, VAContextID vaContext) -> void {
     PrintSection("VAAPI: deinterlacing");
     std::array<VAProcFilterCapDeinterlacing, VAProcDeinterlacingCount> buffer{};
     auto count = static_cast<unsigned int>(buffer.size());
-    if (vaQueryVideoProcFilterCaps(display, vppContext, VAProcFilterDeinterlacing, buffer.data(), &count) !=
+    if (vaQueryVideoProcFilterCaps(vaDisplay, vaContext, VAProcFilterDeinterlacing, buffer.data(), &count) !=
         VA_STATUS_SUCCESS) {
         count = 0;
     }
@@ -410,10 +412,10 @@ auto ProbeDeinterlacing(VADisplay display, VAContextID vppContext) -> void {
 }
 
 /// Print the tone-mapping directions the VPP offers for HDR10 metadata, for information: the plugin uses neither.
-auto ProbeHdrToneMapping(VADisplay display, VAContextID vppContext) -> void {
+auto ProbeHdrToneMapping(VADisplay vaDisplay, VAContextID vaContext) -> void {
     std::array<VAProcFilterCapHighDynamicRange, VAProcHighDynamicRangeMetadataTypeCount> buffer{};
     auto count = static_cast<unsigned int>(buffer.size());
-    if (vaQueryVideoProcFilterCaps(display, vppContext, VAProcFilterHighDynamicRangeToneMapping, buffer.data(),
+    if (vaQueryVideoProcFilterCaps(vaDisplay, vaContext, VAProcFilterHighDynamicRangeToneMapping, buffer.data(),
                                    &count) != VA_STATUS_SUCCESS) {
         count = 0;
     }
@@ -457,7 +459,7 @@ constexpr auto PROBE_PIP_FORMATS = std::to_array<PipFormatRow>({
 
 /// Draw @p window with opacity @p alpha into the middle of @p picture, declared as cVaapiDisplay::BlendPip() does, and
 /// wait for it.
-[[nodiscard]] auto BlendWindow(VADisplay display, VAContextID context, bool isHdr, VASurfaceID picture,
+[[nodiscard]] auto BlendWindow(VADisplay vaDisplay, VAContextID vaContext, bool isHdr, VASurfaceID picture,
                                VASurfaceID window, VASurfaceID output, float alpha) -> VAStatus {
     // H.273 code points: BT.709 primaries and transfer, BT.2020 matrix.
     VAProcColorProperties colors{};
@@ -491,12 +493,12 @@ constexpr auto PROBE_PIP_FORMATS = std::to_array<PipFormatRow>({
     windowLayer.output_region = &middle;
     windowLayer.blend_state = alpha < 1.0F ? &blendState : nullptr;
 
-    return RunVppJob(display, context, output, layers);
+    return RunVppJob(vaDisplay, vaContext, output, layers);
 }
 
 /// Print whether the VPP draws a picture-in-picture window, and a translucent one. The plugin blends only if the driver
 /// also reports a global alpha.
-auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
+auto ProbePictureInPicture(VADisplay vaDisplay, VAContextID vaContext) -> void {
     constexpr int kPictureLuma = 180;
     constexpr int kWindowLuma = 60;
     constexpr int kLumaTolerance = 3;
@@ -504,24 +506,24 @@ auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
 
     VAProcPipelineCaps caps{};
     const bool reportsAlpha =
-        vaQueryVideoProcPipelineCaps(display, vppContext, nullptr, 0, &caps) == VA_STATUS_SUCCESS &&
+        vaQueryVideoProcPipelineCaps(vaDisplay, vaContext, nullptr, 0, &caps) == VA_STATUS_SUCCESS &&
         (caps.blend_flags & VA_BLEND_GLOBAL_ALPHA) != 0;
     for (const PipFormatRow &row : PROBE_PIP_FORMATS) {
         std::array<VASurfaceID, 3> surfaces{VA_INVALID_SURFACE, VA_INVALID_SURFACE, VA_INVALID_SURFACE};
         auto &[picture, window, output] = surfaces;
-        const bool ready = CreateSurfaceFourcc(display, row.pictureFourcc, picture) == VA_STATUS_SUCCESS &&
-                           CreateSurfaceFourcc(display, row.windowFourcc, window) == VA_STATUS_SUCCESS &&
-                           CreateSurfaceFourcc(display, row.pictureFourcc, output) == VA_STATUS_SUCCESS &&
-                           FillSurface(display, picture, row.pictureFourcc, kPictureLuma) &&
-                           FillSurface(display, window, row.windowFourcc, kWindowLuma);
+        const bool ready = CreateSurfaceFourcc(vaDisplay, row.pictureFourcc, picture) == VA_STATUS_SUCCESS &&
+                           CreateSurfaceFourcc(vaDisplay, row.windowFourcc, window) == VA_STATUS_SUCCESS &&
+                           CreateSurfaceFourcc(vaDisplay, row.pictureFourcc, output) == VA_STATUS_SUCCESS &&
+                           FillSurface(vaDisplay, picture, row.pictureFourcc, kPictureLuma) &&
+                           FillSurface(vaDisplay, window, row.windowFourcc, kWindowLuma);
         const auto hasLuma = [&](size_t pos, int expected) -> bool {
-            const auto luma = ReadLuma(display, output, row.pictureFourcc, pos);
+            const auto luma = ReadLuma(vaDisplay, output, row.pictureFourcc, pos);
             return luma && std::abs(*luma - expected) <= kLumaTolerance;
         };
-        // The window has to come out as @p expected, the picture beside it unchanged.
+        // The window has to come out as expected, the picture beside it unchanged.
         const auto draws = [&](float alpha, int expected) -> bool {
             return ready &&
-                   BlendWindow(display, vppContext, row.windowFourcc == VA_FOURCC_P010, picture, window, output,
+                   BlendWindow(vaDisplay, vaContext, row.windowFourcc == VA_FOURCC_P010, picture, window, output,
                                alpha) == VA_STATUS_SUCCESS &&
                    hasLuma(PROBE_SURFACE_WIDTH / 2, expected) && hasLuma(PROBE_SURFACE_WIDTH / 8, kPictureLuma);
         };
@@ -529,7 +531,7 @@ auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
         PrintYesNo(row.opacityLabel, reportsAlpha && draws(0.5F, (kPictureLuma + kWindowLuma) / 2));
         for (VASurfaceID &surface : surfaces) {
             if (surface != VA_INVALID_SURFACE) {
-                vaDestroySurfaces(display, &surface, 1);
+                vaDestroySurfaces(vaDisplay, &surface, 1);
             }
         }
     }
@@ -540,10 +542,10 @@ auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
 // ============================================================================
 
 /// The VPP half of the VAAPI report; false when the plugin could not work with this driver.
-[[nodiscard]] auto ProbeVideoProcessing(VADisplay display) -> bool {
+[[nodiscard]] auto ProbeVideoProcessing(VADisplay vaDisplay) -> bool {
     PrintSection("VAAPI: video processing");
-    VAConfigID config = VA_INVALID_ID;
-    if (vaCreateConfig(display, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &config) != VA_STATUS_SUCCESS) {
+    VAConfigID vaConfig = VA_INVALID_ID;
+    if (vaCreateConfig(vaDisplay, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &vaConfig) != VA_STATUS_SUCCESS) {
         PrintYesNo("Video processing (VPP)", false, "the plugin does not start without it");
         return false;
     }
@@ -551,72 +553,73 @@ auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
 
     std::array<VASurfaceID, 3> surfaces{VA_INVALID_SURFACE, VA_INVALID_SURFACE, VA_INVALID_SURFACE};
     auto &[nv12, p010, rgb10] = surfaces;
-    const VAStatus nv12Status = CreateSurfaceFourcc(display, VA_FOURCC_NV12, nv12);
-    const bool hasP010 = CreateSurfaceFourcc(display, VA_FOURCC_P010, p010) == VA_STATUS_SUCCESS;
-    const bool hasRgb10 = CreateSurfaceFourcc(display, VA_FOURCC_X2R10G10B10, rgb10) == VA_STATUS_SUCCESS;
+    const VAStatus nv12Status = CreateSurfaceFourcc(vaDisplay, VA_FOURCC_NV12, nv12);
+    const bool hasP010 = CreateSurfaceFourcc(vaDisplay, VA_FOURCC_P010, p010) == VA_STATUS_SUCCESS;
+    const bool hasRgb10 = CreateSurfaceFourcc(vaDisplay, VA_FOURCC_X2R10G10B10, rgb10) == VA_STATUS_SUCCESS;
     PrintYesNo("NV12 surfaces, 8-bit", nv12Status == VA_STATUS_SUCCESS);
     PrintYesNo("P010 surfaces, 10-bit", hasP010);
     PrintYesNo("XRGB2101010 surfaces, 10-bit", hasRgb10);
-    VAContextID context = VA_INVALID_ID;
+    VAContextID vaContext = VA_INVALID_ID;
     VAStatus status = nv12Status;
     if (status == VA_STATUS_SUCCESS) {
         // One render target, as in the plugin: a driver that refuses a 10-bit one would fail every check below.
-        status = vaCreateContext(display, config, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, &nv12, 1, &context);
+        status =
+            vaCreateContext(vaDisplay, vaConfig, PROBE_SURFACE_WIDTH, PROBE_SURFACE_HEIGHT, 0, &nv12, 1, &vaContext);
     }
     if (status == VA_STATUS_SUCCESS) {
         if (hasP010) {
-            PrintConversion(display, context, "P010 to NV12", p010, nv12);
-            PrintConversion(display, context, "NV12 to P010", nv12, p010);
+            PrintConversion(vaDisplay, vaContext, "P010 to NV12", p010, nv12);
+            PrintConversion(vaDisplay, vaContext, "NV12 to P010", nv12, p010);
         }
         if (hasRgb10) {
-            PrintConversion(display, context, "NV12 to XRGB2101010", nv12, rgb10);
+            PrintConversion(vaDisplay, vaContext, "NV12 to XRGB2101010", nv12, rgb10);
         }
         if (hasP010 && hasRgb10) {
-            PrintConversion(display, context, "P010 to XRGB2101010", p010, rgb10);
+            PrintConversion(vaDisplay, vaContext, "P010 to XRGB2101010", p010, rgb10);
         }
         std::array<VAProcFilterType, VAProcFilterCount> buffer{};
         auto count = static_cast<unsigned int>(buffer.size());
-        if (vaQueryVideoProcFilters(display, context, buffer.data(), &count) != VA_STATUS_SUCCESS) {
+        if (vaQueryVideoProcFilters(vaDisplay, vaContext, buffer.data(), &count) != VA_STATUS_SUCCESS) {
             count = 0;
         }
         const auto filters = std::span{buffer}.first(std::min(static_cast<size_t>(count), buffer.size()));
         for (const auto &[type, name] : PROBE_VPP_FILTERS) {
             PrintYesNo(name, std::ranges::find(filters, type) != filters.end());
         }
-        ProbeHdrToneMapping(display, context);
-        ProbeDeinterlacing(display, context);
-        ProbePictureInPicture(display, context);
-        vaDestroyContext(display, context);
+        ProbeHdrToneMapping(vaDisplay, vaContext);
+        ProbeDeinterlacing(vaDisplay, vaContext);
+        ProbePictureInPicture(vaDisplay, vaContext);
+        vaDestroyContext(vaDisplay, vaContext);
     } else {
         PrintRow("Filters", std::format("unknown ({})", vaErrorStr(status)));
     }
     for (VASurfaceID &surface : surfaces) {
         if (surface != VA_INVALID_SURFACE) {
-            vaDestroySurfaces(display, &surface, 1);
+            vaDestroySurfaces(vaDisplay, &surface, 1);
         }
     }
-    vaDestroyConfig(display, config);
+    vaDestroyConfig(vaDisplay, vaConfig);
     return status == VA_STATUS_SUCCESS;
 }
 
 /// The VAAPI half of the report; false when the plugin could not work with this driver.
 [[nodiscard]] auto ProbeVaapi(int renderFd) -> bool {
     PrintSection("VAAPI: driver");
-    VADisplay display = vaGetDisplayDRM(renderFd);
+    VADisplay vaDisplay = vaGetDisplayDRM(renderFd);
     int major = 0;
     int minor = 0;
     if (const VAStatus status =
-            display != nullptr ? vaInitialize(display, &major, &minor) : VA_STATUS_ERROR_INVALID_DISPLAY;
+            vaDisplay != nullptr ? vaInitialize(vaDisplay, &major, &minor) : VA_STATUS_ERROR_INVALID_DISPLAY;
         status != VA_STATUS_SUCCESS) {
         PrintRow("Driver", std::format("none (vaInitialize failed: {})", vaErrorStr(status)));
         return false;
     }
-    const char *const vendor = vaQueryVendorString(display);
+    const char *const vendor = vaQueryVendorString(vaDisplay);
     PrintRow("VA-API version", std::format("{}.{}", major, minor));
     PrintRow("Driver", vendor != nullptr ? vendor : "unknown");
-    ProbeDecodeProfiles(display);
-    const bool usable = ProbeVideoProcessing(display);
-    vaTerminate(display);
+    ProbeDecodeProfiles(vaDisplay);
+    const bool usable = ProbeVideoProcessing(vaDisplay);
+    vaTerminate(vaDisplay);
     return usable;
 }
 
@@ -740,10 +743,10 @@ auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
 /// One i915 GETPARAM integer; nullopt on another driver or for an unsupported parameter.
 [[nodiscard]] auto ReadI915Param(int fd, int param) -> std::optional<int> {
     int value = 0;
-    drm_i915_getparam_t gp{};
-    gp.param = param;
-    gp.value = &value;
-    if (drmIoctl(fd, DRM_IOCTL_I915_GETPARAM, &gp) != 0) {
+    drm_i915_getparam_t request{};
+    request.param = param;
+    request.value = &value;
+    if (drmIoctl(fd, DRM_IOCTL_I915_GETPARAM, &request) != 0) {
         return std::nullopt;
     }
     return value;
@@ -784,7 +787,7 @@ auto ProbePictureInPicture(VADisplay display, VAContextID vppContext) -> void {
         PrintRow("Device", std::format("not on the PCI bus (bus type {})", device->bustype));
     }
 
-    // From the primary node, not the minor number of @p fd, which may be a render node.
+    // From the primary node, not the minor number of fd, which may be a render node.
     if ((device->available_nodes & (1 << DRM_NODE_PRIMARY)) == 0) {
         return driver;
     }
@@ -886,13 +889,13 @@ struct KernelLinks {
 /// kernel's lockdown refuses these files even to root.
 [[nodiscard]] auto ReadAmdgpuLinks(int fd, const drmModeRes &resources) -> KernelLinks {
     KernelLinks links{.crtcs = {}, .error = 0, .source = "amdgpu_current_bpc"};
-    struct stat st{};
-    if (fstat(fd, &st) != 0) {
+    struct stat fileStat{};
+    if (fstat(fd, &fileStat) != 0) {
         links.error = errno;
         return links;
     }
     for (int i = 0; i < resources.count_crtcs; ++i) {
-        const std::string dir = std::format("/sys/kernel/debug/dri/{}/crtc-{}/", minor(st.st_rdev), i);
+        const std::string dir = std::format("/sys/kernel/debug/dri/{}/crtc-{}/", minor(fileStat.st_rdev), i);
         // open(), not access(): lockdown refuses the open alone.
         const int probeFd = open((dir + "amdgpu_current_bpc").c_str(), O_RDONLY | O_CLOEXEC);
         if (probeFd < 0) {
@@ -916,12 +919,12 @@ struct KernelLinks {
 /// line carries "dither=" and "bpp=", the next one "port_clock=" and "lane_count=".
 [[nodiscard]] auto ReadIntelLinks(int fd) -> KernelLinks {
     KernelLinks links{.crtcs = {}, .error = 0, .source = "i915_display_info"};
-    struct stat st{};
-    if (fstat(fd, &st) != 0) {
+    struct stat fileStat{};
+    if (fstat(fd, &fileStat) != 0) {
         links.error = errno;
         return links;
     }
-    const std::string path = std::format("/sys/kernel/debug/dri/{}/i915_display_info", minor(st.st_rdev));
+    const std::string path = std::format("/sys/kernel/debug/dri/{}/i915_display_info", minor(fileStat.st_rdev));
     // ifstream keeps no errno; access() names the cause (EACCES for a normal user, ENOENT without debugfs).
     if (access(path.c_str(), R_OK) != 0) {
         links.error = errno;
@@ -973,11 +976,11 @@ struct DpReceiver {
 /// Read the DPCD behind connector @p name through its AUX device (root only). nullopt without one: not DisplayPort, or
 /// a kernel without CONFIG_DRM_DISPLAY_DP_AUX_CHARDEV.
 [[nodiscard]] auto ReadDpReceiver(int fd, const std::string &name) -> std::optional<DpReceiver> {
-    struct stat st{};
-    if (fstat(fd, &st) != 0) {
+    struct stat fileStat{};
+    if (fstat(fd, &fileStat) != 0) {
         return std::nullopt;
     }
-    const std::string connectorDir = std::format("/sys/class/drm/card{}-{}", minor(st.st_rdev), name);
+    const std::string connectorDir = std::format("/sys/class/drm/card{}-{}", minor(fileStat.st_rdev), name);
     std::error_code ec;
     std::string auxPath;
     for (const auto &entry : std::filesystem::directory_iterator(connectorDir, ec)) {
@@ -2007,8 +2010,8 @@ auto PrintOutput(int fd, const drmModeConnector &connector, const std::vector<Pr
         }
     }
     // The display may be on another card: laptops wire some sockets to a second GPU.
-    struct stat st{};
-    const std::string card = fstat(fd, &st) == 0 ? std::format("/dev/dri/card{}", minor(st.st_rdev)) : "";
+    struct stat fileStat{};
+    const std::string card = fstat(fd, &fileStat) == 0 ? std::format("/dev/dri/card{}", minor(fileStat.st_rdev)) : "";
     for (const auto &[otherCard, connector] : ListConnectedDisplays()) {
         if (otherCard != card) {
             PrintRow(connector, std::format("connected to another card, {}", otherCard));

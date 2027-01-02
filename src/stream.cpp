@@ -2,7 +2,7 @@
 // Copyright (C) 2026-2027 Dirk Nehring <dnehring@gmx.net>
 /**
  * @file stream.cpp
- * @brief Codec detection, minimal SPS peek, backend table lookup and decoder choice.
+ * @brief Codec detection, minimal SPS probe, backend table lookup and decoder choice.
  */
 
 #include "stream.h"
@@ -36,7 +36,7 @@ extern "C" {
 #pragma GCC diagnostic pop
 
 // ============================================================================
-// === BACKEND SELECTION TABLES ===
+// === BACKEND SELECTION ===
 // ============================================================================
 
 namespace {
@@ -190,8 +190,8 @@ auto CreateVideoDecoder(const VideoDecoderChoice &choice, const AVBufferRef *hwD
     return ctx;
 }
 
-auto IsPassthroughCapable(AVCodecID codec) noexcept -> bool {
-    return std::ranges::find(STREAM_AUDIO_PASSTHROUGH_TABLE, codec) != STREAM_AUDIO_PASSTHROUGH_TABLE.end();
+auto IsPassthroughCapable(AVCodecID codecId) noexcept -> bool {
+    return std::ranges::find(STREAM_AUDIO_PASSTHROUGH_TABLE, codecId) != STREAM_AUDIO_PASSTHROUGH_TABLE.end();
 }
 
 auto SelectVideoDecoder(const VideoStreamInfo &info, const GpuCaps &caps) noexcept -> VideoDecoderChoice {
@@ -571,7 +571,7 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
 }
 
 // ============================================================================
-// === SPS PEEK ===
+// === SPS PROBE ===
 // ============================================================================
 
 namespace {
@@ -632,7 +632,7 @@ class cBitReader {
 };
 
 /// Payload, after the NAL header, of the first Annex-B NAL of @p targetType (H.264 or HEVC); empty if none.
-[[nodiscard]] auto FindNal(std::span<const uint8_t> data, AVCodecID codec, uint8_t targetType) noexcept
+[[nodiscard]] auto FindNal(std::span<const uint8_t> data, AVCodecID codecId, uint8_t targetType) noexcept
     -> std::span<const uint8_t> {
     const size_t size = data.size();
     const uint8_t *p = data.data();
@@ -640,14 +640,14 @@ class cBitReader {
     for (size_t nalPos = FindNalHeader(data, 0); nalPos < size; nalPos = FindNalHeader(data, nalPos)) {
         uint8_t nalType = 0;
         size_t headerLength = 0;
-        if (codec == AV_CODEC_ID_H264) {
+        if (codecId == AV_CODEC_ID_H264) {
             // Reject forbidden_zero_bit != 0.
             if ((p[nalPos] & 0x80) != 0) {
                 continue;
             }
             nalType = p[nalPos] & 0x1F;
             headerLength = 1;
-        } else if (codec == AV_CODEC_ID_HEVC) {
+        } else if (codecId == AV_CODEC_ID_HEVC) {
             // Reject forbidden_zero_bit != 0.
             if (nalPos + 1 >= size || (p[nalPos] & 0x80) != 0) {
                 continue;
@@ -867,21 +867,21 @@ class cBitReader {
 
 } // namespace
 
-auto ProbeVideoSps(AVCodecID codec, std::span<const uint8_t> accessUnit) noexcept -> VideoStreamInfo {
+auto ProbeVideoSps(AVCodecID codecId, std::span<const uint8_t> accessUnit) noexcept -> VideoStreamInfo {
     VideoStreamInfo info;
-    info.codecId = codec;
+    info.codecId = codecId;
 
-    if (codec == AV_CODEC_ID_H264) {
-        const auto sps = FindNal(accessUnit, codec, 7); // NAL type 7 = SPS
+    if (codecId == AV_CODEC_ID_H264) {
+        const auto sps = FindNal(accessUnit, codecId, 7); // NAL type 7 = SPS
         if (!sps.empty()) {
             return ParseH264Sps(sps);
         }
-    } else if (codec == AV_CODEC_ID_HEVC) {
-        const auto sps = FindNal(accessUnit, codec, 33); // NAL type 33 = SPS
+    } else if (codecId == AV_CODEC_ID_HEVC) {
+        const auto sps = FindNal(accessUnit, codecId, 33); // NAL type 33 = SPS
         if (!sps.empty()) {
             return ParseHevcSps(sps);
         }
-    } else if (codec == AV_CODEC_ID_MPEG2VIDEO) {
+    } else if (codecId == AV_CODEC_ID_MPEG2VIDEO) {
         return ParseMpeg2Sequence(accessUnit);
     }
     // No parameter set, or a codec without in-band parsing: hasSps stays false.
