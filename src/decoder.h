@@ -73,6 +73,9 @@ struct VaapiFrame {
     /// frames. Declared first, so it is released after avFrame, as the VA driver requires.
     FilterGraphToken graphToken;
     std::unique_ptr<AVFrame, FreeAVFrame> avFrame; ///< VAAPI surface reference; keep alive until DRM retires it
+    /// HDR state of the samples, which the commit that shows them signals. With the picture, as the queues still hold
+    /// ones of the old kind when a stream changes it.
+    HdrStreamInfo hdrInfo{};
     /// clearGen at production (decode thread). The present thread drops frames older than the current clearGen,
     /// whatever the timing of a racing flush.
     uint64_t producedGen{0};
@@ -568,6 +571,7 @@ class cVaapiDecoder : public cThread {
     bool filterBuiltInTrickMode{false}; ///< The graph is the light trick chain (codecMutex); see RetireTrickGraph()
     cVideoFilterChain filterChain;      ///< VPP graph (bwdif/deinterlace -> scale_vaapi; opt-in denoise/sharpen)
     std::unique_ptr<AVFrame, FreeAVFrame> filteredFrame; ///< For the next output; every drain ends with an empty one
+    HdrStreamInfo outputHdrInfo{}; ///< HDR state of the graph's output (codecMutex), copied into every VaapiFrame
 
     // --- Rebuild requests ---
     /// The next BuildFilterGraph() logs one chain line instead of the full dump. Set by RetireFilterGraph(true),

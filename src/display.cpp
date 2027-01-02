@@ -430,11 +430,10 @@ auto cVaapiDisplay::Shutdown() -> void {
         }
         staleHdrBlobId = 0;
     }
-    // SDR baseline for a new Initialize(). Locked, as SVDRP may still read or stage HDR state meanwhile.
+    // SDR baseline for a new Initialize(). Locked, as SVDRP may still read the HDR state meanwhile.
     {
         const cMutexLock lock(&hdrStateMutex);
         appliedHdrState = {};
-        stagedHdrState = {};
     }
 }
 
@@ -1048,9 +1047,10 @@ auto cVaapiDisplay::RequestDisplayMode(const drmModeModeInfo &mode) -> void {
 
 [[nodiscard]] auto cVaapiDisplay::SelectLinkFormat(DeepLink deepLink, bool isHdr, bool deepRequested) const noexcept
     -> LinkFormat {
-    // HDR always asks for the deep link, as the driver lowers it where needed; SDR only where it fits, to save a
-    // retrain. The clamp serves HDR-only displays with a minimum above 8.
-    const bool deep = isHdr || (deepRequested && deepLink != DeepLink::None);
+    // HDR asks for the deep link even where the mode seems too fast for it, as the driver lowers it then; SDR only
+    // where it fits, to save a retrain. Never on a display without deep color: amdgpu goes by the panel depth in the
+    // EDID and would send it all the same. The clamp serves HDR-only displays with a minimum above 8.
+    const bool deep = deepLink != DeepLink::None ? isHdr || deepRequested : isHdr && displayCaps.sinkDeepRgb;
     // The driver signals BT.2020 in the link's format, and this sink does not list it for Y'CbCr.
     const bool rgbOnly = isHdr && displayCaps.sinkBt2020Rgb && !displayCaps.sinkBt2020Ycc;
     return {.bpc = hdrProps.maxBpc != 0
@@ -1249,12 +1249,9 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
         placement = FitVideoToRect(static_cast<uint32_t>(mainFrame->width), static_cast<uint32_t>(mainFrame->height),
                                    targetVideoRect);
     }
-    {
-        // The window's samples have to fit the transfer function this commit goes out with.
-        const cMutexLock lock(&hdrStateMutex);
-        if (pip->hdrKind != stagedHdrState.kind) {
-            return nullptr;
-        }
+    // The window's samples have to fit the transfer function this commit goes out with.
+    if (pip->hdrKind != mainPicture.hdrInfo.kind) {
+        return nullptr;
     }
     // PresentBuffer() deals with a main picture from before a mode change.
     if (std::cmp_not_equal(placement.width, mainFrame->width) ||
@@ -1342,6 +1339,7 @@ auto cVaapiDisplay::AdvancePipLocked() -> void {
 
     auto blended = std::make_unique<VaapiFrame>();
     blended->graphToken = pipCanvas;
+    blended->hdrInfo = mainPicture.hdrInfo;
     blended->avFrame.reset(av_frame_alloc());
     if (!blended->avFrame) [[unlikely]] {
         return nullptr;
@@ -1669,20 +1667,18 @@ constexpr uint8_t HDMI_EOTF_ARIB_STD_B67 = 3;  ///< HLG
 
 } // namespace
 
-[[nodiscard]] auto cVaapiDisplay::AppendHdrOutputState(cAtomicRequest &request, bool &failed) -> bool {
+[[nodiscard]] auto cVaapiDisplay::AppendHdrOutputState(cAtomicRequest &request, const HdrStreamInfo &staged,
+                                                       bool &failed) -> bool {
     failed = false;
-    // A snapshot, so the blob ioctl below runs outside the lock and cannot stall the decoder's SetHdrOutputState().
-    HdrStreamInfo staged;
+    const bool wantsActive = staged.kind != StreamHdrKind::Sdr;
+    // A snapshot, so the blob ioctl below runs outside the lock.
     HdrStreamInfo applied;
-    bool wantsActive = false;
     LinkFormat link;
     bool shallowHdrLink = false; // "max bpc" is only a ceiling: the driver falls back to 8 bits
     bool sameLink = false;
     {
         const cMutexLock lock(&hdrStateMutex);
-        staged = stagedHdrState;
         applied = appliedHdrState;
-        wantsActive = staged.kind != StreamHdrKind::Sdr;
         link = SelectLinkFormat(activeDeepLink, wantsActive, deepLinkRequested);
         shallowHdrLink = wantsActive && activeDeepLink == DeepLink::None;
         sameLink = link == appliedLink;
@@ -1868,11 +1864,6 @@ auto cVaapiDisplay::ProbeHdrCaps() -> void {
 auto cVaapiDisplay::SetDeepColorLink(bool enable) -> void {
     const cMutexLock lock(&hdrStateMutex);
     deepLinkRequested = enable;
-}
-
-auto cVaapiDisplay::SetHdrOutputState(const HdrStreamInfo &info) -> void {
-    const cMutexLock lock(&hdrStateMutex);
-    stagedHdrState = info;
 }
 
 [[nodiscard]] auto cVaapiDisplay::WantsDeepRgb() const noexcept -> bool {
@@ -2811,7 +2802,8 @@ namespace {
     }
     const uint32_t prevHdrBlobId = appliedHdrBlobId;
     bool hdrStateFailed = false;
-    const bool hdrStateChanged = AppendHdrOutputState(request, hdrStateFailed);
+    const bool hdrStateChanged =
+        AppendHdrOutputState(request, fb.frame ? fb.frame->hdrInfo : HdrStreamInfo{}, hdrStateFailed);
     if (hdrStateFailed) [[unlikely]] {
         return false;
     }

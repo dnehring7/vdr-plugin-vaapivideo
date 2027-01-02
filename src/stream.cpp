@@ -143,8 +143,8 @@ static_assert(std::ranges::all_of(STREAM_VIDEO_BACKEND_TABLE,
 
 /// The GpuCaps member that gates hardware decode of @p info, read as caps.*(result); nullptr = software decode.
 [[nodiscard]] auto SelectVideoBackendCap(const VideoStreamInfo &info) noexcept -> bool GpuCaps::* {
-    // MPEG-2 4:2:2 (XDCAM HD422, IMX) has neither a VA-API profile nor an FFmpeg hwaccel.
-    if (info.codecId == AV_CODEC_ID_MPEG2VIDEO && (info.mpeg2Chroma422 || info.profile == AV_PROFILE_MPEG2_422)) {
+    // The table's profiles are 4:2:0 only, and on a 4:2:2 or 4:4:4 stream every packet would fail.
+    if (!info.isGpuFormat) {
         return nullptr;
     }
     for (const auto &row : STREAM_VIDEO_BACKEND_TABLE) {
@@ -781,6 +781,7 @@ class cBitReader {
         if (br.HasOverrun()) {
             return info;
         }
+        info.isGpuFormat = chromaFormatIdc == 1;
         info.bitDepth = (bitDepthLumaMinus8 >= 2) ? BitDepth::k10 : BitDepth::k8;
         info.hasSps = true;
     } else {
@@ -857,6 +858,7 @@ class cBitReader {
 
     info.codedWidth = static_cast<int>(picWidth);
     info.codedHeight = static_cast<int>(picHeight);
+    info.isGpuFormat = chromaFormatIdc == 1;
     info.bitDepth = (bitDepthLumaMinus8 >= 2) ? BitDepth::k10 : BitDepth::k8;
     info.hasSps = true;
     return info;
@@ -906,7 +908,7 @@ class cBitReader {
         if (p[headerPos] == 0xB5 && (p[headerPos + 1] >> 4) == 0x1) {
             info.hasInterlaceInfo = true;
             info.streamInterlaced = (p[headerPos + 2] & 0x08) == 0;
-            info.mpeg2Chroma422 = (p[headerPos + 2] & 0x06) == 0x04; // chroma_format 2
+            info.isGpuFormat = (p[headerPos + 2] & 0x06) == 0x02; // chroma_format 1; XDCAM HD422 and IMX have 2
         } else if (p[headerPos] != 0xB5) {
             info.hasInterlaceInfo = true; // MPEG-1: progressive
         }

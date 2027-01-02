@@ -295,8 +295,7 @@ class cVaapiDisplay : public cThread {
     /// Request a 10 bpc link for SDR (DeepColorMode::Auto) where the active mode can carry it. A change rides the next
     /// video commit and retrains the link once. Callable before Initialize(), whose first modeset then programs it.
     auto SetDeepColorLink(bool enable) -> void;
-    auto SetHdrOutputState(const HdrStreamInfo &info) -> void; ///< Stage HDR signaling for the next commit
-    [[nodiscard]] auto WantsDeepRgb() const noexcept -> bool;  ///< The video plane takes 10-bit SDR only as XRGB2101010
+    [[nodiscard]] auto WantsDeepRgb() const noexcept -> bool; ///< The video plane takes 10-bit SDR only as XRGB2101010
 
     // ========================================================================
     // === STREAM-START TRACE ===
@@ -455,10 +454,10 @@ class cVaapiDisplay : public cThread {
     // ========================================================================
     // === HDR AND 10-BIT OUTPUT ===
     // ========================================================================
-    /// Append the staged HDR state and link format to @p request if they differ from the applied ones; true when
-    /// something was appended. @p failed tells the caller to drop the commit, as partial HDR metadata gives a green
-    /// picture.
-    [[nodiscard]] auto AppendHdrOutputState(cAtomicRequest &request, bool &failed) -> bool;
+    /// Append @p staged, the HDR state of the picture to show, and the link format to @p request if they differ from
+    /// the applied ones; true when something was appended. @p failed tells the caller to drop the commit, as partial
+    /// HDR metadata gives a green picture.
+    [[nodiscard]] auto AppendHdrOutputState(cAtomicRequest &request, const HdrStreamInfo &staged, bool &failed) -> bool;
     auto ProbeHdrCaps() -> void; ///< Fill hdrProps and displayCaps from connector and EDID; a failure disables HDR only
 
     // ========================================================================
@@ -507,7 +506,7 @@ class cVaapiDisplay : public cThread {
     mutable cMutex importMutex; ///< Spans frame import and commit; BeginStreamSwitch() holds it over the codec teardown
     mutable cMutex bufferMutex; ///< Guards pendingFrames, pendingBuffer, displayedBuffer and the PIP pictures
     mutable cMutex vaDriverMutex;    ///< Serializes the VA driver calls of all users; see GetVaDriverMutex()
-    mutable cMutex hdrStateMutex;    ///< Guards the HDR and link state, both staged and applied
+    mutable cMutex hdrStateMutex;    ///< Guards the applied HDR state and the link state
     mutable cMutex modeRequestMutex; ///< Guards modeRequest, modeRequestRejected, modeRequestPending and activeMode
     mutable cMutex osdMutex;         ///< Guards currentOsd, osdDirty, osdGen and lastCommittedOsdFbId
     mutable cMutex videoRectMutex;   ///< Guards targetVideoRect, videoRect and videoHidden
@@ -622,7 +621,6 @@ class cVaapiDisplay : public cThread {
     bool deepLinkRequested{};        ///< SetDeepColorLink() request (hdrStateMutex)
     DisplayCaps displayCaps{};       ///< KMS and EDID capabilities, from ProbeHdrCaps()
     HdrConnectorProps hdrProps{};    ///< Connector HDR and link-format prop IDs
-    HdrStreamInfo stagedHdrState{};  ///< Staged by SetHdrOutputState() (hdrStateMutex)
     uint32_t staleHdrBlobId{};       ///< Previous blob, destroyed after the next successful commit
 
     // --- OSD over a 10-bit video plane ---

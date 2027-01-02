@@ -13,8 +13,8 @@ start without it.
 ## Features
 
 - **Decode**: MPEG-2, H.264 (incl. High 10), HEVC (incl. Main 10), AV1 Main / Main 10, VP9 (incl.
-  Profile 2) and VVC in hardware (VAAPI), with software fallback per profile. MPEG-2 4:2:2, as in
-  XDCAM HD422, always decodes in software.
+  Profile 2) and VVC in hardware (VAAPI), with software fallback per profile. Anything but 4:2:0 in
+  8 or 10 bits, such as 4:2:2, 4:4:4 or 12 bits, always decodes in software.
 - **Filters**: deinterlacing and aspect-preserving scaling, optional denoising and sharpening, all
   in hardware (VAAPI VPP) or software; optional debanding in software.
 - **Audio**: PCM with multichannel output or downmix as the sink requires; IEC61937 passthrough

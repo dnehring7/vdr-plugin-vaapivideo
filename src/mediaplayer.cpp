@@ -1212,6 +1212,12 @@ auto InterruptOnStop(void *opaque) -> int {
     return (source != nullptr && source->IsIoInterrupted()) ? 1 : 0;
 }
 
+/// True if the GPU decodes @p format; an unknown one gets the chance.
+[[nodiscard]] auto IsGpuPixelFormat(int format) noexcept -> bool {
+    return format == AV_PIX_FMT_NONE || format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P ||
+           format == AV_PIX_FMT_YUV420P10;
+}
+
 /// Subtitle codecs the converter renders. Not xsub: only AVI carries it, with the timing inside the bitmap packet.
 [[nodiscard]] auto IsUsableSubtitleCodec(AVCodecID codec) noexcept -> bool {
     const bool knownCodec = codec == AV_CODEC_ID_SUBRIP || codec == AV_CODEC_ID_TEXT || codec == AV_CODEC_ID_MOV_TEXT ||
@@ -1285,10 +1291,7 @@ auto InterruptOnStop(void *opaque) -> int {
 ///   1. format, which find_stream_info() sets for the mainstream containers.
 ///   2. bits_per_raw_sample, which some demuxers set instead.
 ///   3. The profile, if it is 10-bit by spec (H.264 HIGH_10, HEVC MAIN_10, VP9 2/3). REXT, HIGH_422 and HIGH_444 span
-///      several depths: k8 costs at worst a failed HW open before the SW fallback, a wrong k10 picks the wrong
-///      STREAM_VIDEO_BACKEND_TABLE row.
-///
-/// Deeper streams report k10: they match no profile in the table's 10-bit rows (VVC excepted), so they decode in SW.
+///      several depths, and IsGpuPixelFormat() sends most of them to software anyway.
 [[nodiscard]] auto VideoFormatBitDepth(const AVCodecParameters *codecpar) noexcept -> BitDepth {
     if (codecpar == nullptr) {
         return BitDepth::k8;
@@ -1604,8 +1607,7 @@ auto cVaapiMediaSource::FillStreamInfo() -> void {
         videoInfo.codedWidth = codecpar->width;
         videoInfo.codedHeight = codecpar->height;
         videoInfo.profile = codecpar->profile;
-        videoInfo.mpeg2Chroma422 =
-            codecpar->codec_id == AV_CODEC_ID_MPEG2VIDEO && codecpar->format == AV_PIX_FMT_YUV422P;
+        videoInfo.isGpuFormat = IsGpuPixelFormat(codecpar->format);
         videoInfo.level = codecpar->level;
         videoInfo.colorPrimaries = codecpar->color_primaries;
         videoInfo.colorTransfer = codecpar->color_trc;

@@ -47,7 +47,6 @@ enum class BitDepth : uint8_t {
 };
 
 /// Video elementary stream descriptor, filled by ProbeVideoSps() (PES path) or from AVCodecParameters (mediaplayer).
-/// Chroma subsampling is tracked only where it picks the backend, as the VA-API pipeline is 4:2:0 only.
 struct VideoStreamInfo {
     // --- Codec and coded format ---
     BitDepth bitDepth{BitDepth::k8};     ///< Luma bit depth
@@ -57,9 +56,9 @@ struct VideoStreamInfo {
     const uint8_t *extradata{nullptr};   ///< Borrowed SPS/PPS/VPS; nullptr on the PES path
     int extradataSize{0};                ///< Byte length of @c extradata
     bool hasSps{false};                  ///< Values come from a parameter set or the container; false = a guess
-    int level{0};                        ///< Codec level (level_idc or general_level_idc)
-    bool mpeg2Chroma422{false};          ///< MPEG-2 with 4:2:2 chroma (422 or High profile): software decode only
-    int profile{AV_PROFILE_UNKNOWN};     ///< Codec profile, such as AV_PROFILE_HEVC_MAIN_10
+    bool isGpuFormat{true}; ///< 4:2:0 in 8 or 10 bits, all that decodes on the GPU; anything else goes to software
+    int level{0};           ///< Codec level (level_idc or general_level_idc)
+    int profile{AV_PROFILE_UNKNOWN}; ///< Codec profile, such as AV_PROFILE_HEVC_MAIN_10
 
     // --- Frame rate, scan and 3D ---
     int fpsDen{1};                ///< Container frame rate denominator; 0 = unknown

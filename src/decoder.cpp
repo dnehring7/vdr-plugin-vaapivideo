@@ -185,6 +185,7 @@ constexpr uint32_t TRACE_PACED = 1U << 2;     ///< First clock-gated submit: A/V
 auto VaapiFrame::Ref() const -> std::unique_ptr<VaapiFrame> {
     auto reference = std::make_unique<VaapiFrame>();
     reference->graphToken = graphToken;
+    reference->hdrInfo = hdrInfo;
     reference->avFrame.reset(av_frame_clone(avFrame.get()));
     return reference->avFrame ? std::move(reference) : nullptr;
 }
@@ -354,14 +355,11 @@ auto cVaapiDecoder::Shutdown() -> void {
         return false;
     }
 
-    // The same codec ID can still change bit depth (Main -> Main10 flips the STREAM_VIDEO_BACKEND_TABLE row) or
-    // extradata.
     const std::span<const uint8_t> extradata{info.extradata,
                                              info.extradata != nullptr ? static_cast<size_t>(info.extradataSize) : 0};
-    const bool extradataMatches =
-        codecCtx &&
-        std::ranges::equal(
-            extradata, std::span<const uint8_t>{codecCtx->extradata, static_cast<size_t>(codecCtx->extradata_size)});
+    // Only a stream that describes itself can go on in the open context: no extradata, and a parser for its headers.
+    // The rest may differ in the picture size alone, which the decoder takes from us once.
+    const bool selfContained = codecCtx && parserCtx && codecCtx->extradata_size == 0 && extradata.empty();
 
     // An open starts a new stream at its detected keyframe: nothing an earlier Clear() kept or armed applies.
     if (parserHeadKept) {
@@ -371,7 +369,8 @@ auto cVaapiDecoder::Shutdown() -> void {
     streamHasPts = false;
     resyncDropsLeft = 0;
 
-    if (extradataMatches && currentCodecId == info.codecId && !codecReopenPending &&
+    // The same codec ID can still change bit depth: Main -> Main10 flips the STREAM_VIDEO_BACKEND_TABLE row.
+    if (selfContained && currentCodecId == info.codecId && !codecReopenPending &&
         (codecCtx->hw_device_ctx != nullptr) == useHwDecode) {
         // A reused context spans an MPEG-2 -> MPEG-2 switch: refresh the hint for the graph rebuild.
         streamInterlaced = info.streamInterlaced;
@@ -403,12 +402,12 @@ auto cVaapiDecoder::Shutdown() -> void {
     keyPacketsSinceOpen.store(0, std::memory_order_relaxed);
     codecOpenedMs.store(cTimeMs::Now(), std::memory_order_relaxed);
 
-    // No extradata marks the PES path, a NAL stream that needs a parser; the mediaplayer's demuxed AUs bypass it.
+    // No extradata marks the PES path, a NAL stream that needs a parser; the mediaplayer's demuxed AUs bypass it, and
+    // its DivX 3, FLV or DV have neither.
     if (extradata.empty()) {
         parserCtx.reset(av_parser_init(info.codecId));
         if (!parserCtx) [[unlikely]] {
-            esyslog("vaapivideo/decoder: failed to create the %s parser", decoder->name);
-            return false;
+            dsyslog("vaapivideo/decoder: no parser for %s -- plays from files only", decoder->name);
         }
     }
 
@@ -418,6 +417,9 @@ auto cVaapiDecoder::Shutdown() -> void {
         return false;
     }
     SetStreamHints(decoderCtx.get(), info);
+    // WMV, DivX 3 and FFV1 have the size in the container only.
+    decoderCtx->width = info.codedWidth;
+    decoderCtx->height = info.codedHeight;
 
     // mkv/mp4 store the parameter sets in the track header, not in every AU like DVB; FFmpeg needs them before
     // avcodec_open2().
@@ -1306,16 +1308,17 @@ auto cVaapiDecoder::Action() -> void {
             if (codecCtx) {
                 DecodePacket(queuedPacket.get(), pendingFrames);
             }
-            if (currentCodecId == AV_CODEC_ID_VVC) {
+            if (currentCodecId == AV_CODEC_ID_HEVC || currentCodecId == AV_CODEC_ID_VVC) {
                 emptyDecodeLimit = 1;
             }
         }
         // Reverse: H.264 holds IDRs in the reorder buffer until later input pushes them out, which isolated
         // reverse-ordered IDRs never do: nextTrickDueMs would not advance, and dvbplayer would race past the recording
         // start. So force a drain, with a fallback deadline if the step still has no frame (corrupt packet). Two empty
-        // decodes, as PAFF outputs nothing for field 1 and a drain there would discard the pair. VVC has no field
-        // pairs, and its decoder refuses the next key picture without a flush ("Duplicate POC"). Not in forward trick,
-        // where an empty decode is routine B-frame reordering and a drain would flush the references mid-GOP.
+        // decodes, as PAFF outputs nothing for field 1 and a drain there would discard the pair. HEVC and VVC have no
+        // field pairs and need one per picture: of two CRA pictures HEVC returns the later step first, which drops the
+        // other, and the VVC decoder refuses the next key picture without a flush ("Duplicate POC"). Not in forward
+        // trick, where an empty decode is routine B-frame reordering and a drain would flush the references mid-GOP.
         const bool reverseTrick =
             trickSpeed.load(std::memory_order_acquire) != 0 && trickReverse.load(std::memory_order_relaxed);
         if (queuedPacket && reverseTrick) {
@@ -1866,10 +1869,9 @@ auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrSt
         return false;
     }
 
-    // Staged before the build, so the next atomic commit carries (or clears) the HDR metadata.
     const HdrStreamInfo hdrInfo = ResolveHdrInfo(firstFrame);
     const bool hdrPassthrough = WantsHdrPassthrough(hdrInfo);
-    display->SetHdrOutputState(hdrPassthrough ? hdrInfo : HdrStreamInfo{});
+    outputHdrInfo = hdrPassthrough ? hdrInfo : HdrStreamInfo{};
 
     cVideoFilterChain::BuildParams params;
     params.streamInterlaced = streamInterlaced;
@@ -1964,6 +1966,7 @@ auto cVaapiDecoder::CancelFilterRebuild() noexcept -> void {
     auto vaapiFrame = std::make_unique<VaapiFrame>();
     // Null for an unfiltered surface.
     vaapiFrame->graphToken = filterChain.GetCurrentGraphToken();
+    vaapiFrame->hdrInfo = outputHdrInfo;
     // Every clearGen bump holds codecMutex too, so no flush falls between the decode and this stamp.
     vaapiFrame->producedGen = clearGen.load(std::memory_order_acquire);
     vaapiFrame->pts = surface->pts;

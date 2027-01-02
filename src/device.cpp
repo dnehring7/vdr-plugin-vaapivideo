@@ -3446,7 +3446,8 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
     }
 
     if (!connectorName.empty()) {
-        esyslog("vaapivideo/device: connector '%s' on '%s' not found, not connected, or no idle CRTC left for it",
+        esyslog("vaapivideo/device: connector '%s' on '%s' not found, not connected, without a display mode, or no "
+                "idle CRTC left for it",
                 connectorName.c_str(), drmPath.c_str());
     } else {
         esyslog("vaapivideo/device: no connected display on '%s', or no idle CRTC left for it", drmPath.c_str());
@@ -4031,9 +4032,7 @@ auto cVaapiDevice::SubmitSoftwareFrame(const AVFrame *swFrame, const HdrStreamIn
 
     // Through the normal display path, so modeset and plane state behave as for a real frame.
     frame->synthetic = true; // not the stream's first picture: the display keeps its start trace armed
-    // This bypasses the decoder's staging, and a connector left in another HDR state would misread the samples. Applied
-    // atomically with this frame.
-    display->SetHdrOutputState(hdrInfo);
+    frame->hdrInfo = hdrInfo;
     return display->SubmitFrame(std::move(frame), 100);
 }
 

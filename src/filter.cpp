@@ -479,6 +479,10 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const bool isSoftwareDecode = (srcPixelFormat != AV_PIX_FMT_VAAPI);
     // A deeper source for 10-bit output keeps its low bits in system memory; an NV12 step would drop them.
     const bool keepDepth = params.deepOutput && IsFrameBitDepthAtLeast(firstFrame, 9);
+    // RGB has no matrix. Left to the format filters, swscale would convert it with the one of BT.601, unnoticed.
+    const AVPixFmtDescriptor *srcDescriptor = av_pix_fmt_desc_get(srcPixelFormat);
+    const bool isRgbSource =
+        srcDescriptor != nullptr && (srcDescriptor->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)) != 0;
 
     const uint32_t dstWidth = params.outputWidth;
     const uint32_t dstHeight = params.outputHeight;
@@ -577,7 +581,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     } else {
         // BT.601 is converted to BT.709 in a small pass ahead of one that crops or scales, as iHD rounds the matrix so
         // coarsely there that it tints the grays. Its conversion to RGB does not.
-        AVColorSpace matrix = firstFrame->colorspace;
+        AVColorSpace matrix = isRgbSource ? AVCOL_SPC_BT709 : firstFrame->colorspace;
         if ((matrix == AVCOL_SPC_BT470BG || matrix == AVCOL_SPC_SMPTE170M) && (needsResize || wantsCrop) &&
             !params.deepRgb) {
             convertFilter = SdrScaleFilter(matrix, 0, 0, vppScaleMode, pixelFormat);
@@ -668,6 +672,10 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const std::string cropFilter =
         std::format("crop={}:{}:{}:{}", croppedWidth, croppedHeight, cropOffsetX, cropOffsetY);
 
+    if (isRgbSource) {
+        softwareFilters.push_back(
+            std::format("scale=out_color_matrix=bt709:out_range=tv,format={}", keepDepth ? "yuv420p10le" : "yuv420p"));
+    }
     if (useSwPost) {
         // --- Software post-processing: one download, one hwupload ---
         // The stages deinterlace, denoise, deband, scale, sharpen run in software up to the last software one, the rest
