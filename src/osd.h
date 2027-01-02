@@ -12,10 +12,10 @@
 #define VDR_VAAPIVIDEO_OSD_H
 
 #include "display.h"
+#include "kms.h"
 
 // C++ Standard Library
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -114,9 +114,8 @@ class cVaapiOsdProvider : public cOsdProvider {
 /// VDR OSD drawn into one mapped DRM dumb buffer with its KMS framebuffer.
 class cVaapiOsd : public cOsd {
   public:
-    /// Geometry and the borrowed fd only: Allocate() makes the buffer, as a constructor cannot report a failure.
-    cVaapiOsd(int leftArg, int topArg, uint levelArg, int drmFdArg, int fbWidthArg, int fbHeightArg,
-              cVaapiOsdProvider *providerArg);
+    /// Without a buffer: CreateBuffer() makes it, as a constructor cannot report a failure.
+    cVaapiOsd(int leftArg, int topArg, uint levelArg, cVaapiOsdProvider *providerArg);
     ~cVaapiOsd() noexcept override; ///< Hides the buffer and waits for the commit before freeing it
     ///@{
     cVaapiOsd(const cVaapiOsd &) = delete; ///< Owns a framebuffer KMS may be scanning: no copies, no moves
@@ -143,37 +142,25 @@ class cVaapiOsd : public cOsd {
     auto SetActive(bool on) -> void override;
 
   private:
-    friend class cVaapiOsdProvider; ///< Calls Allocate()/DestroyDumbBuffer(); reads FB id, geometry and pixels
+    friend class cVaapiOsdProvider; ///< Calls CreateBuffer()/ReleaseBuffer(); reads buffer and pixels
 
     // ========================================================================
     // === DUMB BUFFER ===
     // ========================================================================
-    [[nodiscard]] auto Allocate() -> bool;         ///< Call once after construction, as CreateOsd() does
-    [[nodiscard]] auto CreateDumbBuffer() -> bool; ///< Create, register and map it; a failure leaves nothing behind
-    auto DestroyDumbBuffer() -> void;              ///< Idempotent; undoes CreateDumbBuffer() in reverse order
-
-    // ========================================================================
-    // === FRAMEBUFFER GEOMETRY ===
-    // ========================================================================
-    [[nodiscard]] auto GetFbHeight() const noexcept -> int;  ///< Dumb-buffer height (px)
-    [[nodiscard]] auto GetFbId() const noexcept -> uint32_t; ///< KMS framebuffer id; 0 = no buffer
-    [[nodiscard]] auto GetFbWidth() const noexcept -> int;   ///< Dumb-buffer width (px)
+    /// Create and map a transparent framebuffer, once after the construction. @p fbWidth and @p fbHeight reach to
+    /// the screen corner, past the cOsd extent of SetAreas().
+    [[nodiscard]] auto CreateBuffer(int drmFd, uint32_t fbWidth, uint32_t fbHeight) -> bool;
+    auto ReleaseBuffer() -> void; ///< Idempotent: ReleaseAllOsdResources() may come before the destructor
 
     // ========================================================================
     // === STATE ===
     // ========================================================================
-    bool clearPending{};  ///< Old areas left stale pixels; owner thread only
-    int drmFd;            ///< Borrowed; DetachHardware() frees the buffers before closing it
-    uint32_t fbHeight{};  ///< Screen height - Top(), not the height of the pixmaps
-    uint32_t fbId{};      ///< KMS framebuffer id; 0 = not allocated
-    uint32_t fbWidth{};   ///< Screen width - Left()
-    uint32_t gemHandle{}; ///< GEM handle; 0 = not allocated
-    size_t mappedSize{};  ///< Bytes mapped (driver-aligned, >= stride*fbHeight)
-    uint8_t *pixels{};    ///< Mapped ARGB8888 scanout memory; nullptr = released or not yet allocated
+    DumbFramebuffer buffer; ///< ARGB8888, in scanout while shown; DetachHardware() frees it before it closes the fd
+    bool clearPending{};    ///< Old areas left stale pixels; owner thread only
+    uint8_t *pixels{};      ///< Mapped memory of buffer; nullptr = released or not yet created
     /// Borrowed; nulled by ~cVaapiOsdProvider if it dies first. Accessed only under providerState->mutex.
     std::atomic<cVaapiOsdProvider *> provider{nullptr};
     std::shared_ptr<OsdProviderState> providerState; ///< Keeps mutex and OSD list alive past the provider
-    uint32_t stride{};                               ///< Row pitch in bytes, set by the driver; may exceed fbWidth*4
 };
 
 #endif // VDR_VAAPIVIDEO_OSD_H

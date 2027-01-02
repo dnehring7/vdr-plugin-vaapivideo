@@ -138,34 +138,8 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         return std::nullopt;
     }
 
-    // Owns the fd until vaInitialize() has succeeded.
-    struct FdGuard {
-        explicit FdGuard(int f) noexcept : fd{f} {}
-        ~FdGuard() noexcept {
-            if (fd >= 0) {
-                close(fd);
-            }
-        }
-        FdGuard(const FdGuard &) = delete;
-        FdGuard(FdGuard &&) = delete;
-        auto operator=(const FdGuard &) -> FdGuard & = delete;
-        auto operator=(FdGuard &&) -> FdGuard & = delete;
-        [[nodiscard]] auto Release() noexcept -> int {
-            const int released = fd;
-            fd = -1;
-            return released;
-        }
-
-        int fd;
-    };
-    FdGuard fdGuard{renderFd};
-
-    // -Wanalyzer-fd-leak is a false positive on the libva calls, as FdGuard closes the fd.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wanalyzer-fd-leak"
-#endif
     VADisplay vaDisplay = vaGetDisplayDRM(renderFd);
+    const cProbeVaDisplay vaProbe{vaDisplay, renderFd}; // closes both on every return
     if (!vaDisplay) [[unlikely]] {
         esyslog("vaapivideo/caps: vaGetDisplayDRM failed on '%s'", renderPath.c_str());
         return std::nullopt;
@@ -177,12 +151,6 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
         esyslog("vaapivideo/caps: vaInitialize failed: %s", vaErrorStr(status));
         return std::nullopt;
     }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
-
-    // From here cProbeVaDisplay owns the fd.
-    const cProbeVaDisplay vaProbe{vaDisplay, fdGuard.Release()};
 
     if (const char *vendorString = vaQueryVendorString(vaDisplay); vendorString != nullptr) {
         caps.vendorName = vendorString;
@@ -190,7 +158,6 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     }
     isyslog("vaapivideo/caps: VA-API driver '%s'", caps.vendorName.empty() ? "(unknown)" : caps.vendorName.c_str());
 
-    // 8-bit and 10-bit separately per codec: a driver may list Main10 without Main, so neither implies the other.
     const int maxProfiles = vaMaxNumProfiles(vaDisplay);
     if (maxProfiles <= 0) [[unlikely]] {
         esyslog("vaapivideo/caps: vaMaxNumProfiles returned %d", maxProfiles);
@@ -198,82 +165,40 @@ auto ProbeGpuCaps(std::string_view renderNode) noexcept -> std::optional<GpuCaps
     }
     std::vector<VAProfile> profiles(static_cast<size_t>(maxProfiles));
     int profileCount = 0;
-    if (vaQueryConfigProfiles(vaDisplay, profiles.data(), &profileCount) == VA_STATUS_SUCCESS) {
-        // Driver bug guard as in HasVldDecode().
-        const size_t validProfiles =
-            (profileCount > 0) ? std::min(static_cast<size_t>(profileCount), profiles.size()) : size_t{0};
-        for (const VAProfile profile : std::span{profiles}.first(validProfiles)) {
-            switch (profile) {
-                case VAProfileMPEG2Simple:
-                case VAProfileMPEG2Main:
-                    if (!caps.hwMpeg2 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
-                        caps.hwMpeg2 = true;
-                    }
-                    break;
-                case VAProfileH264ConstrainedBaseline:
-                case VAProfileH264Main:
-                case VAProfileH264High:
-                    if (!caps.hwH264 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
-                        caps.hwH264 = true;
-                    }
-                    break;
-                case VAProfileH264High10:
-                    // High10 decoders can usually decode 8-bit streams too.
-                    if (!caps.hwH264 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
-                        caps.hwH264 = true;
-                    }
-                    if (!caps.hwH264High10 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420_10)) {
-                        caps.hwH264High10 = true;
-                    }
-                    break;
-                case VAProfileHEVCMain:
-                    if (!caps.hwHevc && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
-                        caps.hwHevc = true;
-                    }
-                    break;
-                case VAProfileHEVCMain10:
-                    // Main10 decoders handle 8-bit Main too, and a driver may list only Main10.
-                    if (!caps.hwHevc && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
-                        caps.hwHevc = true;
-                    }
-                    if (!caps.hwHevcMain10 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420_10)) {
-                        caps.hwHevcMain10 = true;
-                    }
-                    break;
-                case VAProfileAV1Profile0:
-                    if (!caps.hwAv1 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
-                        caps.hwAv1 = true;
-                    }
-                    if (!caps.hwAv1Main10 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420_10)) {
-                        caps.hwAv1Main10 = true;
-                    }
-                    break;
-                case VAProfileVP9Profile0:
-                    if (!caps.hwVp9 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
-                        caps.hwVp9 = true;
-                    }
-                    break;
-                case VAProfileVP9Profile2:
-                    // The 10/12-bit 4:2:0 profile.
-                    if (!caps.hwVp9Profile2 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420_10)) {
-                        caps.hwVp9Profile2 = true;
-                    }
-                    break;
-                    // No HEVC range extensions, SCC or 12-bit: the pipeline is 4:2:0 only, and the scanout path takes
-                    // no P012.
-                case VAProfileVVCMain10:
-                    // H.266 Main 10 also decodes 8-bit streams. Without vvc_vaapi in the lavc build the flags are
-                    // harmless: avcodec_get_hw_config() offers no HW config and the decoder falls back to SW.
-                    if (!caps.hwVvc && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420)) {
-                        caps.hwVvc = true;
-                    }
-                    if (!caps.hwVvcMain10 && HasVldDecode(vaDisplay, profile, VA_RT_FORMAT_YUV420_10)) {
-                        caps.hwVvcMain10 = true;
-                    }
-                    break;
-                default:
-                    break;
-            }
+    if (vaQueryConfigProfiles(vaDisplay, profiles.data(), &profileCount) != VA_STATUS_SUCCESS) {
+        profileCount = 0;
+    }
+    profiles.resize(static_cast<size_t>(std::clamp(profileCount, 0, maxProfiles))); // driver bug guard
+    // 8-bit and 10-bit separately per codec: a driver may list Main10 without Main, so neither implies the other, and a
+    // 10-bit profile can usually decode 8-bit streams too. No HEVC range extensions, SCC or 12-bit: the pipeline is
+    // 4:2:0 only, and the scanout path takes no P012.
+    struct DecodeRow {
+        VAProfile profile;
+        unsigned int rtFormat;
+        bool GpuCaps::*flag;
+    };
+    static constexpr auto kDecodeRows = std::to_array<DecodeRow>({
+        {.profile = VAProfileAV1Profile0, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwAv1},
+        {.profile = VAProfileAV1Profile0, .rtFormat = VA_RT_FORMAT_YUV420_10, .flag = &GpuCaps::hwAv1Main10},
+        {.profile = VAProfileH264ConstrainedBaseline, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwH264},
+        {.profile = VAProfileH264Main, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwH264},
+        {.profile = VAProfileH264High, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwH264},
+        {.profile = VAProfileH264High10, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwH264},
+        {.profile = VAProfileH264High10, .rtFormat = VA_RT_FORMAT_YUV420_10, .flag = &GpuCaps::hwH264High10},
+        {.profile = VAProfileHEVCMain, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwHevc},
+        {.profile = VAProfileHEVCMain10, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwHevc},
+        {.profile = VAProfileHEVCMain10, .rtFormat = VA_RT_FORMAT_YUV420_10, .flag = &GpuCaps::hwHevcMain10},
+        {.profile = VAProfileMPEG2Simple, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwMpeg2},
+        {.profile = VAProfileMPEG2Main, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwMpeg2},
+        {.profile = VAProfileVP9Profile0, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwVp9},
+        {.profile = VAProfileVP9Profile2, .rtFormat = VA_RT_FORMAT_YUV420_10, .flag = &GpuCaps::hwVp9Profile2},
+        // Harmless without vvc_vaapi in FFmpeg: avcodec_get_hw_config() then offers nothing, and software decodes.
+        {.profile = VAProfileVVCMain10, .rtFormat = VA_RT_FORMAT_YUV420, .flag = &GpuCaps::hwVvc},
+        {.profile = VAProfileVVCMain10, .rtFormat = VA_RT_FORMAT_YUV420_10, .flag = &GpuCaps::hwVvcMain10},
+    });
+    for (const auto &[profile, rtFormat, flag] : kDecodeRows) {
+        if (std::ranges::find(profiles, profile) != profiles.end() && HasVldDecode(vaDisplay, profile, rtFormat)) {
+            caps.*flag = true;
         }
     }
 
@@ -397,8 +322,8 @@ auto DisplayCaps::CanDriveDeepPlane() const noexcept -> bool {
 
 auto DisplayCaps::CanDriveHdrPlane() const noexcept -> bool {
     // Without any one of these an HDR commit silently falls back or fails with EINVAL.
-    return hasHdrOutputMetadata && hasColorspaceEnum && colorspaceBt2020Ycc && hasMaxBpc && maxBpcSupported >= 10 &&
-           planeSupportsP010 && planeEncodingBt709 && planeEncodingBt2020;
+    return hasHdrOutputMetadata && hasBt2020Colorspace && maxBpcSupported >= 10 && planeSupportsP010 &&
+           planeEncodingBt709 && planeEncodingBt2020;
 }
 
 auto DisplayCaps::HasHdrKind(StreamHdrKind kind) const noexcept -> bool {
@@ -541,7 +466,7 @@ auto ParseEdidSinkCaps(std::span<const uint8_t> edid, DisplayCaps &caps) noexcep
 }
 
 auto DisplayCaps::SelectDeepLink(uint32_t modeClockKhz) const noexcept -> DeepLink {
-    if (!CanDriveDeepPlane() || !hasMaxBpc || maxBpcSupported < deepBpc) {
+    if (!CanDriveDeepPlane() || maxBpcSupported < deepBpc) {
         return DeepLink::None;
     }
     // The TMDS clock grows with the depth; 64-bit, as a bogus EDID clock times the depth may overflow.

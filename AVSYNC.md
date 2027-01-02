@@ -591,34 +591,31 @@ flip cadence and OSD updates alive. Each re-present streak is measured in **wall
 VSyncs, so the printed duration is true even when the loop is preempted or page-flip events arrive
 late.
 
-State carried across iterations:
+`UnderrunTracker` holds the state of the current streak:
 
-- `lastFrameCommitMs` (atomic): time of the last fresh commit; 0 after a `Clear()`.
-- `gapStartMs`: start of the current streak; `0` means "anchor on the next re-present".
-- `peakGapMs`: peak of the current streak.
+- `gapStartMs`: its first re-present; `0` means "none yet".
+- `peakGapMs`: its length so far.
 
-Per re-present, only when `lastFrameCommitMs != 0` and outside trick play, sync sleep, pause, warmup
-grace and painted frames (still picture, notice, black frame), which are held on purpose:
+`RepeatFrame()` counts a re-present only after a fresh commit since the last `Clear()`
+(`lastFrameCommitMs`), and outside trick play, sync sleep, pause, warmup grace and painted frames
+(still picture, notice, black frame), which are held on purpose and reset the tracker:
 
-1. Anchor `gapStartMs = nowMs` if it is `0`.
-2. `currentGapMs = nowMs − gapStartMs`.
-3. If `currentGapMs` < `DISPLAY_UNDERRUN_IDLE_MAX_MS` (10 s), update `peakGapMs`; if also
-   `currentGapMs ≥ thresholdMs` and the log cooldown (`DISPLAY_UNDERRUN_LOG_MS`, 2 s) elapsed, log
-   `no new frame for Nms -- empty_vsyncs=M`, where M counts all empty VSyncs since the display
-   thread started.
-4. Else treat it as paused / stopped: clear `peakGapMs` but keep `gapStartMs`, so a long pause does
-   not re-anchor every iteration.
+1. Set `gapStartMs` to now if it is `0`.
+2. If the gap is shorter than `DISPLAY_UNDERRUN_IDLE_MAX_MS` (10 s), update `peakGapMs`; if it has
+   also reached the threshold and the log cooldown (`DISPLAY_UNDERRUN_LOG_MS`, 2 s) elapsed, log
+   `no new frame for Nms -- empty_vsyncs=M`, where M counts such VSyncs since the display thread
+   started.
+3. Else treat it as paused / stopped: clear `peakGapMs` but keep `gapStartMs`, so a long pause does
+   not start a new gap at every VSync.
 
-`thresholdMs = DISPLAY_UNDERRUN_MIN_VSYNCS × vsyncMs` (`DISPLAY_PRERENDER_CAPACITY + 2` VSyncs), at
-50 Hz `10 × 20 ms = 200 ms`. The `+2` allows one VSync of natural prerender absorption and one
-hiccup. The next fresh commit after a `peakGapMs ≥ thresholdMs` logs the peak as
-`new frames again after Nms -- empty_vsyncs=M`; every fresh commit resets `gapStartMs` and
-`peakGapMs`.
+The threshold is the time of `DISPLAY_UNDERRUN_MIN_VSYNCS` (`DISPLAY_PRERENDER_CAPACITY + 2`)
+VSyncs, at 50 Hz `10 × 20 ms = 200 ms`. The `+2` allows one VSync of natural prerender absorption
+and one hiccup. The next fresh commit logs a `peakGapMs` from it on as
+`new frames again after Nms -- empty_vsyncs=M` and resets the tracker.
 
-`clearing`, `inTrick`, `inSyncSleep`, `inPause` (device frozen) and a display mode change each
-force `gapStartMs = 0`, so a deliberate hold does not surface as a fake underrun. A
-`DISPLAY_FLIP_STUCK_MS` (200 ms) watchdog clears `flipPending` if the kernel swallows the
-page-flip event.
+A stream switch and a display mode change reset it too, so that they do not surface as a fake
+underrun. A `DISPLAY_FLIP_STUCK_MS` (200 ms) watchdog clears `flipPendingSinceMs` if the kernel
+swallows the page-flip event.
 
 While the display thread itself stands still, as in a GPU hang, it counts no gap. Its next round
 logs `picture frozen for Nms` once that took `DISPLAY_FREEZE_LOG_MIN_MS` (3 s).

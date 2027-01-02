@@ -94,7 +94,7 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === LIFECYCLE ===
     // ========================================================================
-    /// Opens @p alsaDevice and starts the processing thread; a no-op when that device is open already.
+    /// Opens @p alsaDevice and starts the processing thread; once per object.
     [[nodiscard]] auto Initialize(std::string_view alsaDevice) -> bool;
     [[nodiscard]] auto IsInitialized() const noexcept -> bool; ///< From Initialize() to Shutdown() or a fatal error
     auto Shutdown() -> void; ///< Stops the thread and closes ALSA, decoder and parser; idempotent
@@ -200,7 +200,7 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === AUDIO SINK CAPABILITIES ===
     // ========================================================================
-    auto ProbeSinkCaps() -> void; ///< Reads the sink's ELD into sinkCaps; a valid one is cached per device name
+    auto ProbeSinkCaps() -> void; ///< Reads the sink's ELD into sinkCaps, until it finds a valid one
 
     // ========================================================================
     // === IEC958 CONTROL ===
@@ -218,8 +218,7 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === OUTPUT DEVICE ===
     // ========================================================================
-    /// Closes ALSA, decoder and spdif muxer and resets all device state. Leaves the processing thread alone: it has
-    /// exited (Shutdown()) or is kept (device swap in Initialize()).
+    /// Closes ALSA, decoder and spdif muxer, once the processing thread has exited (Shutdown()).
     auto CloseAlsaDevice() -> void;
     /// Closes @p handle when open and clears the non-audio bit, which HDMI drivers keep past the close. That comes
     /// after hw_free: ALSA hooks (the `hdmi:` alias) lock the control until then and restore its old value.
@@ -316,7 +315,7 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     // === THREAD CONTROL ===
     // ========================================================================
-    std::atomic<bool> hasExited{false};   ///< Set by Action() just before it returns; Shutdown() polls it
+    std::atomic<bool> hasExited{true};    ///< False only while Action() runs; checked by Shutdown()
     std::atomic<bool> initialized{false}; ///< Set by Initialize(), cleared by CloseAlsaDevice() and a fatal ALSA error
     std::atomic<bool> stopping{false};    ///< Ends Action(); also set on a fatal ALSA error
 
@@ -350,8 +349,7 @@ class cAudioProcessor : public cThread {
     // ========================================================================
     std::string lastSinkReport; ///< Last logged probe verdict: an unchanged one is not repeated
     AudioSinkCaps sinkCaps;     ///< What the sink's ELD advertises; the defaults without one
-    bool sinkCapsCached{false}; ///< sinkCaps holds the ELD of sinkCapsDevice (a miss is probed again)
-    std::string sinkCapsDevice; ///< Device name of the last probe
+    bool sinkCapsCached{false}; ///< sinkCaps holds the sink's ELD (a miss is probed again)
     bool sinkEldAbsent{false};  ///< The last probe found no ELD control (analog, USB, loopback): no HDMI sink to obey
     std::atomic<bool> sinkHasEld{false};         ///< Lock-free sinkCaps.hasEld for SelectOutputChannels()
     std::atomic<unsigned> sinkMaxPcmChannels{2}; ///< Lock-free sinkCaps.pcmMaxChannels for SelectOutputChannels()

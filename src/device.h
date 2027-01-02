@@ -10,6 +10,7 @@
 
 #include "caps.h"
 #include "common.h"
+#include "kms.h"
 
 // C++ Standard Library
 #include <atomic>
@@ -46,7 +47,6 @@ struct VideoStreamInfo;
 /// VAAPI hardware context shared with the decoder and display subsystems.
 struct VaapiContext {
     GpuCaps caps{}; ///< GPU decode and VPP capabilities, filled once per attach
-    int drmFd{-1};  ///< DRM file descriptor, borrowed from cVaapiDevice
     std::unique_ptr<AVBufferRef, FreeAVBufferRef> hwDeviceRef; ///< VAAPI hardware device
 };
 
@@ -82,37 +82,6 @@ struct StreamModeRequest {
     [[nodiscard]] auto operator==(const StreamModeRequest &other) const noexcept -> bool = default;
     /// False while any field is unknown.
     [[nodiscard]] auto IsValid() const noexcept -> bool { return width > 0 && height > 0 && rateMilliHz > 0; }
-};
-
-// ============================================================================
-// === DRM DEVICES ===
-// ============================================================================
-
-/// Enumerates the system's DRM devices, to pick a primary node when no device path is configured. Range-for iterable.
-class cDrmDevices {
-  public:
-    cDrmDevices() = default; ///< Empty until Enumerate()
-    ~cDrmDevices() noexcept; ///< Frees the libdrm device list
-    ///@{
-    cDrmDevices(const cDrmDevices &) = delete; ///< Owns the libdrm device list: no copies, no moves
-    cDrmDevices(cDrmDevices &&) noexcept = delete;
-    auto operator=(const cDrmDevices &) -> cDrmDevices & = delete;
-    auto operator=(cDrmDevices &&) noexcept -> cDrmDevices & = delete;
-    ///@}
-
-    // ========================================================================
-    // === ENUMERATION ===
-    // ========================================================================
-    [[nodiscard]] auto begin() -> std::vector<drmDevicePtr>::iterator; ///< First enumerated DRM device
-    [[nodiscard]] auto end() -> std::vector<drmDevicePtr>::iterator;   ///< Past-the-end of the device list
-    [[nodiscard]] auto Enumerate() -> bool;                            ///< Fill the list; false if none found
-    [[nodiscard]] auto HasDevices() const noexcept -> bool; ///< True if Enumerate() found at least one device
-
-  private:
-    // ========================================================================
-    // === STATE ===
-    // ========================================================================
-    std::vector<drmDevicePtr> deviceList; ///< Enumerated DRM device descriptors
 };
 
 // ============================================================================
@@ -347,20 +316,23 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     [[nodiscard]] auto AttachHardware() -> bool; ///< Open the hardware, start the subsystems; refuses a double attach
     auto CloseHardware() -> void;                ///< Close VAAPI device reference and DRM file descriptor
-    auto DestroySubsystems() -> void;            ///< Shut down the subsystems in dependency order
+    /// Start audio, display, decoder, ambient light and PIP; after a failure DestroySubsystems() clears the rest.
+    [[nodiscard]] auto CreateSubsystems() -> bool;
+    auto DestroySubsystems() -> void; ///< Shut down the subsystems in dependency order
     auto DetachHardware() -> void; ///< Release DRM/VAAPI/ALSA/OSD for SetPlayMode(pmExtern); cControl and the VT stay
-    [[nodiscard]] auto LoadGpuCaps(std::string_view renderNode)
-        -> bool;                               ///< Query VAAPI decode profiles and VPP filter capabilities
-    [[nodiscard]] auto OpenHardware() -> bool; ///< Open DRM fd, create VAAPI hw device context, find render node
+    /// Open the DRM fd and the VAAPI device and read the GPU's capabilities; after a failure CloseHardware() clears the
+    /// rest.
+    [[nodiscard]] auto OpenHardware() -> bool;
     /// Before the audio opens: switch the CRTC off and wait, bounded, until the sound card powers down. Only that power
     /// cycle stops Intel HDMI audio from sending every bitstream as silent PCM, as it can after a TrueHD/DTS-HD stop.
     auto ResetHdmiAudio() -> void;
     [[nodiscard]] auto SelectDrmConnector()
         -> bool; ///< Scan connectors, pick a display mode, and store crtcId/connectorId
-    /// Validate one connector, pick its mode (exact; else, with @p allowModeFallback, PREFERRED then first) and latch
-    /// the activeMode, crtcId, connectorId and connectorName.
-    [[nodiscard]] auto TryAcceptConnector(drmModeConnector *connector, bool allowModeFallback, drmModeRes *resources)
-        -> bool;
+    /// Validate one connector and latch crtcId, connectorId, connectorName and the modes. Without @p allowModeFallback
+    /// only with the --resolution mode, so a partial cached mode list cannot lock in another one before the full EDID
+    /// probe finds it.
+    [[nodiscard]] auto TryAcceptConnector(const drmModeConnector &connector, const drmModeRes &resources,
+                                          bool allowModeFallback) -> bool;
 
     // ========================================================================
     // === AUDIO CODEC DETECTION ===
@@ -384,6 +356,8 @@ class cVaapiDevice : public cDevice {
     /// Drop everything queued and the codec state, keep the hardware. Clear() without its log line, which would come
     /// once per channel change and bury the unexpected callers.
     auto FlushPlayback() -> void;
+    /// Empty decoder, display and audio. @p forSeek stays in the stream, see cVaapiDecoder::FlushForSeek().
+    auto FlushSubsystems(bool forSeek) -> void;
 
     // ========================================================================
     // === REPLAY FEED ===
@@ -466,11 +440,10 @@ class cVaapiDevice : public cDevice {
     // === DISPLAY MODE ===
     // ========================================================================
     // The plain members are guarded by displayModeMutex.
-    drmModeModeInfo activeMode{}; ///< Mode selected at attach, for the display's first modeset; attaching thread only
     /// Full mode list of the selected connector. Not re-enumerated while attached: a fresh drmModeGetConnector() forces
     /// DDC and costs 100-500 ms per port (seconds on a CEC-standby sink).
     std::vector<drmModeModeInfo> connectorModes;
-    drmModeModeInfo defaultMode{};   ///< Mode chosen at attach: matcher fallback, ResetDisplayMode() target
+    drmModeModeInfo defaultMode{};   ///< Mode of the first modeset: matcher fallback, ResetDisplayMode() target
     uint64_t lastModeChangeMs{};     ///< cTimeMs::Now() of the last applied change; enforces the minimum interval
     StreamModeRequest lastRequest{}; ///< Last published format; replayed by ReevaluateDisplayMode()
     PlaybackSource lastRequestSource{PlaybackSource::LiveTv}; ///< Source that published lastRequest
@@ -602,9 +575,7 @@ class cVaapiDevice : public cDevice {
     // ========================================================================
     // === OSD ===
     // ========================================================================
-    int osdHeight{};       ///< Cached display height (px)
-    uint64_t osdModeGen{}; ///< Mode generation of the cached size; a mismatch voids it for VDR's 1 Hz UpdateOsdSize()
-    int osdWidth{};        ///< Cached display width (px)
+    std::atomic<uint64_t> osdModeGen{0}; ///< Mode generation GetOsdSize() last logged
 
     // ========================================================================
     // === SUBSYSTEMS ===

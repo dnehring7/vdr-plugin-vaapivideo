@@ -304,6 +304,24 @@ template <typename SyncPredicate>
     return Corroboration::None;
 }
 
+/// Position of the first NAL header (MPEG-2: start code value) behind an Annex-B start code from @p pos on; the size of
+/// @p data if there is none.
+[[nodiscard]] auto FindNalHeader(std::span<const uint8_t> data, size_t pos) noexcept -> size_t {
+    while (pos + 4 <= data.size()) {
+        // memchr() skips the long zero-free runs of compressed video with SIMD.
+        const auto *found = static_cast<const uint8_t *>(std::memchr(data.data() + pos, 0x00, data.size() - pos));
+        if (found == nullptr) [[unlikely]] {
+            break;
+        }
+        pos = static_cast<size_t>(found - data.data());
+        if (const size_t length = AnnexBStartCodeLength(data.data(), data.size(), pos); length != 0) {
+            return pos + length;
+        }
+        ++pos;
+    }
+    return data.size();
+}
+
 /// Length in bytes of one MPEG audio Layer II frame (ISO 11172-3 / 13818-3 LSF Table B.1); 0 for a reserved or
 /// free-format field. Other layers and MPEG2.5 are refused too, as DVB (TS 101 154) mandates Layer II and the verdict
 /// is AV_CODEC_ID_MP2.
@@ -442,10 +460,6 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
     // MPEG-2 slice start codes (0x01..0xAF) read as NAL headers alias H.264 and HEVC types, so confirmed MPEG-2 voids
     // both below.
     const size_t size = data.size();
-    if (size < 6) [[unlikely]] {
-        return AV_CODEC_ID_NONE;
-    }
-
     const uint8_t *p = data.data();
 
     CodecEvidence hevc{};
@@ -455,29 +469,7 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
     // HEVC seenMask: 0x01=VPS(type 32), 0x02=SPS(33), 0x04=PPS(34), 0x08=IDR/CRA.
     constexpr uint8_t kHevcParamMask = 0x07;
 
-    for (size_t i = 0; i + 4 <= size;) {
-        // memchr() skips the long zero-free runs of compressed video with SIMD.
-        const auto *found = static_cast<const uint8_t *>(std::memchr(p + i, 0x00, size - i));
-        if (!found) [[unlikely]] {
-            break;
-        }
-        i = static_cast<size_t>(found - p);
-
-        if (i + 4 > size) [[unlikely]] {
-            break;
-        }
-
-        const size_t startCodeLength = AnnexBStartCodeLength(p, size, i);
-        if (startCodeLength == 0) {
-            ++i;
-            continue;
-        }
-
-        const size_t nalPos = i + startCodeLength;
-        if (nalPos >= size) [[unlikely]] {
-            break;
-        }
-
+    for (size_t nalPos = FindNalHeader(data, 0); nalPos < size; nalPos = FindNalHeader(data, nalPos)) {
         const uint8_t nalHeader0 = p[nalPos];
 
         // 0xB3, 0xB5 and 0xB8 set the forbidden_zero_bit of H.264 and HEVC, so they are MPEG-2. mpeg2 seenMask:
@@ -489,7 +481,7 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
             } else if (nalHeader0 == 0xB5) {
                 bit = 0x02;
             }
-            mpeg2.Note(bit, i);
+            mpeg2.Note(bit, nalPos);
             // Stop at the threshold of mpegOk below.
             if ((mpeg2.seenMask & 0x01) != 0 && (mpeg2.seenMask & 0x06) != 0) [[unlikely]] {
                 break;
@@ -517,7 +509,7 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
                 }
 
                 if (bit != 0) {
-                    hevc.Note(bit, i);
+                    hevc.Note(bit, nalPos);
                 }
             }
         }
@@ -537,11 +529,9 @@ auto DetectVideoCodec(std::span<const uint8_t> data) noexcept -> AVCodecID {
             }
 
             if (bit != 0) {
-                avc.Note(bit, i);
+                avc.Note(bit, nalPos);
             }
         }
-
-        i = nalPos;
     }
 
     // A VPS is practically unique to HEVC, so one more type suffices; without it, two parameter sets.
@@ -645,34 +635,14 @@ class cBitReader {
 [[nodiscard]] auto FindNal(std::span<const uint8_t> data, AVCodecID codec, uint8_t targetType) noexcept
     -> std::span<const uint8_t> {
     const size_t size = data.size();
-    if (size < 4) {
-        return {};
-    }
     const uint8_t *p = data.data();
 
-    for (size_t i = 0; i + 4 <= size;) {
-        const auto *found = static_cast<const uint8_t *>(std::memchr(p + i, 0x00, size - i));
-        if (!found) {
-            break;
-        }
-        i = static_cast<size_t>(found - p);
-
-        const size_t startCodeLength = AnnexBStartCodeLength(p, size, i);
-        if (startCodeLength == 0) {
-            ++i;
-            continue;
-        }
-        const size_t nalPos = i + startCodeLength;
-        if (nalPos >= size) {
-            break;
-        }
-
+    for (size_t nalPos = FindNalHeader(data, 0); nalPos < size; nalPos = FindNalHeader(data, nalPos)) {
         uint8_t nalType = 0;
         size_t headerLength = 0;
         if (codec == AV_CODEC_ID_H264) {
             // Reject forbidden_zero_bit != 0.
             if ((p[nalPos] & 0x80) != 0) {
-                i = nalPos;
                 continue;
             }
             nalType = p[nalPos] & 0x1F;
@@ -680,7 +650,6 @@ class cBitReader {
         } else if (codec == AV_CODEC_ID_HEVC) {
             // Reject forbidden_zero_bit != 0.
             if (nalPos + 1 >= size || (p[nalPos] & 0x80) != 0) {
-                i = nalPos;
                 continue;
             }
             nalType = (p[nalPos] >> 1) & 0x3F;
@@ -704,8 +673,6 @@ class cBitReader {
             }
             return data.subspan(payloadStart, end - payloadStart);
         }
-
-        i = nalPos;
     }
     return {};
 }
@@ -871,27 +838,9 @@ class cBitReader {
     info.codecId = AV_CODEC_ID_MPEG2VIDEO;
 
     const size_t size = data.size();
-    if (size < 7) {
-        return info;
-    }
     const uint8_t *p = data.data();
 
-    for (size_t i = 0; i + 7 <= size;) {
-        const auto *found = static_cast<const uint8_t *>(std::memchr(p + i, 0x00, size - i));
-        if (!found) {
-            break;
-        }
-        i = static_cast<size_t>(found - p);
-
-        const size_t startCodeLength = AnnexBStartCodeLength(p, size, i);
-        if (startCodeLength == 0) {
-            ++i;
-            continue;
-        }
-        const size_t headerPos = i + startCodeLength;
-        if (headerPos + 4 > size) {
-            break;
-        }
+    for (size_t headerPos = FindNalHeader(data, 0); headerPos + 4 <= size; headerPos = FindNalHeader(data, headerPos)) {
         if (!info.hasSps) { // sequence_header: horizontal_size(12), vertical_size(12)
             if (p[headerPos] == 0xB3) {
                 const uint32_t sizeBits = ReadBe24(p + headerPos + 1);
@@ -899,7 +848,6 @@ class cBitReader {
                 info.codedHeight = static_cast<int>(sizeBits & 0x0FFF);
                 info.hasSps = info.codedWidth > 0 && info.codedHeight > 0;
             }
-            i = headerPos;
             continue;
         }
         // MPEG-2 mandates the sequence_extension (0xB5, id 0x1) as the next start code. Any other one means MPEG-1,

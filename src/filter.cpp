@@ -245,6 +245,21 @@ constexpr const char *FILTER_SW_SHARPEN_MILD = "unsharp=3:3:1/4:3:3:0";
 constexpr const char *FILTER_SW_SHARPEN_MEDIUM = "unsharp=5:5:1/2:5:5:0";
 ///@}
 
+/// What is shown of a picture, and how large.
+struct PictureFit {
+    uint32_t cropHeight{0}; ///< Height after the manual zoom
+    uint32_t cropWidth{0};  ///< Width after the manual zoom
+    uint32_t cropX{0};      ///< Columns cut off on each side
+    uint32_t cropY{0};      ///< Rows cut off at top and bottom
+    uint32_t height{0};     ///< Scaled height
+    uint32_t width{0};      ///< Scaled width
+
+    /// True if the manual zoom cuts something off.
+    [[nodiscard]] auto HasCrop() const noexcept -> bool { return cropX > 0 || cropY > 0; }
+    /// True if the scaler receives another size than it puts out.
+    [[nodiscard]] auto NeedsResize() const noexcept -> bool { return width != cropWidth || height != cropHeight; }
+};
+
 /// Parameters of a graph's source besides its frames context.
 struct SourceFormat {
     AVColorRange colorRange{AVCOL_RANGE_UNSPECIFIED}; ///< Left out of the graph while unspecified
@@ -382,6 +397,70 @@ struct SourceFormat {
     return *std::ranges::find(graphFilters, 0U, &AVFilterContext::nb_outputs);
 }
 
+/// Fits a picture of @p srcWidth x @p srcHeight into the video rect, as KMS scans out 1:1.
+[[nodiscard]] auto FitPicture(int srcWidth, int srcHeight, AVRational sampleAspect,
+                              const cVideoFilterChain::BuildParams &params) -> PictureFit {
+    // Even for 4:2:0 chroma, and never a surface of size 0.
+    const auto evenAtLeastTwo = [](uint32_t value) noexcept -> uint32_t { return std::max(value & ~1U, 2U); };
+
+    // Manual zoom: a symmetric crop before the scale. Offsets and sizes are even, as an odd one splits a 4:2:0 chroma
+    // sample, and the kept region stays >= 2 px. The crop leaves the SAR alone, so the DAR fit below works on the
+    // cropped size. 0.499 only guards against the degenerate 0.5; the largest zoom level maps to about 0.167.
+    const auto cropOffset = [](uint32_t size, double fraction) noexcept -> uint32_t {
+        const uint32_t maxOffset = size > 2U ? (((size - 2U) / 2U) & ~1U) : 0U;
+        return std::min(static_cast<uint32_t>(static_cast<double>(size) * std::clamp(fraction, 0.0, 0.499)) & ~1U,
+                        maxOffset);
+    };
+    PictureFit fit{.cropHeight = static_cast<uint32_t>(srcHeight), .cropWidth = static_cast<uint32_t>(srcWidth)};
+    fit.cropX = cropOffset(fit.cropWidth, params.cropH);
+    fit.cropY = cropOffset(fit.cropHeight, params.cropV);
+    if (fit.HasCrop()) {
+        fit.cropWidth = evenAtLeastTwo(fit.cropWidth - (2U * fit.cropX));
+        fit.cropHeight = evenAtLeastTwo(fit.cropHeight - (2U * fit.cropY));
+    }
+
+    // Source DAR divided by the scanout pixel aspect: the shape in raster pixels that looks right on the panel. On an
+    // anamorphic timing (720x576 flagged 16:9) a 16:9 source would otherwise letterbox into 720x405, which the TV
+    // stretches to full width, 30% too short.
+    const uint64_t aspectNum = params.outputPixelAspectNum > 0 ? params.outputPixelAspectNum : 1;
+    const uint64_t aspectDen = params.outputPixelAspectDen > 0 ? params.outputPixelAspectDen : 1;
+    uint64_t fitNum = static_cast<uint64_t>(fit.cropWidth) * static_cast<uint64_t>(sampleAspect.num) * aspectDen;
+    uint64_t fitDen = static_cast<uint64_t>(fit.cropHeight) * static_cast<uint64_t>(sampleAspect.den) * aspectNum;
+    // 3D: the TV stretches each half to the screen. Side by side from 2.5:1, or top/bottom under 1.5:1, packs
+    // full-resolution eyes: fit one eye, half the frame's aspect on the packed axis.
+    if (params.stereo3d == DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF && fitNum * 2 >= fitDen * 5) {
+        fitDen *= 2;
+    } else if (params.stereo3d == DRM_MODE_FLAG_3D_TOP_AND_BOTTOM && fitNum * 2 < fitDen * 3) {
+        fitNum *= 2;
+    }
+
+    const uint32_t dstWidth = params.outputWidth;
+    const uint32_t dstHeight = params.outputHeight;
+    fit.width = dstWidth;
+    fit.height = dstHeight;
+    // Cross-multiplied, to stay free of rounding.
+    if (fitNum * dstHeight > fitDen * dstWidth) { // source wider: letterbox
+        fit.height = static_cast<uint32_t>(dstWidth * fitDen / fitNum);
+    } else if (fitNum * dstHeight < fitDen * dstWidth) { // source narrower: pillarbox
+        fit.width = static_cast<uint32_t>(dstHeight * fitNum / fitDen);
+    }
+    fit.width = evenAtLeastTwo(fit.width);
+    fit.height = evenAtLeastTwo(fit.height);
+
+    // Snap to the exact rect within 2.5%, an invisible stretch: H.264 SD signals 16:9 as SAR 16:11, meant for the 704
+    // active columns, so all 720 give 1.818:1 and thin black bars, and rounding leaves slivers too. Real
+    // letterbox/pillarbox (4:3, 1.85:1, scope) is larger. The <= guards against unsigned underflow, as evenAtLeastTwo()
+    // can exceed a 1-px rect.
+    constexpr uint32_t kSnapDivisor = 40; // 1/40 = 2.5%
+    if (fit.width <= dstWidth && dstWidth - fit.width <= dstWidth / kSnapDivisor) {
+        fit.width = evenAtLeastTwo(dstWidth);
+    }
+    if (fit.height <= dstHeight && dstHeight - fit.height <= dstHeight / kSnapDivisor) {
+        fit.height = evenAtLeastTwo(dstHeight);
+    }
+    return fit;
+}
+
 /// Bytes from the first to the last plane of a @p mapped surface.
 [[nodiscard]] auto MappedBytes(const AVFrame *mapped) -> size_t {
     const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(mapped->format));
@@ -484,84 +563,13 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const bool isRgbSource =
         srcDescriptor != nullptr && (srcDescriptor->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)) != 0;
 
-    const uint32_t dstWidth = params.outputWidth;
-    const uint32_t dstHeight = params.outputHeight;
-
-    // VPP fits the picture to the video rect, as KMS scans out 1:1. An unknown SAR (0/0) counts as square.
-    const int sarNum = firstFrame->sample_aspect_ratio.num > 0 ? firstFrame->sample_aspect_ratio.num : 1;
-    const int sarDen = firstFrame->sample_aspect_ratio.den > 0 ? firstFrame->sample_aspect_ratio.den : 1;
-
-    // Manual zoom: a symmetric crop before the scale. Offsets and sizes are even, as an odd one splits a 4:2:0 chroma
-    // sample, and the kept region stays >= 2 px. The crop leaves the SAR alone, so the DAR fit below works on the
-    // cropped size. 0.499 only guards against the degenerate 0.5; the largest zoom level maps to about 0.167.
-    const double cropFractionH = std::clamp(params.cropH, 0.0, 0.499);
-    const double cropFractionV = std::clamp(params.cropV, 0.0, 0.499);
-    bool wantsCrop = cropFractionH > 0.0 || cropFractionV > 0.0;
-    auto croppedWidth = static_cast<uint32_t>(srcWidth);
-    auto croppedHeight = static_cast<uint32_t>(srcHeight);
-    uint32_t cropOffsetX = 0;
-    uint32_t cropOffsetY = 0;
-    if (wantsCrop) {
-        const auto uncroppedWidth = static_cast<uint32_t>(srcWidth);
-        const auto uncroppedHeight = static_cast<uint32_t>(srcHeight);
-        const uint32_t maxCropX = uncroppedWidth > 2U ? (((uncroppedWidth - 2U) / 2U) & ~1U) : 0U;
-        const uint32_t maxCropY = uncroppedHeight > 2U ? (((uncroppedHeight - 2U) / 2U) & ~1U) : 0U;
-        cropOffsetX =
-            std::min(static_cast<uint32_t>(static_cast<double>(uncroppedWidth) * cropFractionH) & ~1U, maxCropX);
-        cropOffsetY =
-            std::min(static_cast<uint32_t>(static_cast<double>(uncroppedHeight) * cropFractionV) & ~1U, maxCropY);
-        croppedWidth = std::max((uncroppedWidth - (2U * cropOffsetX)) & ~1U, 2U);
-        croppedHeight = std::max((uncroppedHeight - (2U * cropOffsetY)) & ~1U, 2U);
-        // The crop may have rounded down to nothing.
-        wantsCrop = cropOffsetX > 0U || cropOffsetY > 0U;
-    }
-
-    // Source DAR divided by the scanout pixel aspect: the shape in raster pixels that looks right on the panel. On an
-    // anamorphic timing (720x576 flagged 16:9) a 16:9 source would otherwise letterbox into 720x405, which the TV
-    // stretches to full width, 30% too short.
-    const uint64_t aspectNum = params.outputPixelAspectNum > 0 ? params.outputPixelAspectNum : 1;
-    const uint64_t aspectDen = params.outputPixelAspectDen > 0 ? params.outputPixelAspectDen : 1;
-    uint64_t fitNum = static_cast<uint64_t>(croppedWidth) * static_cast<uint64_t>(sarNum) * aspectDen;
-    uint64_t fitDen = static_cast<uint64_t>(croppedHeight) * static_cast<uint64_t>(sarDen) * aspectNum;
-    // 3D: the TV stretches each half to the screen. Side by side from 2.5:1, or top/bottom under 1.5:1, packs
-    // full-resolution eyes: fit one eye, half the frame's aspect on the packed axis.
-    if (params.stereo3d == DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF && fitNum * 2 >= fitDen * 5) {
-        fitDen *= 2;
-    } else if (params.stereo3d == DRM_MODE_FLAG_3D_TOP_AND_BOTTOM && fitNum * 2 < fitDen * 3) {
-        fitNum *= 2;
-    }
-
-    uint32_t filterWidth = dstWidth;
-    uint32_t filterHeight = dstHeight;
-
-    // Cross-multiplied, to stay free of rounding.
-    if (fitNum * dstHeight > fitDen * static_cast<uint64_t>(dstWidth)) {
-        filterWidth = dstWidth; // source wider: letterbox
-        filterHeight = static_cast<uint32_t>(static_cast<uint64_t>(dstWidth) * fitDen / fitNum);
-    } else if (fitNum * dstHeight < fitDen * static_cast<uint64_t>(dstWidth)) {
-        filterHeight = dstHeight; // source narrower: pillarbox
-        filterWidth = static_cast<uint32_t>(static_cast<uint64_t>(dstHeight) * fitNum / fitDen);
-    }
-
-    // Even for 4:2:0 chroma, and never a surface of size 0.
-    const auto evenAtLeastTwo = [](uint32_t value) noexcept -> uint32_t { return std::max(value & ~1U, 2U); };
-    filterWidth = evenAtLeastTwo(filterWidth);
-    filterHeight = evenAtLeastTwo(filterHeight);
-
-    // Snap to the exact rect within 2.5%, an invisible stretch: H.264 SD signals 16:9 as SAR 16:11, meant for the 704
-    // active columns, so all 720 give 1.818:1 and thin black bars, and rounding leaves slivers too. Real
-    // letterbox/pillarbox (4:3, 1.85:1, scope) is larger. The <= guards against unsigned underflow, as evenAtLeastTwo()
-    // can exceed a 1-px rect.
-    constexpr uint32_t kSnapDivisor = 40; // 1/40 = 2.5%
-    if (filterWidth <= dstWidth && dstWidth - filterWidth <= dstWidth / kSnapDivisor) {
-        filterWidth = evenAtLeastTwo(dstWidth);
-    }
-    if (filterHeight <= dstHeight && dstHeight - filterHeight <= dstHeight / kSnapDivisor) {
-        filterHeight = evenAtLeastTwo(dstHeight);
-    }
-
-    // The scaler receives the cropped size.
-    const bool needsResize = (filterWidth != croppedWidth || filterHeight != croppedHeight);
+    // An unknown SAR (0/0) counts as square.
+    const AVRational sampleAspect{
+        .num = firstFrame->sample_aspect_ratio.num > 0 ? firstFrame->sample_aspect_ratio.num : 1,
+        .den = firstFrame->sample_aspect_ratio.den > 0 ? firstFrame->sample_aspect_ratio.den : 1};
+    const PictureFit fit = FitPicture(srcWidth, srcHeight, sampleAspect, params);
+    const bool wantsCrop = fit.HasCrop();
+    const bool needsResize = fit.NeedsResize();
 
     // The mode is explicit, as scale_vaapi defaults to hq, which costs too much GPU time at 4K. So is the size: a GPU
     // crop leaves the link size unchanged, to which w/h default. P010 keeps 10 bits through the VPP: HDR needs them,
@@ -577,7 +585,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         const char *transfer = (params.hdrInfo.kind == StreamHdrKind::Hlg) ? "arib-std-b67" : "smpte2084";
         scaleFilter = std::format("scale_vaapi=w={}:h={}:mode={}:format={}:out_color_matrix=bt2020nc"
                                   ":out_color_primaries=bt2020:out_color_transfer={}:out_range=tv",
-                                  filterWidth, filterHeight, vppScaleMode, pixelFormat, transfer);
+                                  fit.width, fit.height, vppScaleMode, pixelFormat, transfer);
     } else {
         // BT.601 is converted to BT.709 in a small pass ahead of one that crops or scales, as iHD rounds the matrix so
         // coarsely there that it tints the grays. Its conversion to RGB does not.
@@ -587,7 +595,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
             convertFilter = SdrScaleFilter(matrix, 0, 0, vppScaleMode, pixelFormat);
             matrix = AVCOL_SPC_BT709;
         }
-        scaleFilter = SdrScaleFilter(matrix, filterWidth, filterHeight, vppScaleMode, pixelFormat);
+        scaleFilter = SdrScaleFilter(matrix, fit.width, fit.height, vppScaleMode, pixelFormat);
     }
     // Nothing to scale, crop or convert: behind a node that rendered the picture anew (a deinterlacer, an upload), the
     // scaler would only copy it, 50 times a second for 1080i on a 1080p screen.
@@ -620,6 +628,11 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const bool useSwPost = !minimalChain && !params.hdrPassthrough && !isUhd &&
                            ((swDeintRequested && interlaced) || swDenoiseRequested || gradfunRequested ||
                             ditherRequested || swSharpenRequested || swScaleRequested);
+    // The stages deinterlace, denoise, deband, scale, sharpen run in software up to the last software one, the rest on
+    // the GPU. So the scale stays there unless it is a software one or a software sharpen pulls it along.
+    const bool scaleInSw = useSwPost && (swScaleRequested || swSharpenRequested);
+    // A picture in system memory is cropped before the upload, so that zoom adds no GPU readback.
+    const bool cropInSw = scaleInSw || (isSoftwareDecode && !useSwPost);
 
     // DVB streams with variable bit rate may omit the frame rate; 50/1 is the DVB-S/T baseline (25i). It is already a
     // field rate, which fieldRateFactor doubles again: harmless for the fps filter, but fpsDeclared keeps it from the
@@ -669,8 +682,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     std::vector<std::string> filters;
     // Set below for each software deinterlacer; see HasFrames().
     bool chainHasFrames = insertFpsFilter;
-    const std::string cropFilter =
-        std::format("crop={}:{}:{}:{}", croppedWidth, croppedHeight, cropOffsetX, cropOffsetY);
+    const std::string cropFilter = std::format("crop={}:{}:{}:{}", fit.cropWidth, fit.cropHeight, fit.cropX, fit.cropY);
 
     if (isRgbSource) {
         softwareFilters.push_back(
@@ -678,10 +690,6 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     }
     if (useSwPost) {
         // --- Software post-processing: one download, one hwupload ---
-        // The stages deinterlace, denoise, deband, scale, sharpen run in software up to the last software one, the rest
-        // on the GPU. So the scale stays there unless it is a software one or a software sharpen pulls it along.
-        const bool scaleInSw = swScaleRequested || swSharpenRequested;
-
         // A HW selection forced into software by another choice lands on bwdif.
         if (interlaced) {
             softwareFilters.emplace_back(params.userDeintMode == DeintMode::SwW3fdif ? FILTER_SW_DEINT_W3FDIF
@@ -708,7 +716,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
                 const char *swScaleFlags = fastScale ? "bilinear" : "lanczos+full_chroma_int+accurate_rnd";
                 softwareFilters.push_back(
                     std::format("scale=w={}:h={}:flags={}:in_color_matrix=auto:out_color_matrix=bt709:out_range=tv",
-                                filterWidth, filterHeight, swScaleFlags));
+                                fit.width, fit.height, swScaleFlags));
             }
         }
         if (swSharpenRequested) {
@@ -725,31 +733,6 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         const bool uploadP010 = keepDepth || (params.deepOutput && scaleInSw);
         softwareFilters.emplace_back(uploadP010 ? "format=p010le" : "format=nv12"); // dithers a deeper picture
         filters.emplace_back("hwupload");
-
-        // -- GPU tail --
-        // Denoising belongs before the scale. With the scale in software it would need a second round trip, so it is
-        // dropped.
-        if (!scaleInSw && gpuDenoiseLevel > 0) {
-            filters.push_back(std::format("denoise_vaapi=denoise={}", gpuDenoiseLevel));
-        }
-        if (!scaleInSw) {
-            if (!convertFilter.empty()) {
-                filters.push_back(convertFilter);
-            }
-            // On the GPU, crop only sets metadata, which scale_vaapi applies in the same pass.
-            if (wantsCrop) {
-                filters.push_back(cropFilter);
-            }
-            if (!scaleIsCopy) {
-                filters.push_back(scaleFilter);
-            }
-        } else if (params.deepRgb) {
-            // Only converts to RGB, as swscale has scaled already.
-            filters.push_back(SdrScaleFilter(AVCOL_SPC_BT709, filterWidth, filterHeight, "fast", pixelFormat));
-        }
-        if (gpuSharpenLevel > 0) {
-            filters.push_back(std::format("sharpness_vaapi=sharpness={}", gpuSharpenLevel));
-        }
     } else {
         // --- GPU post-processing: zero-copy where possible ---
         if (interlaced && !params.stillPicture) {
@@ -774,37 +757,41 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
         }
 
         if (isSoftwareDecode) {
-            // Crop before the upload, so zoom adds no GPU readback. An 8-bit source goes up as NV12 even for 10-bit
-            // output, as scale_vaapi widens it.
+            // An 8-bit source goes up as NV12 even for 10-bit output, as scale_vaapi widens it.
             softwareFilters.emplace_back((params.hdrPassthrough || keepDepth) ? "format=p010le" : "format=nv12");
             if (wantsCrop) {
                 softwareFilters.push_back(cropFilter);
             }
             filters.emplace_back("hwupload");
         }
+    }
 
-        // Ahead of the crop node: scale_vaapi has to be the pass that reads the crop.
+    // --- GPU tail ---
+    if (scaleInSw) {
+        // No denoise_vaapi: it belongs before the scale and would need a second round trip.
+        if (params.deepRgb) {
+            // Only converts to RGB, as swscale has scaled already.
+            filters.push_back(SdrScaleFilter(AVCOL_SPC_BT709, fit.width, fit.height, "fast", pixelFormat));
+        }
+    } else {
         if (gpuDenoiseLevel > 0) {
             filters.push_back(std::format("denoise_vaapi=denoise={}", gpuDenoiseLevel));
         }
-
         if (!convertFilter.empty()) {
             filters.push_back(convertFilter);
         }
-
-        // On a VAAPI surface crop only sets AVFrame::crop_*, which scale_vaapi reads as the VPP surface_region.
-        if (wantsCrop && !isSoftwareDecode) {
+        // On a VAAPI surface crop only sets AVFrame::crop_*, which the next pass reads as the VPP surface_region: that
+        // has to be scale_vaapi.
+        if (wantsCrop && !cropInSw) {
             filters.push_back(cropFilter);
         }
-
         // Alone, the scaler stays even as a copy, so that neither reserve nor scanout holds the decoder's own surfaces.
         if (!scaleIsCopy || filters.empty()) {
             filters.push_back(scaleFilter);
         }
-
-        if (gpuSharpenLevel > 0) {
-            filters.push_back(std::format("sharpness_vaapi=sharpness={}", gpuSharpenLevel));
-        }
+    }
+    if (gpuSharpenLevel > 0) {
+        filters.push_back(std::format("sharpness_vaapi=sharpness={}", gpuSharpenLevel));
     }
 
     if (params.sdrToHdr != StreamHdrKind::Sdr) {
@@ -828,7 +815,7 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
                         .frameRate = {.num = fpsNum, .den = fpsDen},
                         .height = srcHeight,
                         .pixelFormat = srcPixelFormat,
-                        .sampleAspect = {.num = sarNum, .den = sarDen},
+                        .sampleAspect = sampleAspect,
                         .width = srcWidth};
     std::string description;
     std::unique_ptr<AVFilterGraph, FreeAVFilterGraph> newSoftwareGraph;
@@ -913,10 +900,12 @@ auto cVideoFilterChain::Build(AVFrame *firstFrame, const BuildParams &params) ->
     const bool chainDeinterlaces = interlaced && !params.stillPicture && (useSwPost || isSoftwareDecode || hasHwDeint);
     const std::string fpsLabel =
         fpsDeclared ? std::format("@{:.3f}Hz", static_cast<double>(fpsNum) / fpsDen) : std::string{};
-    const std::string sarLabel = sarNum != sarDen ? std::format(" SAR {}:{}", sarNum, sarDen) : std::string{};
+    const std::string sarLabel = sampleAspect.num != sampleAspect.den
+                                     ? std::format(" SAR {}:{}", sampleAspect.num, sampleAspect.den)
+                                     : std::string{};
     const std::string summary =
-        std::format("{}x{}{}{} -> {}x{} {}, format={}{}{}", srcWidth, srcHeight, fpsLabel, sarLabel, filterWidth,
-                    filterHeight, params.hdrPassthrough ? StreamHdrKindName(params.hdrInfo.kind) : "SDR", pixelFormat,
+        std::format("{}x{}{}{} -> {}x{} {}, format={}{}{}", srcWidth, srcHeight, fpsLabel, sarLabel, fit.width,
+                    fit.height, params.hdrPassthrough ? StreamHdrKindName(params.hdrInfo.kind) : "SDR", pixelFormat,
                     chainDeinterlaces ? ", deinterlaced" : "", cadenceTag);
     // The source args carry what the summary leaves out: pixel format, time base, color matrix and range.
     if (!compactLog) {

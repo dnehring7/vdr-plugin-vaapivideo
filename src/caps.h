@@ -90,14 +90,12 @@ struct DisplayCaps {
     bool planeSupportsRgb10{};  ///< IN_FORMATS of the video plane lists DRM_FORMAT_XRGB2101010
 
     // --- Connector properties ---
-    bool colorspaceBt2020Ycc{};  ///< Colorspace offers BT2020_YCC, distinct from Default
     uint8_t deepBpc{10};         ///< Link depth to ask for with 10-bit video; 12 on Intel HDMI ports that lack 10
-    bool hasColorspaceEnum{};    ///< Connector has the Colorspace property
+    bool hasBt2020Colorspace{};  ///< Connector property Colorspace offers BT2020_YCC and Default
     bool hasHdrOutputMetadata{}; ///< Connector has the HDR_OUTPUT_METADATA property
-    bool hasMaxBpc{};            ///< Connector has "max bpc" with at least 2 values
     bool hasYuv420Format{};      ///< "color format" offers YCbCr 4:2:0 (AUTO never picks it to gain depth)
     bool linkDithers{};          ///< Driver dithers a deeper plane down to the link depth (amdgpu); others cut the bits
-    uint8_t maxBpcSupported{8};  ///< Highest "max bpc" value; clamped to [8, 16] at probe time
+    uint8_t maxBpcSupported{8};  ///< Highest "max bpc" value, within [8, 16]; 8 without that property
 
     // --- EDID sink flags ---
     bool sinkBt2020Rgb{};      ///< Colorimetry Data Block lists BT.2020 RGB; laptop panels list it alone

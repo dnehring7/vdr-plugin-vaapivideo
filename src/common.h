@@ -8,8 +8,7 @@
 #ifndef VDR_VAAPIVIDEO_COMMON_H
 #define VDR_VAAPIVIDEO_COMMON_H
 
-// config.h includes no project header, so this stays acyclic; ModePictureAspect() falls back to its display default.
-#include "config.h"
+#include "config.h" // IsTraceEnabled(); it includes no project header, so this stays acyclic
 
 // C++ Standard Library
 #include <algorithm>
@@ -18,16 +17,10 @@
 #include <cctype>
 #include <cstdint>
 #include <format>
-#include <numeric>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
-
-// DRM/KMS
-#include <libdrm/drm_mode.h>
-#include <xf86drm.h>
-#include <xf86drmMode.h>
 
 // FFmpeg
 #pragma GCC diagnostic push
@@ -239,55 +232,7 @@ struct StreamStartTrace {
 }
 
 // ============================================================================
-// === DRM/KMS MODE IDENTITY ===
-// ============================================================================
-
-/// Exact refresh rate of a KMS mode, in millihertz; 0 for a degenerate mode.
-///
-/// drmModeModeInfo::vrefresh is rounded to whole Hz, so 59.94 and 60 look alike there, and the wrong one costs a
-/// duplicated frame every ~1000. Mirrors the kernel's drm_mode_vrefresh(), so the value rounds to what the driver
-/// reports.
-[[nodiscard]] inline auto ModeRefreshMilliHz(const drmModeModeInfo &mode) noexcept -> uint32_t {
-    if (mode.htotal == 0 || mode.vtotal == 0 || mode.clock == 0) [[unlikely]] {
-        return 0;
-    }
-    // Interlaced modes are quoted at their field rate; doublescan and vscan divide it.
-    uint64_t num = static_cast<uint64_t>(mode.clock) * 1000000ULL;
-    if ((mode.flags & DRM_MODE_FLAG_INTERLACE) != 0) {
-        num *= 2;
-    }
-    uint64_t den = static_cast<uint64_t>(mode.htotal) * static_cast<uint64_t>(mode.vtotal);
-    if ((mode.flags & DRM_MODE_FLAG_DBLSCAN) != 0) {
-        den *= 2;
-    }
-    if (mode.vscan > 1) {
-        den *= mode.vscan;
-    }
-    return static_cast<uint32_t>((num + (den / 2)) / den); // round to nearest
-}
-
-/// True iff size, exact rate and 3D layout agree; no other timing difference is worth a modeset's HDMI relink.
-[[nodiscard]] inline auto IsSameOutputMode(const drmModeModeInfo &a, const drmModeModeInfo &b) noexcept -> bool {
-    return a.hdisplay == b.hdisplay && a.vdisplay == b.vdisplay && ModeRefreshMilliHz(a) == ModeRefreshMilliHz(b) &&
-           (a.flags & DRM_MODE_FLAG_3D_MASK) == (b.flags & DRM_MODE_FLAG_3D_MASK);
-}
-
-/// Log suffix naming a DRM_MODE_FLAG_3D_* layout; empty for 2D.
-[[nodiscard]] inline auto Stereo3dLabel(uint32_t flags) noexcept -> const char * {
-    switch (flags & DRM_MODE_FLAG_3D_MASK) {
-        case 0:
-            return "";
-        case DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF:
-            return " (3D side-by-side)";
-        case DRM_MODE_FLAG_3D_TOP_AND_BOTTOM:
-            return " (3D top/bottom)";
-        default:
-            return " (3D)";
-    }
-}
-
-// ============================================================================
-// === DRM/KMS MODE ASPECT ===
+// === ASPECT RATIO ===
 // ============================================================================
 
 /// An exact width:height ratio, so the VPP fit can cross-multiply in integers (see cVideoFilterChain::Build()).
@@ -295,64 +240,6 @@ struct AspectRatio {
     uint32_t den{1}; ///< Height side of the ratio
     uint32_t num{1}; ///< Width side of the ratio
 };
-
-/// Picture aspect a KMS mode is meant to be shown at, as an exact ratio.
-///
-/// Not hdisplay/vdisplay: the CEA SD timings (720x576, 720x480) are anamorphic and exist in a 4:3 and a 16:9 variant
-/// that differ only in the picture-aspect flag. VESA/GTF timings carry none and are square-pixel, so the pixel ratio is
-/// the fallback.
-///
-/// The kernel reports the flag only once DRM_CLIENT_CAP_ATOMIC (or DRM_CLIENT_CAP_ASPECT_RATIO) is taken on the fd. In
-/// the mode blob it makes the driver emit the CEA VIC / AVI-InfoFrame aspect that tells the TV to stretch an anamorphic
-/// raster back out.
-[[nodiscard]] inline auto ModePictureAspectRatio(const drmModeModeInfo &mode) noexcept -> AspectRatio {
-    switch (mode.flags & DRM_MODE_FLAG_PIC_AR_MASK) {
-        case DRM_MODE_FLAG_PIC_AR_4_3:
-            return {.den = 3, .num = 4};
-        case DRM_MODE_FLAG_PIC_AR_16_9:
-            return {.den = 9, .num = 16};
-        case DRM_MODE_FLAG_PIC_AR_64_27:
-            return {.den = 27, .num = 64};
-        case DRM_MODE_FLAG_PIC_AR_256_135:
-            return {.den = 135, .num = 256};
-        default:
-            break;
-    }
-    if (mode.hdisplay == 0 || mode.vdisplay == 0) [[unlikely]] {
-        return {.den = 1, .num = 1};
-    }
-    return {.den = mode.vdisplay, .num = mode.hdisplay};
-}
-
-/// ModePictureAspectRatio() as a double, for the mode matcher's aspect tolerance test.
-[[nodiscard]] inline auto ModePictureAspect(const drmModeModeInfo &mode) noexcept -> double {
-    const AspectRatio aspect = ModePictureAspectRatio(mode);
-    if (aspect.den == 0) [[unlikely]] {
-        return CONFIG_DISPLAY_ASPECT_DEFAULT;
-    }
-    return static_cast<double>(aspect.num) / static_cast<double>(aspect.den);
-}
-
-/// Width:height of one framebuffer pixel on the panel: 1:1 on square-pixel timings, 64:45 / 32:27 on a 720x576 /
-/// 720x480 flagged 16:9.
-///
-/// KMS scanout does not scale, so only the VPP fit can compensate the anamorphic stretch. Without that, a 16:9 source
-/// is letterboxed into a 1.25:1 raster, which the TV stretches back out: ~30% short vertically.
-[[nodiscard]] inline auto ModePixelAspectRatio(const drmModeModeInfo &mode) noexcept -> AspectRatio {
-    const AspectRatio picture = ModePictureAspectRatio(mode);
-    if (mode.hdisplay == 0 || mode.vdisplay == 0 || picture.num == 0 || picture.den == 0) [[unlikely]] {
-        return {.den = 1, .num = 1};
-    }
-    // par = picture / (hdisplay/vdisplay), reduced so the filter's cross-multiply stays far from overflow and an
-    // equality test against 1:1 is exact.
-    uint32_t num = picture.num * mode.vdisplay;
-    uint32_t den = picture.den * mode.hdisplay;
-    if (const uint32_t divisor = std::gcd(num, den); divisor > 1) {
-        num /= divisor;
-        den /= divisor;
-    }
-    return {.den = den, .num = num};
-}
 
 // ============================================================================
 // === BITSTREAM LOADS ===
@@ -423,8 +310,8 @@ struct AspectRatio {
 // === RAII DELETERS ===
 // ============================================================================
 
-// --- FFmpeg ---
-// These take a double pointer and null it, hence the address-of below (av_parser_close() excepted).
+// For FFmpeg, whose functions take a double pointer and null it, hence the address-of (av_parser_close() excepted);
+// those for libdrm are in kms.h.
 
 /// Deleter for AVBufferRef (av_buffer_unref)
 struct FreeAVBufferRef {
@@ -484,57 +371,6 @@ struct FreeAVIOContext {
 struct FreeAVPacket {
     /// Releases the payload reference, then frees the packet.
     auto operator()(AVPacket *packet) const noexcept -> void { av_packet_free(&packet); }
-};
-
-// --- DRM/KMS ---
-// Unlike FFmpeg's, these take the pointer itself (drmFreeDevice() excepted).
-
-/// Deleter for drmModeConnector (drmModeFreeConnector)
-struct FreeDrmConnector {
-    /// Also frees its mode and property arrays; anything pointing into them dangles.
-    auto operator()(drmModeConnector *connector) const noexcept -> void { drmModeFreeConnector(connector); }
-};
-
-/// Deleter for drmModeCrtc (drmModeFreeCrtc)
-struct FreeDrmCrtc {
-    /// Frees the snapshot from drmModeGetCrtc().
-    auto operator()(drmModeCrtc *crtc) const noexcept -> void { drmModeFreeCrtc(crtc); }
-};
-
-/// Deleter for drmDevice (drmFreeDevice)
-struct FreeDrmDevice {
-    /// The exception: takes a double pointer.
-    auto operator()(drmDevice *device) const noexcept -> void { drmFreeDevice(&device); }
-};
-
-/// Deleter for drmModeEncoder (drmModeFreeEncoder)
-struct FreeDrmEncoder {
-    /// Frees the snapshot from drmModeGetEncoder().
-    auto operator()(drmModeEncoder *encoder) const noexcept -> void { drmModeFreeEncoder(encoder); }
-};
-
-/// Deleter for drmModeObjectProperties (drmModeFreeObjectProperties)
-struct FreeDrmObjectProperties {
-    /// Frees the id/value arrays from drmModeObjectGetProperties().
-    auto operator()(drmModeObjectProperties *props) const noexcept -> void { drmModeFreeObjectProperties(props); }
-};
-
-/// Deleter for drmModePlaneRes (drmModeFreePlaneResources)
-struct FreeDrmPlaneResources {
-    /// Frees the plane id list from drmModeGetPlaneResources().
-    auto operator()(drmModePlaneRes *resources) const noexcept -> void { drmModeFreePlaneResources(resources); }
-};
-
-/// Deleter for drmModePropertyRes (drmModeFreeProperty)
-struct FreeDrmProperty {
-    /// Frees one property descriptor, including its enum-name table.
-    auto operator()(drmModePropertyRes *prop) const noexcept -> void { drmModeFreeProperty(prop); }
-};
-
-/// Deleter for drmModeRes (drmModeFreeResources)
-struct FreeDrmResources {
-    /// Frees the connector/encoder/CRTC id lists from drmModeGetResources().
-    auto operator()(drmModeRes *resources) const noexcept -> void { drmModeFreeResources(resources); }
 };
 
 #endif // VDR_VAAPIVIDEO_COMMON_H

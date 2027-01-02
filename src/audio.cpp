@@ -146,28 +146,15 @@ cAudioProcessor::~cAudioProcessor() noexcept { Shutdown(); }
     }
 
     const cMutexLock lock(mutex.get());
-
-    if (initialized.load(std::memory_order_relaxed)) {
-        if (alsaDeviceName == alsaDevice) {
-            return true;
-        }
-        CloseAlsaDevice(); // another device: the processing thread stays
-    }
-
     alsaDeviceName = std::string(alsaDevice);
-
     ProbeSinkCaps();
-
     if (!OpenAlsaDevice()) {
-        CloseAlsaDevice();
-        alsaDeviceName.clear();
         return false;
     }
 
+    // Before Start(), so the thread sees them.
     initialized.store(true, std::memory_order_release);
-    stopping.store(false, std::memory_order_release);
-    hasExited.store(false, std::memory_order_relaxed);
-    // After the flag writes: a stale stopping=true from a prior Shutdown() would end Action() at once.
+    hasExited.store(false, std::memory_order_release);
     Start();
     return true;
 }
@@ -1000,28 +987,18 @@ constexpr unsigned AUDIO_ELD_SCAN_LIMIT = 8;
 } // namespace
 
 auto cAudioProcessor::ProbeSinkCaps() -> void {
-    if (sinkCapsCached && sinkCapsDevice == alsaDeviceName) {
+    if (sinkCapsCached) {
         return;
     }
 
     sinkCaps = AudioSinkCaps{};
-    // Defaults first: after a failed probe the decode thread must not trust the previous sink's ELD.
+    // Defaults first: after a failed probe the decode thread must not trust the previous sink's ELD. Only the IEC958
+    // element stays: without it the next PCM open could not clear the non-audio bit, and a receiver that wakes up would
+    // stay in IEC61937 mode.
     sinkHasEld.store(false, std::memory_order_release);
     sinkMaxPcmChannels.store(sinkCaps.pcmMaxChannels, std::memory_order_release);
     sinkEldAbsent = false; // unknown until the control scan below
-    const bool deviceNameChanged = sinkCapsDevice != alsaDeviceName;
-    const int prevCardId = alsaCardId;
-    sinkCapsDevice = alsaDeviceName;
     sinkCapsCached = true;
-    if (deviceNameChanged) {
-        // A failed re-probe of the same device (AVR asleep) keeps the IEC958 element: without it the next PCM open
-        // could not clear the non-audio bit, and the sink would stay in IEC61937 mode.
-        alsaCardId = -1;
-        alsaIec958CtlDevice = 0;
-        alsaIec958CtlIndex = UINT_MAX;
-        alsaIec958CtlMatched = false;
-        alsaIec958CtlMixer = false;
-    }
 
     // Use the open handle when there is one: a second open of an exclusive HDMI PCM gets -EBUSY, so no re-probe would
     // ever succeed, and passthrough could not light up without a VDR restart.
@@ -1068,7 +1045,7 @@ auto cAudioProcessor::ProbeSinkCaps() -> void {
     const int deviceId = static_cast<int>(snd_pcm_info_get_device(info));
 
     // A hotplug can renumber cards under an unchanged name ("hw:0,3" is an index): the cached control is void.
-    if (!deviceNameChanged && prevCardId >= 0 && prevCardId != cardId) {
+    if (alsaCardId >= 0 && alsaCardId != cardId) {
         alsaIec958CtlDevice = 0;
         alsaIec958CtlIndex = UINT_MAX;
         alsaIec958CtlMatched = false;
@@ -1388,7 +1365,6 @@ auto cAudioProcessor::ResolveIec958Ctl(snd_ctl_t *ctl, int deviceId) -> void {
 // ============================================================================
 
 auto cAudioProcessor::CloseAlsaDevice() -> void {
-    // Beside the worker on a device swap (Initialize()): it finds no decoder until the next OpenCodec().
     const cMutexLock lock(mutex.get());
 
     {
@@ -1412,8 +1388,6 @@ auto cAudioProcessor::CloseAlsaDevice() -> void {
     alsaChannels.store(0, std::memory_order_relaxed);
     alsaSampleRate.store(0, std::memory_order_relaxed);
     channelChangePending.store(false, std::memory_order_relaxed);
-    pcmChannelCeiling.store(8, std::memory_order_relaxed); // another device may take the full width
-    pcmS32Refused = false;
     initialized.store(false, std::memory_order_release);
 }
 

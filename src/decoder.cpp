@@ -50,9 +50,6 @@
 #include <utility>
 #include <vector>
 
-// DRM/KMS
-#include <libdrm/drm_mode.h>
-
 // FFmpeg
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wconversion"
@@ -216,7 +213,6 @@ cVaapiDecoder::~cVaapiDecoder() noexcept { Shutdown(); }
     }
 
     // Before Start(), so the spawned threads see a clean state.
-    stopping.store(false, std::memory_order_release);
     hasExited.store(false, std::memory_order_release);
     presentExited.store(false, std::memory_order_release);
     initialized.store(true, std::memory_order_release);
@@ -1886,14 +1882,14 @@ auto cVaapiDecoder::ResolveHdrInfo(const AVFrame *frame) const noexcept -> HdrSt
     params.outputWidth = static_cast<uint32_t>(targetRect.Width());
     params.outputHeight = static_cast<uint32_t>(targetRect.Height());
     // Of the mode, not the rect: a ScaleVideo() sub-rect inherits the raster's anamorphism.
-    const AspectRatio outputPixelAspect = display->GetOutputPixelAspect();
-    params.outputPixelAspectNum = outputPixelAspect.num;
-    params.outputPixelAspectDen = outputPixelAspect.den;
+    const auto output = display->GetOutput();
+    params.outputPixelAspectNum = output.pixelAspect.num;
+    params.outputPixelAspectDen = output.pixelAspect.den;
     // Staged too: the mediaplayer requests the mode before the first frame decodes, so the first chain already paces
     // for it.
     params.outputRefreshMilliHz = display->GetTargetRefreshMilliHz();
     // The active mode, not the request: 3D geometry only once the TV gets the 3D signal (each modeset rebuilds).
-    params.stereo3d = display->GetActiveMode().flags & DRM_MODE_FLAG_3D_MASK;
+    params.stereo3d = output.stereo3d;
     params.hdrPassthrough = hdrPassthrough;
     params.hdrInfo = hdrInfo;
     // The active mode decides, as a bigger one may exceed the link at 10 bpc.
@@ -2689,10 +2685,7 @@ auto cVaapiDecoder::WaitForAudioCatchUp(cAudioProcessor *audio, int64_t pts, int
 auto cVaapiDecoder::GetWakeThreshold90k() const noexcept -> int64_t {
     // Half a refresh period each way picks the vblank nearest the frame; half a frame would allow a whole vblank
     // early where frames outlast it (25p on 50 Hz).
-    if (const uint32_t refreshMilliHz = display ? display->GetOutputRefreshMilliHz() : 0; refreshMilliHz != 0) {
-        return (PTS_TICKS_PER_MS * 1'000'000) / (2 * static_cast<int64_t>(refreshMilliHz));
-    }
-    return static_cast<int64_t>(outputFrameMs.load(std::memory_order_relaxed)) * PTS_TICKS_PER_MS / 2;
+    return (PTS_TICKS_PER_MS * 1'000'000) / (2 * static_cast<int64_t>(display->GetOutput().refreshMilliHz));
 }
 
 auto cVaapiDecoder::IsPresentGenStale() const noexcept -> bool {

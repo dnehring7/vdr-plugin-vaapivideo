@@ -1451,10 +1451,11 @@ sync design.
 | `src/config.cpp`       | Resolution parsing, `setup.conf` storage                                |
 | `src/decoder.cpp`      | VAAPI decode and presentation threads, A/V sync controller              |
 | `src/device.cpp`       | VDR device, PES routing, hardware init/teardown, mediaplayer feed       |
-| `src/display.cpp`      | DRM atomic mode-setting, PRIME import, page-flip thread, PIP blending   |
+| `src/display.cpp`      | Display modes, HDR output, PRIME import, page-flip thread, PIP blending |
 | `src/filter.cpp`       | FFmpeg filter graph, hardware and software; VPP jobs outside of it      |
 | `src/hyperion.cpp`     | Ambient light: picture tap, FlatBuffers stream, effects over JSON-RPC   |
 | `src/image.cpp`        | Pictures: decode, orientation, colors, one master, letterboxed canvas   |
+| `src/kms.cpp`          | libdrm: device nodes, modes, planes, framebuffers, atomic requests      |
 | `src/mediaplayer.cpp`  | libavformat demux, file browser, replay control and bar                 |
 | `src/osd.cpp`          | OSD overlay in DRM dumb buffers (ARGB8888 plane)                        |
 | `src/pes.cpp`          | PES header parsing                                                      |

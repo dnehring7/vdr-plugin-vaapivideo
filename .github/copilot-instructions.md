@@ -1,7 +1,7 @@
 # Coding Rules
 
 Architecture and build: README.md. A/V sync: AVSYNC.md. RAII deleters, `AvErr()`, `YesNo()`:
-`src/common.h`. Check every change:
+`src/common.h`; DRM wrappers: `src/kms.h`. Check every change:
 
 ```sh
 make DEV_WARNINGS=1   # strict build; plain make is for packaging

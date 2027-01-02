@@ -22,6 +22,7 @@
 #include "filter.h"
 #include "hyperion.h"
 #include "image.h"
+#include "kms.h"
 #include "mediaplayer.h"
 #include "osd.h"
 #include "pes.h"
@@ -487,47 +488,6 @@ struct DisplayModePolicy {
 }
 
 } // namespace
-
-// ============================================================================
-// === DRM DEVICES ===
-// ============================================================================
-
-cDrmDevices::~cDrmDevices() noexcept {
-    if (!deviceList.empty()) {
-        drmFreeDevices(deviceList.data(), static_cast<int>(deviceList.size()));
-    }
-}
-
-// ============================================================================
-// === ENUMERATION ===
-// ============================================================================
-
-[[nodiscard]] auto cDrmDevices::begin() -> std::vector<drmDevicePtr>::iterator { return deviceList.begin(); }
-
-[[nodiscard]] auto cDrmDevices::end() -> std::vector<drmDevicePtr>::iterator { return deviceList.end(); }
-
-[[nodiscard]] auto cDrmDevices::Enumerate() -> bool {
-    // Free the previous enumeration's per-entry refs before reuse.
-    if (!deviceList.empty()) {
-        drmFreeDevices(deviceList.data(), static_cast<int>(deviceList.size()));
-        deviceList.clear();
-    }
-
-    deviceList.resize(64); // real systems have 1-4 nodes
-    const int result = drmGetDevices2(0, deviceList.data(), static_cast<int>(deviceList.size()));
-
-    if (result > 0) {
-        deviceList.resize(static_cast<size_t>(result));
-    } else {
-        if (result < 0) {
-            esyslog("vaapivideo/device: drmGetDevices2 failed: %s", std::strerror(-result));
-        }
-        deviceList.clear();
-    }
-    return HasDevices();
-}
-
-[[nodiscard]] auto cDrmDevices::HasDevices() const noexcept -> bool { return !deviceList.empty(); }
 
 // ============================================================================
 // === VAAPI DEVICE ===
@@ -1108,10 +1068,7 @@ auto cVaapiDevice::ArmModeLocked(const StreamModeRequest &request, uint64_t nowM
     // On the SVDRP thread an attach or detach could reallocate the inventory mid-loop.
     const cMutexLock lock(&displayModeMutex);
 
-    std::string out = std::format(
-        "Active:  {}x{}@{:.3f}Hz\nDefault: {}x{}@{:.3f}Hz\n", programmedMode.hdisplay, programmedMode.vdisplay,
-        static_cast<double>(ModeRefreshMilliHz(programmedMode)) / 1000.0, defaultMode.hdisplay, defaultMode.vdisplay,
-        static_cast<double>(ModeRefreshMilliHz(defaultMode)) / 1000.0);
+    std::string out = std::format("Active:  {}\nDefault: {}\n", FormatMode(programmedMode), FormatMode(defaultMode));
 
     if (lastRequest.IsValid()) {
         const auto match = SelectDisplayMode({modeCandidates.data(), modeCandidates.size()}, lastRequest,
@@ -1202,7 +1159,7 @@ auto cVaapiDevice::EvaluateDisplayMode(const StreamModeRequest &request, Playbac
 
 [[nodiscard]] auto cVaapiDevice::GetActiveRefreshMilliHz() const noexcept -> uint32_t {
     if (IsHardwareReady() && display && display->IsInitialized()) [[likely]] {
-        return display->GetOutputRefreshMilliHz();
+        return display->GetOutput().refreshMilliHz;
     }
     return vaapiConfig.display.GetRefreshHz() * 1000U;
 }
@@ -1318,8 +1275,7 @@ auto cVaapiDevice::ResetDisplayModeLocked(uint64_t nowMs) -> void {
         return; // the common case: nothing ever moved the mode
     }
     // No rate limit, unlike ApplyModePolicyLocked(): nothing here retries, so a throttle would drop the restore.
-    isyslog("vaapivideo/device: restoring default display mode %ux%u@%.3fHz", defaultMode.hdisplay,
-            defaultMode.vdisplay, static_cast<double>(ModeRefreshMilliHz(defaultMode)) / 1000.0);
+    isyslog("vaapivideo/device: restoring default display mode %s", FormatMode(defaultMode).c_str());
     display->RequestDisplayMode(target);
     lastModeChangeMs = nowMs;
 }
@@ -1342,34 +1298,10 @@ auto cVaapiDevice::ClearForMediaplayer() -> void {
     // The next frame rebuilds the filter chain with the new entry's parameters; codec contexts stay open.
     ClearStill();
     mediaplayerAudioActive.store(false, std::memory_order_release);
-    if (display) [[likely]] {
-        display->BeginStreamSwitch();
-    }
-    if (decoder) [[likely]] {
-        decoder->Clear();
-    }
-    if (display) [[likely]] {
-        display->EndStreamSwitch();
-    }
-    if (audioProcessor) [[likely]] {
-        audioProcessor->Clear();
-    }
+    FlushSubsystems(/*forSeek=*/false);
 }
 
-auto cVaapiDevice::FlushForSeek() -> void {
-    if (display) [[likely]] {
-        display->BeginStreamSwitch();
-    }
-    if (decoder) [[likely]] {
-        decoder->FlushForSeek();
-    }
-    if (display) [[likely]] {
-        display->EndStreamSwitch();
-    }
-    if (audioProcessor) [[likely]] {
-        audioProcessor->Clear();
-    }
-}
+auto cVaapiDevice::FlushForSeek() -> void { FlushSubsystems(/*forSeek=*/true); }
 
 [[nodiscard]] auto cVaapiDevice::GetAudioClock() const noexcept -> int64_t {
     if (!audioProcessor) {
@@ -1690,18 +1622,11 @@ auto DrawCenteredLuma(const AVFrame *nv12, std::string_view text, int top = -1) 
     if (!IsHardwareReady() || !display) [[unlikely]] {
         return false;
     }
-    // Generation first: a mode change landing during the render is caught by the next tick.
-    const uint64_t gen = display->GetModeGen();
-    uint32_t outputWidth = 0;
-    uint32_t outputHeight = 0;
-    display->GetOutputGeometry(outputWidth, outputHeight);
-    const auto w = static_cast<int>(outputWidth);
-    const auto h = static_cast<int>(outputHeight);
-    if (w <= 0 || h <= 0) [[unlikely]] {
-        return false;
-    }
-    if (gen != stillPaintGen) {
-        stillPaintGen = gen;
+    const auto output = display->GetOutput(); // the next tick catches a mode change during the render
+    const auto w = static_cast<int>(output.width);
+    const auto h = static_cast<int>(output.height);
+    if (output.gen != stillPaintGen) {
+        stillPaintGen = output.gen;
         stillPaintAttempts = 0;
     }
     ++stillPaintAttempts;
@@ -1716,15 +1641,14 @@ auto DrawCenteredLuma(const AVFrame *nv12, std::string_view text, int top = -1) 
         captionTop = h * DEVICE_STILL_CAPTION_TOP_PERCENT / 100;
     }
     const auto canvas = RenderStillCanvas(
-        image,
-        {.box = box, .hdrOutput = hdrOutput, .height = h, .pixelAspect = display->GetOutputPixelAspect(), .width = w});
+        image, {.box = box, .hdrOutput = hdrOutput, .height = h, .pixelAspect = output.pixelAspect, .width = w});
     if (!canvas) {
         stillGen.store(DEVICE_STILL_GEN_DIRTY, std::memory_order_release);
         return false;
     }
     DrawCenteredLuma(canvas.get(), stillCaption, captionTop);
     const bool queued = SubmitSoftwareFrame(canvas.get(), hdrOutput ? image->hdrInfo : HdrStreamInfo{});
-    stillGen.store(queued ? gen : DEVICE_STILL_GEN_DIRTY, std::memory_order_release);
+    stillGen.store(queued ? output.gen : DEVICE_STILL_GEN_DIRTY, std::memory_order_release);
     dsyslog("vaapivideo/device: %s still %dx%d %s%s%s", queued ? "queued" : "dropped", w, h,
             StreamHdrKindName(hdrOutput ? image->hdrInfo.kind : StreamHdrKind::Sdr),
             image != nullptr ? "" : " (caption only)", queued ? "" : " -- retried on the next tick");
@@ -1736,7 +1660,7 @@ auto cVaapiDevice::PollHeldStill() -> void {
     if (!display) [[unlikely]] {
         return;
     }
-    const uint64_t gen = display->GetModeGen();
+    const uint64_t gen = display->GetOutput().gen;
     if (stillHeld.load(std::memory_order_acquire) && stillGen.load(std::memory_order_acquire) != gen) {
         const cMutexLock lock(&stillMutex);
         if (stillHeld.load(std::memory_order_acquire) &&
@@ -1852,49 +1776,22 @@ auto cVaapiDevice::Freeze() -> void {
 }
 
 auto cVaapiDevice::GetOsdSize(int &Width, int &Height, double &PixelAspect) -> void {
-    // Hot (skin repaints). IsHardwareReady() is the acquire paired with AttachHardware()'s publish, so a repaint never
-    // races a half-built display; the configured size, before it is up, is NOT cached.
+    // IsHardwareReady() is the acquire paired with AttachHardware()'s publish, so a skin's repaint never races a
+    // half-built display.
     //
-    // Keying the cache on the mode generation is the whole OSD resize for runtime mode switching: VDR's 1 Hz
-    // cOsdProvider::UpdateOsdSize() poll sees the new size and bumps osdState, so open menus reopen on a cVaapiOsd
-    // sized for the new mode.
+    // The live size is the whole OSD resize for runtime mode switching: VDR's 1 Hz cOsdProvider::UpdateOsdSize() poll
+    // sees the new one and bumps osdState, so open menus reopen on a cVaapiOsd sized for the new mode.
     //
     // PixelAspect is the PIXEL aspect, 1.0 except on the anamorphic SD timings; VDR core only stores it for skins.
     if (IsHardwareReady() && display) [[likely]] {
-        // Size and pixel aspect are separate atomics: a modeset mid-read would CACHE a new size with the old aspect.
-        // Cannot spin: a retry needs another modeset.
-        uint64_t modeGen = display->GetModeGen();
-        uint32_t outputWidth = 0;
-        uint32_t outputHeight = 0;
-        double pixelAspect = 1.0;
-        for (bool coherent = false; !coherent;) {
-            display->GetOutputGeometry(outputWidth, outputHeight);
-            const AspectRatio outputPixelAspect = display->GetOutputPixelAspect();
-            pixelAspect = outputPixelAspect.den > 0
-                              ? static_cast<double>(outputPixelAspect.num) / static_cast<double>(outputPixelAspect.den)
-                              : 1.0;
-            const uint64_t recheck = display->GetModeGen();
-            coherent = (recheck == modeGen);
-            modeGen = recheck;
+        const auto output = display->GetOutput();
+        Width = static_cast<int>(output.width);
+        Height = static_cast<int>(output.height);
+        PixelAspect = static_cast<double>(output.pixelAspect.num) / static_cast<double>(output.pixelAspect.den);
+        if (osdModeGen.exchange(output.gen, std::memory_order_relaxed) != output.gen) {
+            dsyslog("vaapivideo/device: OSD size %dx%d -- pixel_aspect=%.3f", Width, Height, PixelAspect);
         }
-
-        if (osdWidth > 0 && osdHeight > 0 && osdModeGen == modeGen) [[likely]] {
-            Width = osdWidth;
-            Height = osdHeight;
-            PixelAspect = pixelAspect;
-            return;
-        }
-        if (display->IsInitialized()) {
-            osdWidth = static_cast<int>(outputWidth);
-            osdHeight = static_cast<int>(outputHeight);
-            osdModeGen = modeGen;
-            Width = osdWidth;
-            Height = osdHeight;
-            PixelAspect = pixelAspect;
-            dsyslog("vaapivideo/device: OSD size %dx%d -- pixel_aspect=%.3f screen_aspect=%.3f", Width, Height,
-                    PixelAspect, display->GetAspectRatio());
-            return;
-        }
+        return;
     }
 
     Width = static_cast<int>(vaapiConfig.display.GetWidth());
@@ -1974,13 +1871,12 @@ constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
     }
     const auto placement = FitVideoToRect(static_cast<uint32_t>(frame->width), static_cast<uint32_t>(frame->height),
                                           display.GetVideoRect());
-    const uint32_t outputWidth = display.GetOutputWidth();
-    const uint32_t outputHeight = display.GetOutputHeight();
-    if (placement.width == 0 || (placement.dstX == 0 && placement.dstY == 0 && placement.width == outputWidth &&
-                                 placement.height == outputHeight)) {
+    const auto output = display.GetOutput();
+    if (placement.width == 0 || (placement.dstX == 0 && placement.dstY == 0 && placement.width == output.width &&
+                                 placement.height == output.height)) {
         return {};
     }
-    return std::format("pad={}:{}:{}:{}:color=black", outputWidth, outputHeight, placement.dstX, placement.dstY);
+    return std::format("pad={}:{}:{}:{}:color=black", output.width, output.height, placement.dstX, placement.dstY);
 }
 
 /// Encode a YUV420P AVFrame as JPEG into a malloc()'d buffer. @p quality is 1..100 (higher = better); <= 0 maps to 95.
@@ -2125,9 +2021,9 @@ constexpr int DEVICE_GRAB_WIDTH_MAX = 8192;
     }
 
     // 4. Encode. SizeX/SizeY <= 0 means what the viewer sees: an anamorphic 720x576 scanout widened to square pixels.
-    const AspectRatio pixelAspect = display->GetOutputPixelAspect();
+    const AspectRatio pixelAspect = display->GetOutput().pixelAspect;
     const int squareWidth =
-        (pixelAspect.den > 0 && pixelAspect.num != pixelAspect.den)
+        pixelAspect.num != pixelAspect.den
             ? static_cast<int>((static_cast<int64_t>(rgb24->width) * pixelAspect.num) / pixelAspect.den) & ~1
             : rgb24->width;
     const int outputWidth = (SizeX > 0) ? SizeX : std::max(squareWidth, 2);
@@ -2996,76 +2892,12 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
     // open succeeds whenever nobody else holds the display.
     (void)ActivateOwnVt();
 
-    if (!OpenHardware()) [[unlikely]] {
-        esyslog("vaapivideo/device: failed to open the DRM/VAAPI hardware");
-        attachState.store(0, std::memory_order_release);
-        return false;
-    }
-
-    ResetHdmiAudio();
-
-    // The decoder last: its thread uses raw pointers to the other two on every frame.
-    audioProcessor = std::make_unique<cAudioProcessor>();
-    if (!audioProcessor->Initialize(audioDevice)) [[unlikely]] {
-        esyslog("vaapivideo/device: failed to initialize the audio");
-        audioProcessor.reset();
+    if (!OpenHardware() || !CreateSubsystems()) [[unlikely]] {
+        DestroySubsystems();
         CloseHardware();
         attachState.store(0, std::memory_order_release);
         return false;
     }
-
-    display = std::make_unique<cVaapiDisplay>();
-    // Before Initialize(): its first modeset already programs the link depth, so 10-bit costs no second retrain.
-    display->SetDeepColorLink(vaapiContext.caps.vppP010 &&
-                              vaapiConfig.deepColor.load(std::memory_order_relaxed) == DeepColorMode::Auto);
-    if (!display->Initialize(drmFd, vaapiContext.hwDeviceRef.get(), crtcId, connectorId, activeMode)) [[unlikely]] {
-        esyslog("vaapivideo/device: failed to initialize the display");
-        display.reset();
-        audioProcessor->Shutdown();
-        audioProcessor.reset();
-        CloseHardware();
-        attachState.store(0, std::memory_order_release);
-        return false;
-    }
-
-    // Starts codec-less; PlayVideo() opens the codec on the first PES.
-    decoder = std::make_unique<cVaapiDecoder>(display.get(), &vaapiContext);
-    // Set before Initialize() starts the thread. It ticks every ~100 ms even when a scrambled channel delivers no PES.
-    decoder->SetLoopTickCallback([this]() -> void {
-        PollEncryptedNotice();
-        PollRadioSplash();
-        PollHeldStill();
-        PollPendingDisplayMode();
-    });
-    // Live TV and recordings learn the frame rate only once FFmpeg has parsed the VUI, so the chain reports it.
-    decoder->SetFormatCallback([this](uint32_t width, uint32_t height, uint32_t rateMilliHz) -> void {
-        NotifyStreamFormat({.height = height, .rateMilliHz = rateMilliHz, .width = width});
-    });
-    if (!decoder->Initialize()) [[unlikely]] {
-        esyslog("vaapivideo/device: failed to initialize the decoder");
-        decoder.reset();
-        display->Shutdown();
-        display.reset();
-        audioProcessor->Shutdown();
-        audioProcessor.reset();
-        CloseHardware();
-        attachState.store(0, std::memory_order_release);
-        return false;
-    }
-
-    decoder->SetAudioProcessor(audioProcessor.get()); // A/V sync clock source
-
-    // Optional: without it the ambient light just stays dark.
-    hyperion = std::make_unique<cHyperionClient>(display.get(), vaapiContext.hwDeviceRef.get());
-    if (!hyperion->Initialize()) [[unlikely]] {
-        hyperion.reset();
-    }
-
-    pip->Attach(display.get(), &vaapiContext);
-
-    // MakePrimaryDevice() may query GetOsdSize() before any repaint fills the cache.
-    osdWidth = static_cast<int>(display->GetOutputWidth());
-    osdHeight = static_cast<int>(display->GetOutputHeight());
 
     {
         // Under SetVolumeDevice()'s lock: a volume key during the attach either lands in the cache before this read or
@@ -3085,16 +2917,62 @@ auto cVaapiDevice::SetVolumeDevice(int Volume) -> void {
 
 auto cVaapiDevice::CloseHardware() -> void {
     vaapiContext.hwDeviceRef.reset();
-    vaapiContext.drmFd = -1; // borrowed copy; closed below
-
     if (drmFd >= 0) {
         close(drmFd);
         drmFd = -1;
     }
 }
 
+[[nodiscard]] auto cVaapiDevice::CreateSubsystems() -> bool {
+    ResetHdmiAudio();
+    audioProcessor = std::make_unique<cAudioProcessor>();
+    if (!audioProcessor->Initialize(audioDevice)) [[unlikely]] {
+        esyslog("vaapivideo/device: failed to initialize the audio");
+        return false;
+    }
+
+    display = std::make_unique<cVaapiDisplay>();
+    // Before Initialize(): its first modeset already programs the link depth, so 10-bit costs no second retrain.
+    display->SetDeepColorLink(vaapiContext.caps.vppP010 &&
+                              vaapiConfig.deepColor.load(std::memory_order_relaxed) == DeepColorMode::Auto);
+    if (!display->Initialize(drmFd, vaapiContext.hwDeviceRef.get(), crtcId, connectorId, defaultMode)) [[unlikely]] {
+        esyslog("vaapivideo/device: failed to initialize the display");
+        return false;
+    }
+
+    // After the other two, as its thread uses raw pointers to them on every frame. Starts codec-less; PlayVideo() opens
+    // the codec on the first PES.
+    decoder = std::make_unique<cVaapiDecoder>(display.get(), &vaapiContext);
+    // Set before Initialize() starts the thread. It ticks every ~100 ms even when a scrambled channel delivers no PES.
+    decoder->SetLoopTickCallback([this]() -> void {
+        PollEncryptedNotice();
+        PollRadioSplash();
+        PollHeldStill();
+        PollPendingDisplayMode();
+    });
+    // Live TV and recordings learn the frame rate only once FFmpeg has parsed the VUI, so the chain reports it.
+    decoder->SetFormatCallback([this](uint32_t width, uint32_t height, uint32_t rateMilliHz) -> void {
+        NotifyStreamFormat({.height = height, .rateMilliHz = rateMilliHz, .width = width});
+    });
+    if (!decoder->Initialize()) [[unlikely]] {
+        esyslog("vaapivideo/device: failed to initialize the decoder");
+        return false;
+    }
+    decoder->SetAudioProcessor(audioProcessor.get()); // A/V sync clock source
+
+    // Optional: without it the ambient light just stays dark.
+    hyperion = std::make_unique<cHyperionClient>(display.get(), vaapiContext.hwDeviceRef.get());
+    if (!hyperion->Initialize()) [[unlikely]] {
+        hyperion.reset();
+    }
+
+    pip->Attach(display.get(), &vaapiContext);
+    return true;
+}
+
 auto cVaapiDevice::DestroySubsystems() -> void {
-    // Reverse of AttachHardware(): the PIP, Hyperion and decoder threads hold raw pointers to what is freed later.
+    // Reverse of CreateSubsystems(), also after a failed one: the PIP, Hyperion and decoder threads hold raw pointers
+    // to what is freed later.
     pip->Detach();
     if (hyperion) {
         hyperion->Shutdown();
@@ -3147,7 +3025,7 @@ auto cVaapiDevice::DetachHardware() -> void {
     firstReleasePending.store(false, std::memory_order_relaxed);
     // No SetPlayMode() clears them on the DETA path, and a stale flag would fire on the next stream.
     ResetNoVideoMonitors();
-    ClearStill(); // the next display starts at mode generation 0, which a held still would take for a change
+    ClearStill(); // the next display counts its mode generations anew
     ResetAudioCodecState();
     ResetReplayAudioPts();
     liveMode.store(false, std::memory_order_relaxed);
@@ -3158,9 +3036,7 @@ auto cVaapiDevice::DetachHardware() -> void {
     lastHandledAudioTrack = ttNone;
     lastHandledAudioPid = 0;
     dolbyEntryUnresolved = false;
-    osdWidth = 0;
-    osdHeight = 0;
-    osdModeGen = 0;
+    osdModeGen.store(0, std::memory_order_relaxed);
 
     // The next attach re-enumerates, as the sink may have moved.
     {
@@ -3182,17 +3058,6 @@ auto cVaapiDevice::DetachHardware() -> void {
     attachState.store(0, std::memory_order_release);
 }
 
-[[nodiscard]] auto cVaapiDevice::LoadGpuCaps(std::string_view renderNode) -> bool {
-    // std::nullopt means no render node, VADisplay or VPP entrypoint. Without HW decode profiles OpenCodecWithInfo()
-    // falls back to SW decode per codec.
-    auto probed = ProbeGpuCaps(renderNode);
-    if (!probed) [[unlikely]] {
-        return false;
-    }
-    vaapiContext.caps = std::move(*probed);
-    return true;
-}
-
 [[nodiscard]] auto cVaapiDevice::OpenHardware() -> bool {
     if (drmPath.empty()) [[unlikely]] {
         esyslog("vaapivideo/device: no DRM device specified");
@@ -3207,35 +3072,14 @@ auto cVaapiDevice::DetachHardware() -> void {
     }
 
     drmFd = OpenDrmAsMaster(drmPath);
-    if (drmFd < 0) [[unlikely]] {
+    if (drmFd < 0 || !SelectDrmConnector()) [[unlikely]] {
         return false;
     }
 
-    if (!SelectDrmConnector()) [[unlikely]] {
-        close(drmFd);
-        drmFd = -1;
+    const std::string renderNode = FindRenderNode(drmFd);
+    if (renderNode.empty()) [[unlikely]] {
         return false;
     }
-
-    // VAAPI needs the render node; drmGetDevice2() resolves the one matching the open card node.
-    ::drmDevicePtr rawDeviceInfo = nullptr;
-    if (const int ret = drmGetDevice2(drmFd, 0, &rawDeviceInfo); ret != 0 || !rawDeviceInfo) [[unlikely]] {
-        esyslog("vaapivideo/device: drmGetDevice2 failed: %s", std::strerror(-ret));
-        close(drmFd);
-        drmFd = -1;
-        return false;
-    }
-
-    std::unique_ptr<::drmDevice, FreeDrmDevice> deviceInfo{rawDeviceInfo};
-
-    if (!(deviceInfo->available_nodes & (1 << DRM_NODE_RENDER)) || !deviceInfo->nodes[DRM_NODE_RENDER]) [[unlikely]] {
-        esyslog("vaapivideo/device: no render node on '%s'", drmPath.c_str());
-        close(drmFd);
-        drmFd = -1;
-        return false;
-    }
-
-    const std::string renderNode = deviceInfo->nodes[DRM_NODE_RENDER];
     dsyslog("vaapivideo/device: using render node '%s'", renderNode.c_str());
 
     AVBufferRef *hwDeviceRef = nullptr;
@@ -3256,20 +3100,17 @@ auto cVaapiDevice::DetachHardware() -> void {
             close(renderFd);
             esyslog("vaapivideo/device: run 'vainfo --display drm --device %s' as the VDR user", renderNode.c_str());
         }
-        close(drmFd);
-        drmFd = -1;
         return false;
     }
-
     vaapiContext.hwDeviceRef.reset(hwDeviceRef);
-    vaapiContext.drmFd = drmFd;
 
-    if (!LoadGpuCaps(renderNode)) [[unlikely]] {
+    // Without HW decode profiles OpenCodecWithInfo() falls back to SW decode per codec.
+    auto caps = ProbeGpuCaps(renderNode);
+    if (!caps) [[unlikely]] {
         esyslog("vaapivideo/device: no usable VA-API video processing -- this GPU cannot run the plugin");
-        CloseHardware();
         return false;
     }
-
+    vaapiContext.caps = std::move(*caps);
     return true;
 }
 
@@ -3284,22 +3125,6 @@ constexpr uint64_t DEVICE_HDMI_IDLE_TIMEOUT_MS = 4000;
 struct CloseFile {
     auto operator()(std::FILE *file) const noexcept -> void { (void)std::fclose(file); } ///< Ignores the result
 };
-
-/// Property id of @p name on DRM object @p objectId, or 0 when the object has no such property.
-[[nodiscard]] auto FindDrmPropId(int fd, uint32_t objectId, uint32_t objectType, std::string_view name) -> uint32_t {
-    const std::unique_ptr<drmModeObjectProperties, FreeDrmObjectProperties> props{
-        drmModeObjectGetProperties(fd, objectId, objectType)};
-    if (!props) {
-        return 0;
-    }
-    for (uint32_t i = 0; i < props->count_props; ++i) {
-        const std::unique_ptr<drmModePropertyRes, FreeDrmProperty> prop{drmModeGetProperty(fd, props->props[i])};
-        if (prop && name == prop->name) {
-            return prop->prop_id;
-        }
-    }
-    return 0;
-}
 
 /// First line of a sysfs attribute, without the newline; empty when it cannot be read.
 [[nodiscard]] auto ReadSysfsLine(const std::string &path) -> std::string {
@@ -3324,22 +3149,51 @@ struct CloseFile {
 }
 
 /// An idle CRTC for the unlit @p connector, 0 if none is left: taking one in use would turn another display off.
-[[nodiscard]] auto SelectIdleCrtc(int fd, const drmModeRes &resources, const drmModeConnector &connector) -> uint32_t {
+[[nodiscard]] auto SelectIdleCrtc(int drmFd, const drmModeRes &resources, const drmModeConnector &connector)
+    -> uint32_t {
     uint32_t possibleCrtcs = 0;
     for (const uint32_t encoderId : std::span{connector.encoders, static_cast<size_t>(connector.count_encoders)}) {
-        const std::unique_ptr<drmModeEncoder, FreeDrmEncoder> encoder{drmModeGetEncoder(fd, encoderId)};
+        const std::unique_ptr<drmModeEncoder, FreeDrm<drmModeFreeEncoder>> encoder{drmModeGetEncoder(drmFd, encoderId)};
         possibleCrtcs |= encoder ? encoder->possible_crtcs : 0U;
     }
     for (int i = 0; i < resources.count_crtcs; ++i) {
         if ((possibleCrtcs & (1U << i)) == 0) {
             continue;
         }
-        const std::unique_ptr<drmModeCrtc, FreeDrmCrtc> crtc{drmModeGetCrtc(fd, resources.crtcs[i])};
+        const std::unique_ptr<drmModeCrtc, FreeDrm<drmModeFreeCrtc>> crtc{drmModeGetCrtc(drmFd, resources.crtcs[i])};
         if (crtc && crtc->mode_valid == 0) {
             return resources.crtcs[i];
         }
     }
     return 0;
+}
+
+/// The mode of @p connector to start in: --resolution if it has it, else, with @p allowFallback, its PREFERRED or first
+/// one; nullptr for none.
+[[nodiscard]] auto SelectStartMode(const drmModeConnector &connector, bool allowFallback) -> const drmModeModeInfo * {
+    const std::span modes{connector.modes, static_cast<size_t>(std::max(connector.count_modes, 0))};
+    const auto isPreferred = [](const drmModeModeInfo &mode) -> bool {
+        return (mode.type & DRM_MODE_TYPE_PREFERRED) != 0;
+    };
+    // Within the integer-Hz bucket (the loose tolerance), nearest true rate first: a connector often lists 59.94 AND
+    // 60.000, and drm_mode_vrefresh() rounds both to 60. Ties go to a PREFERRED timing.
+    const drmModeModeInfo *best = nullptr;
+    std::pair<uint32_t, bool> bestRank;
+    for (const auto &mode : modes) {
+        const std::pair rank{RateErrorPpm(ModeRefreshMilliHz(mode), vaapiConfig.display.GetRefreshHz() * 1000U),
+                             !isPreferred(mode)};
+        if (mode.hdisplay == vaapiConfig.display.GetWidth() && mode.vdisplay == vaapiConfig.display.GetHeight() &&
+            (mode.flags & DRM_MODE_FLAG_3D_MASK) == 0 && rank.first <= DEVICE_MODE_LOOSE_PPM &&
+            (best == nullptr || rank < bestRank)) {
+            best = &mode;
+            bestRank = rank;
+        }
+    }
+    if (best == nullptr && allowFallback && !modes.empty()) {
+        const auto preferred = std::ranges::find_if(modes, isPreferred);
+        best = preferred != modes.end() ? &*preferred : &modes.front();
+    }
+    return best;
 }
 
 } // namespace
@@ -3357,19 +3211,11 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
     }
 
     // Off, not just blanked: while the sink is connected, the HDMI codec's silent stream keeps the card awake.
-    const uint32_t activePropId = FindDrmPropId(drmFd, crtcId, DRM_MODE_OBJECT_CRTC, "ACTIVE");
     cAtomicRequest request;
-    request.AddProp(crtcId, activePropId, 0);
-    if (activePropId == 0 || request.HasFailed()) [[unlikely]] {
-        dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC %u has no ACTIVE property", crtcId);
+    request.AddProp(crtcId, cDrmProperties{drmFd, crtcId, DRM_MODE_OBJECT_CRTC}.GetId("ACTIVE"), 0);
+    if (const int error = request.Commit(drmFd, DRM_MODE_ATOMIC_ALLOW_MODESET); error != 0) [[unlikely]] {
+        dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC off failed: %s", std::strerror(error));
         return;
-    }
-    {
-        const cMutexLock modesetLock(&HdmiModesetMutex());
-        if (drmModeAtomicCommit(drmFd, request.GetHandle(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) != 0) [[unlikely]] {
-            dsyslog("vaapivideo/device: HDMI audio reset skipped -- CRTC off failed: %s", std::strerror(errno));
-            return;
-        }
     }
 
     const cTimeMs elapsed;
@@ -3389,36 +3235,27 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
 }
 
 [[nodiscard]] auto cVaapiDevice::SelectDrmConnector() -> bool {
-
+    // Implies DRM_CLIENT_CAP_ASPECT_RATIO: otherwise the kernel would mask DRM_MODE_FLAG_PIC_AR_* out of every mode,
+    // and the aspect gate would drop the anamorphic CEA SD timings as 1.25:1 rasters.
     if (drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) [[unlikely]] {
         esyslog("vaapivideo/device: drmSetClientCap(ATOMIC) failed on '%s': %s", drmPath.c_str(), std::strerror(errno));
         return false;
     }
-    // Before the connector queries: without it the kernel masks DRM_MODE_FLAG_PIC_AR_* out of every mode, so the aspect
-    // gate would drop the anamorphic CEA SD timings as 1.25:1 rasters. ATOMIC implies this cap in every kernel so far;
-    // asking keeps the dependency visible.
-    (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_ASPECT_RATIO, 1);
     // Adds a 3D twin of each timing the link can signal 3D on; programming one sends the HDMI 3D infoframe.
     (void)drmSetClientCap(drmFd, DRM_CLIENT_CAP_STEREO_3D, 1);
 
-    std::unique_ptr<drmModeRes, FreeDrmResources> resources{drmModeGetResources(drmFd)};
+    const DrmResourcesPtr resources{drmModeGetResources(drmFd)};
     if (!resources) [[unlikely]] {
         esyslog("vaapivideo/device: drmModeGetResources failed: %s", std::strerror(errno));
         return false;
     }
-
-    // Existence check only: fail fast without plane resources.
-    if (!std::unique_ptr<drmModePlaneRes, FreeDrmPlaneResources>{drmModeGetPlaneResources(drmFd)}) [[unlikely]] {
-        esyslog("vaapivideo/device: drmModeGetPlaneResources failed: %s", std::strerror(errno));
-        return false;
-    }
+    const std::span connectorIds{resources->connectors, static_cast<size_t>(resources->count_connectors)};
 
     // Pass 1: cached state. drmModeGetConnector() forces a DDC probe, 100-500 ms per disconnected port and seconds on a
     // CEC-standby sink.
-    for (int i = 0; i < resources->count_connectors; ++i) {
-        const std::unique_ptr<drmModeConnector, FreeDrmConnector> connector{
-            drmModeGetConnectorCurrent(drmFd, resources->connectors[i])};
-        if (TryAcceptConnector(connector.get(), false, resources.get())) {
+    for (const uint32_t id : connectorIds) {
+        const DrmConnectorPtr connector{drmModeGetConnectorCurrent(drmFd, id)};
+        if (connector && TryAcceptConnector(*connector, *resources, /*allowModeFallback=*/false)) {
             return true;
         }
     }
@@ -3426,21 +3263,13 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
     // Pass 2, full DDC probe: cold cache (driver just loaded) or a sink that woke after the boot probe. A configured
     // name is pre-filtered on the cached connector, so the others cost no probe.
     dsyslog("vaapivideo/device: no connector candidate in the cached state -- forcing an EDID probe");
-    for (int i = 0; i < resources->count_connectors; ++i) {
-        if (!connectorName.empty()) {
-            const std::unique_ptr<drmModeConnector, FreeDrmConnector> cached{
-                drmModeGetConnectorCurrent(drmFd, resources->connectors[i])};
-            if (cached) {
-                const char *typeName = drmModeGetConnectorTypeName(cached->connector_type);
-                const auto name = std::format("{}-{}", typeName ? typeName : "Unknown", cached->connector_type_id);
-                if (name != connectorName) {
-                    continue;
-                }
-            }
+    for (const uint32_t id : connectorIds) {
+        if (const DrmConnectorPtr cached{drmModeGetConnectorCurrent(drmFd, id)};
+            cached && !connectorName.empty() && ConnectorName(*cached) != connectorName) {
+            continue;
         }
-        const std::unique_ptr<drmModeConnector, FreeDrmConnector> connector{
-            drmModeGetConnector(drmFd, resources->connectors[i])};
-        if (TryAcceptConnector(connector.get(), true, resources.get())) {
+        const DrmConnectorPtr connector{drmModeGetConnector(drmFd, id)};
+        if (connector && TryAcceptConnector(*connector, *resources, /*allowModeFallback=*/true)) {
             return true;
         }
     }
@@ -3455,84 +3284,26 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
     return false;
 }
 
-// The cached pass (allowModeFallback=false) accepts only an exact --resolution match, so a partial cached mode list
-// cannot lock in PREFERRED/first before the full EDID probe finds the operator's mode.
-[[nodiscard]] auto cVaapiDevice::TryAcceptConnector(drmModeConnector *connector, bool allowModeFallback,
-                                                    drmModeRes *resources) -> bool {
-    const auto targetWidth = vaapiConfig.display.GetWidth();
-    const auto targetHeight = vaapiConfig.display.GetHeight();
-    const auto targetRefreshHz = vaapiConfig.display.GetRefreshHz();
-
-    if (!connector || connector->connection != DRM_MODE_CONNECTED || connector->count_modes == 0) {
+[[nodiscard]] auto cVaapiDevice::TryAcceptConnector(const drmModeConnector &connector, const drmModeRes &resources,
+                                                    bool allowModeFallback) -> bool {
+    if (connector.connection != DRM_MODE_CONNECTED) {
         return false;
     }
-
-    // Kernel-style name ("HDMI-A-1", "DP-2"), matched against -c.
-    const char *typeName = drmModeGetConnectorTypeName(connector->connector_type);
-    const auto name = std::format("{}-{}", typeName ? typeName : "Unknown", connector->connector_type_id);
+    const std::string name = ConnectorName(connector);
     if (!connectorName.empty() && name != connectorName) {
         dsyslog("vaapivideo/device: skipping connector '%s' -- want '%s'", name.c_str(), connectorName.c_str());
         return false;
     }
-
-    // Match --resolution within its integer-Hz bucket (the loose tolerance), nearest true rate first: a connector often
-    // lists 59.94 AND 60.000, and drm_mode_vrefresh() rounds both to 60. Ties go to a PREFERRED timing.
-    const drmModeModeInfo *bestMode = nullptr;
-    uint32_t bestErrorPpm = 0;
-    for (int modeIndex = 0; modeIndex < connector->count_modes; ++modeIndex) {
-        const auto &mode = connector->modes[modeIndex];
-        if (mode.hdisplay != targetWidth || mode.vdisplay != targetHeight ||
-            (mode.flags & DRM_MODE_FLAG_3D_MASK) != 0) {
-            continue;
-        }
-        const uint32_t errorPpm = RateErrorPpm(ModeRefreshMilliHz(mode), targetRefreshHz * 1000U);
-        if (errorPpm > DEVICE_MODE_LOOSE_PPM) {
-            continue;
-        }
-        const bool preferred = (mode.type & DRM_MODE_TYPE_PREFERRED) != 0;
-        const bool bestPreferred = bestMode != nullptr && (bestMode->type & DRM_MODE_TYPE_PREFERRED) != 0;
-        if (bestMode == nullptr || errorPpm < bestErrorPpm ||
-            (errorPpm == bestErrorPpm && preferred && !bestPreferred)) {
-            bestMode = &mode;
-            bestErrorPpm = errorPpm;
-        }
-    }
-    bool modeFound = bestMode != nullptr;
-    if (modeFound) {
-        activeMode = *bestMode;
-    }
-    if (!modeFound) {
-        if (!allowModeFallback) {
-            return false;
-        }
-        for (int modeIndex = 0; modeIndex < connector->count_modes; ++modeIndex) {
-            if (connector->modes[modeIndex].type & DRM_MODE_TYPE_PREFERRED) {
-                activeMode = connector->modes[modeIndex];
-                modeFound = true;
-                break;
-            }
-        }
-        if (!modeFound) {
-            activeMode = connector->modes[0];
-        }
+    const drmModeModeInfo *const startMode = SelectStartMode(connector, allowModeFallback);
+    if (startMode == nullptr) {
+        return false;
     }
 
-    uint32_t localCrtc = 0;
-    std::unique_ptr<drmModeObjectProperties, FreeDrmObjectProperties> props{
-        drmModeObjectGetProperties(drmFd, connector->connector_id, DRM_MODE_OBJECT_CONNECTOR)};
-    if (props) {
-        for (uint32_t propIndex = 0; propIndex < props->count_props; ++propIndex) {
-            std::unique_ptr<drmModePropertyRes, FreeDrmProperty> prop{
-                drmModeGetProperty(drmFd, props->props[propIndex])};
-            // Not the legacy encoder_id walk, which can be stale on atomic drivers.
-            if (prop && std::strcmp(prop->name, "CRTC_ID") == 0) {
-                localCrtc = static_cast<uint32_t>(props->prop_values[propIndex]);
-                break;
-            }
-        }
-    }
+    // The property, not the legacy encoder_id, which can be stale on atomic drivers.
+    auto localCrtc = static_cast<uint32_t>(
+        cDrmProperties{drmFd, connector.connector_id, DRM_MODE_OBJECT_CONNECTOR}.GetValue("CRTC_ID"));
     if (localCrtc == 0) {
-        localCrtc = SelectIdleCrtc(drmFd, *resources, *connector);
+        localCrtc = SelectIdleCrtc(drmFd, resources, connector);
     }
     if (localCrtc == 0) {
         if (allowModeFallback) { // the final pass
@@ -3542,22 +3313,19 @@ auto cVaapiDevice::ResetHdmiAudio() -> void {
     }
 
     crtcId = localCrtc;
-    connectorId = connector->connector_id;
-    if (connectorName.empty()) {
-        connectorName = name;
-    }
+    connectorId = connector.connector_id;
+    connectorName = name;
 
     // The mode list serves runtime switching. Under displayModeMutex, as SVDRP MODE iterates it on its own thread.
     {
         const cMutexLock lock(&displayModeMutex);
-        defaultMode = activeMode;
-        connectorModes.assign(connector->modes, connector->modes + connector->count_modes);
+        defaultMode = *startMode;
+        connectorModes.assign(connector.modes, connector.modes + connector.count_modes);
         modeCandidates = BuildModeCandidates({connectorModes.data(), connectorModes.size()}, defaultMode);
     }
 
-    isyslog("vaapivideo/device: selected display %ux%u@%.3fHz -- connector='%s' connector_id=%u crtc_id=%u",
-            activeMode.hdisplay, activeMode.vdisplay, static_cast<double>(ModeRefreshMilliHz(activeMode)) / 1000.0,
-            name.c_str(), connectorId, crtcId);
+    isyslog("vaapivideo/device: selected display %s -- connector='%s' connector_id=%u crtc_id=%u",
+            FormatMode(defaultMode).c_str(), name.c_str(), connectorId, crtcId);
     LogModeCandidates({connectorModes.data(), connectorModes.size()}, {modeCandidates.data(), modeCandidates.size()});
     return true;
 }
@@ -3742,20 +3510,24 @@ auto cVaapiDevice::FlushPlayback() -> void {
     // silent. Safe against PlayAudio(): in replay both run under cDvbPlayer's thread lock, and audioDetectGen retires
     // any detection on other threads.
     ResetAudioCodecState();
+    FlushSubsystems(/*forSeek=*/false);
+}
 
+auto cVaapiDevice::FlushSubsystems(bool forSeek) -> void {
     // Keeps the display thread from re-presenting a surface the decoder flush is about to invalidate.
     if (display) [[likely]] {
         display->BeginStreamSwitch();
     }
-
     if (decoder) [[likely]] {
-        decoder->Clear();
+        if (forSeek) {
+            decoder->FlushForSeek();
+        } else {
+            decoder->Clear();
+        }
     }
-
     if (display) [[likely]] {
         display->EndStreamSwitch();
     }
-
     if (audioProcessor) [[likely]] {
         audioProcessor->Clear();
     }
@@ -3921,7 +3693,7 @@ auto cVaapiDevice::RefreshRadioSplash(bool force) -> void {
         return; // nothing changed since the last paint
     }
     // The depicted key only once the frame is queued, so a failed submit stays DIRTY.
-    const uint64_t gen = display ? display->GetModeGen() : 0;
+    const uint64_t gen = display ? display->GetOutput().gen : 0;
     if (SubmitBlackFrame(text)) {
         radioSplashEventId.store(splashEventId, std::memory_order_relaxed);
         radioSplashGen.store(gen, std::memory_order_relaxed);
@@ -3981,12 +3753,10 @@ auto cVaapiDevice::SubmitBlackFrame(std::string_view centerText) -> bool {
         dsyslog("vaapivideo/device: no black frame -- detached");
         return false;
     }
-    uint32_t outputWidth = 0;
-    uint32_t outputHeight = 0;
-    display->GetOutputGeometry(outputWidth, outputHeight);
-    const auto w = static_cast<int>(outputWidth);
-    const auto h = static_cast<int>(outputHeight);
-    const auto canvas = AllocateBlackCanvas(w, h, AV_PIX_FMT_NV12); // nullptr before a mode is set
+    const auto output = display->GetOutput();
+    const auto w = static_cast<int>(output.width);
+    const auto h = static_cast<int>(output.height);
+    const auto canvas = AllocateBlackCanvas(w, h, AV_PIX_FMT_NV12);
     if (!canvas) [[unlikely]] {
         dsyslog("vaapivideo/device: no black frame -- cannot create a %dx%d canvas", w, h);
         return false;

@@ -20,6 +20,7 @@
 #include "src/config.h"
 #include "src/device.h"
 #include "src/hyperion.h"
+#include "src/kms.h"
 #include "src/mediaplayer.h"
 #include "src/osd.h"
 #include "src/pip.h"
@@ -46,9 +47,6 @@
 #include <getopt.h>
 #include <strings.h>
 #include <unistd.h>
-
-// DRM/KMS
-#include <xf86drm.h>
 
 // FFmpeg
 #pragma GCC diagnostic push
@@ -198,163 +196,105 @@ class cMenuSetupVaapi : public cMenuSetupPage {
             hyperionServerRefused = true;
             return;
         }
-        // Compare BEFORE the stores, so a bare OK does not rebuild the filters, which glitches. A strength counts only
-        // while its mode is Hw: the other modes ignore it.
-        const bool postProcChanged =
-            vaapiConfig.deband.load(std::memory_order_relaxed) != (editDeband != 0) ||
-            static_cast<int>(vaapiConfig.deepColor.load(std::memory_order_relaxed)) != editDeepColor ||
-            static_cast<int>(vaapiConfig.deintMode.load(std::memory_order_relaxed)) != editDeintMode ||
-            static_cast<int>(vaapiConfig.denoiseMode.load(std::memory_order_relaxed)) != editDenoiseMode ||
-            (editDenoiseMode == static_cast<int>(DenoiseMode::Hw) &&
-             vaapiConfig.denoiseLevel.load(std::memory_order_relaxed) != editDenoiseLevel) ||
-            static_cast<int>(vaapiConfig.scaleMode.load(std::memory_order_relaxed)) != editScaleMode ||
-            static_cast<int>(vaapiConfig.sharpenMode.load(std::memory_order_relaxed)) != editSharpenMode ||
-            (editSharpenMode == static_cast<int>(SharpenMode::Hw) &&
-             vaapiConfig.sharpenLevel.load(std::memory_order_relaxed) != editSharpenLevel);
-
-        // Same for the display mode: a modeset costs a second of black on HDMI.
-        const bool displayModeChanged =
-            vaapiConfig.matchRefreshRate.load(std::memory_order_relaxed) != (editMatchRefreshRate != 0) ||
-            vaapiConfig.matchResolution.load(std::memory_order_relaxed) != (editMatchResolution != 0) ||
-            static_cast<int>(vaapiConfig.maxRefreshRate.load(std::memory_order_relaxed)) != editMaxRefreshRate ||
-            static_cast<int>(vaapiConfig.minResolution.load(std::memory_order_relaxed)) != editMinResolution ||
-            vaapiConfig.modeSwitchLiveTv.load(std::memory_order_relaxed) != (editModeSwitchLiveTv != 0) ||
-            vaapiConfig.modeSwitchMediaplayer.load(std::memory_order_relaxed) != (editModeSwitchMediaplayer != 0) ||
-            vaapiConfig.modeSwitchReplay.load(std::memory_order_relaxed) != (editModeSwitchReplay != 0);
-
-        // Only the level in use warrants a rebuild.
-        const int activeZoom = vaapiConfig.zoomActive.load(std::memory_order_relaxed);
-        bool activePresetChanged = false;
-        if (activeZoom >= 1 && activeZoom <= CONFIG_ZOOM_PRESET_COUNT) {
-            activePresetChanged =
-                editZoomLevel.at(static_cast<size_t>(activeZoom - 1)) != vaapiConfig.GetZoomLevelOfStop(activeZoom);
-        }
+        // Each group applies only if one of its settings changed: a bare OK must neither rebuild the filters, which
+        // glitches, nor set a mode, which costs a second of black on HDMI.
 
         // --- Audio ---
-        const PassthroughMode prevPassthrough = vaapiConfig.passthroughMode.exchange(
-            static_cast<PassthroughMode>(editPassthroughMode), std::memory_order_relaxed);
-        vaapiConfig.pcmChannelMode.store(static_cast<PcmChannelMode>(editPcmChannelMode), std::memory_order_relaxed);
-        vaapiConfig.pcmLatency.store(editPcmLatency, std::memory_order_relaxed);
-        vaapiConfig.passthroughLatency.store(editPassthroughLatency, std::memory_order_relaxed);
-        SetupStore("PassthroughMode", editPassthroughMode);
-        SetupStore("PcmChannelMode", editPcmChannelMode);
-        SetupStore("PcmLatency", editPcmLatency);
-        SetupStore("PassthroughLatency", editPassthroughLatency);
+        const PassthroughMode prevPassthrough = vaapiConfig.passthroughMode.load(std::memory_order_relaxed);
+        const bool passthroughChanged =
+            StoreSetting("PassthroughMode", vaapiConfig.passthroughMode, editPassthroughMode);
+        (void)StoreSetting("PcmChannelMode", vaapiConfig.pcmChannelMode, editPcmChannelMode);
+        (void)StoreSetting("PcmLatency", vaapiConfig.pcmLatency, editPcmLatency);
+        (void)StoreSetting("PassthroughLatency", vaapiConfig.passthroughLatency, editPassthroughLatency);
 
         // --- Video ---
-        vaapiConfig.deintMode.store(static_cast<DeintMode>(editDeintMode), std::memory_order_relaxed);
-        vaapiConfig.denoiseMode.store(static_cast<DenoiseMode>(editDenoiseMode), std::memory_order_relaxed);
-        vaapiConfig.denoiseLevel.store(editDenoiseLevel, std::memory_order_relaxed);
-        vaapiConfig.deband.store(editDeband != 0, std::memory_order_relaxed);
-        vaapiConfig.scaleMode.store(static_cast<ScaleMode>(editScaleMode), std::memory_order_relaxed);
-        vaapiConfig.sharpenMode.store(static_cast<SharpenMode>(editSharpenMode), std::memory_order_relaxed);
-        vaapiConfig.sharpenLevel.store(editSharpenLevel, std::memory_order_relaxed);
-        const HdrMode prevHdrMode =
-            vaapiConfig.hdrMode.exchange(static_cast<HdrMode>(editHdrMode), std::memory_order_relaxed);
-        vaapiConfig.deepColor.store(static_cast<DeepColorMode>(editDeepColor), std::memory_order_relaxed);
-        SetupStore("DeinterlaceMode", editDeintMode);
-        SetupStore("DenoiseMode", editDenoiseMode);
-        SetupStore("DenoiseLevel", editDenoiseLevel);
-        SetupStore("Deband", editDeband);
-        SetupStore("ScaleMode", editScaleMode);
-        SetupStore("SharpenMode", editSharpenMode);
-        SetupStore("SharpenLevel", editSharpenLevel);
-        SetupStore("HdrMode", editHdrMode);
-        SetupStore("DeepColor", editDeepColor);
+        // A strength counts only while its mode is Hw: the other modes ignore it.
+        bool filtersChanged = StoreSetting("DeinterlaceMode", vaapiConfig.deintMode, editDeintMode);
+        filtersChanged |= StoreSetting("DenoiseMode", vaapiConfig.denoiseMode, editDenoiseMode);
+        filtersChanged |= StoreSetting("DenoiseLevel", vaapiConfig.denoiseLevel, editDenoiseLevel) &&
+                          editDenoiseMode == static_cast<int>(DenoiseMode::Hw);
+        filtersChanged |= StoreSetting("Deband", vaapiConfig.deband, editDeband);
+        filtersChanged |= StoreSetting("ScaleMode", vaapiConfig.scaleMode, editScaleMode);
+        filtersChanged |= StoreSetting("SharpenMode", vaapiConfig.sharpenMode, editSharpenMode);
+        filtersChanged |= StoreSetting("SharpenLevel", vaapiConfig.sharpenLevel, editSharpenLevel) &&
+                          editSharpenMode == static_cast<int>(SharpenMode::Hw);
+        const bool hdrChanged = StoreSetting("HdrMode", vaapiConfig.hdrMode, editHdrMode);
+        filtersChanged |= StoreSetting("DeepColor", vaapiConfig.deepColor, editDeepColor);
 
         // --- Display mode ---
-        vaapiConfig.matchRefreshRate.store(editMatchRefreshRate != 0, std::memory_order_relaxed);
-        vaapiConfig.matchResolution.store(editMatchResolution != 0, std::memory_order_relaxed);
-        vaapiConfig.minResolution.store(static_cast<MinResolutionMode>(editMinResolution), std::memory_order_relaxed);
-        vaapiConfig.maxRefreshRate.store(static_cast<MaxRefreshMode>(editMaxRefreshRate), std::memory_order_relaxed);
-        vaapiConfig.modeSwitchLiveTv.store(editModeSwitchLiveTv != 0, std::memory_order_relaxed);
-        vaapiConfig.modeSwitchReplay.store(editModeSwitchReplay != 0, std::memory_order_relaxed);
-        vaapiConfig.modeSwitchMediaplayer.store(editModeSwitchMediaplayer != 0, std::memory_order_relaxed);
-        SetupStore("MatchRefreshRate", editMatchRefreshRate);
-        SetupStore("MatchResolution", editMatchResolution);
-        SetupStore("MinResolution", editMinResolution);
-        SetupStore("MaxRefreshRate", editMaxRefreshRate);
-        SetupStore("ModeSwitchLiveTv", editModeSwitchLiveTv);
-        SetupStore("ModeSwitchReplay", editModeSwitchReplay);
-        SetupStore("ModeSwitchMediaplayer", editModeSwitchMediaplayer);
+        bool modeChanged = StoreSetting("MatchRefreshRate", vaapiConfig.matchRefreshRate, editMatchRefreshRate);
+        modeChanged |= StoreSetting("MatchResolution", vaapiConfig.matchResolution, editMatchResolution);
+        modeChanged |= StoreSetting("MinResolution", vaapiConfig.minResolution, editMinResolution);
+        modeChanged |= StoreSetting("MaxRefreshRate", vaapiConfig.maxRefreshRate, editMaxRefreshRate);
+        modeChanged |= StoreSetting("ModeSwitchLiveTv", vaapiConfig.modeSwitchLiveTv, editModeSwitchLiveTv);
+        modeChanged |= StoreSetting("ModeSwitchReplay", vaapiConfig.modeSwitchReplay, editModeSwitchReplay);
+        modeChanged |=
+            StoreSetting("ModeSwitchMediaplayer", vaapiConfig.modeSwitchMediaplayer, editModeSwitchMediaplayer);
 
         // --- Zoom ---
-        // Only the levels persist; zoomActive is transient.
+        // Only the levels persist; zoomActive is transient, and only its level warrants a rebuild.
+        const int activeZoom = vaapiConfig.zoomActive.load(std::memory_order_relaxed);
+        bool activeZoomChanged = false;
         for (size_t i = 0; i < editZoomLevel.size(); ++i) {
-            vaapiConfig.zoomLevel.at(i).store(editZoomLevel.at(i), std::memory_order_relaxed);
-            SetupStore(*cString::sprintf("Zoom%zu", i + 1), editZoomLevel.at(i));
+            activeZoomChanged |=
+                StoreSetting(*cString::sprintf("Zoom%zu", i + 1), vaapiConfig.zoomLevel.at(i), editZoomLevel.at(i)) &&
+                static_cast<int>(i) + 1 == activeZoom;
         }
 
         // --- Picture in picture ---
         // An open window takes a new size, margin or opacity with its next picture.
-        vaapiConfig.pipSize.store(editPipSize, std::memory_order_relaxed);
-        const PipPosition prevPipPosition =
-            vaapiConfig.pipPosition.exchange(static_cast<PipPosition>(editPipPosition), std::memory_order_relaxed);
-        vaapiConfig.pipMargin.store(editPipMargin, std::memory_order_relaxed);
-        vaapiConfig.pipOpacity.store(editPipOpacity, std::memory_order_relaxed);
-        SetupStore("PipSize", editPipSize);
-        SetupStore("PipPosition", editPipPosition);
-        SetupStore("PipMargin", editPipMargin);
-        SetupStore("PipOpacity", editPipOpacity);
+        (void)StoreSetting("PipSize", vaapiConfig.pipSize, editPipSize);
+        const bool pipPositionChanged = StoreSetting("PipPosition", vaapiConfig.pipPosition, editPipPosition);
+        (void)StoreSetting("PipMargin", vaapiConfig.pipMargin, editPipMargin);
+        (void)StoreSetting("PipOpacity", vaapiConfig.pipOpacity, editPipOpacity);
 
         // --- Ambient light ---
         // The client picks both up within a second, reconnecting for a new server; an emptied field means the default.
-        vaapiConfig.hyperion.store(editHyperion != 0, std::memory_order_relaxed);
-        SetupStore("Hyperion", editHyperion);
+        (void)StoreSetting("Hyperion", vaapiConfig.hyperion, editHyperion);
         SetupStore("HyperionServer", vaapiConfig.GetHyperionServer().c_str());
 
         // --- General ---
-        vaapiConfig.clearOnChannelSwitch.store(editClearOnChannelSwitch != 0, std::memory_order_relaxed);
-        vaapiConfig.quickAction.store(static_cast<QuickAction>(editQuickAction), std::memory_order_relaxed);
-        SetupStore("ClearOnChannelSwitch", editClearOnChannelSwitch);
-        SetupStore("QuickAction", editQuickAction);
+        (void)StoreSetting("ClearOnChannelSwitch", vaapiConfig.clearOnChannelSwitch, editClearOnChannelSwitch);
+        (void)StoreSetting("QuickAction", vaapiConfig.quickAction, editQuickAction);
+
+        // A menu change bypasses SetupParse() and would leave no trace in the log.
+        isyslog("vaapivideo: setup changed -- %s", vaapiConfig.BuildSummary().c_str());
 
         // --- Apply ---
-        // A changed live preset acts now, not at the next zoom or content event; one set to 0 turns zoom off. The page
-        // holds no device pointer, hence cDevice::PrimaryDevice().
-        if (activePresetChanged) {
-            if (auto *device = dynamic_cast<cVaapiDevice *>(cDevice::PrimaryDevice()); device != nullptr) {
-                if (editZoomLevel.at(static_cast<size_t>(activeZoom - 1)) <= 0) {
-                    (void)device->SetZoom(0);
-                } else {
-                    device->RefreshZoom();
-                }
+        auto *const device = dynamic_cast<cVaapiDevice *>(cDevice::PrimaryDevice()); // the page holds no device pointer
+        if (device == nullptr) {
+            return;
+        }
+        // A changed live preset acts now, not at the next zoom or content event; one set to 0 turns zoom off.
+        if (activeZoomChanged) {
+            if (vaapiConfig.GetZoomLevelOfStop(activeZoom) <= 0) {
+                (void)device->SetZoom(0);
+            } else {
+                device->RefreshZoom();
             }
         }
         // An unchanged corner leaves the window where the PIP menu moved it.
-        if (static_cast<int>(prevPipPosition) != editPipPosition) {
-            if (const auto *device = dynamic_cast<cVaapiDevice *>(cDevice::PrimaryDevice()); device != nullptr) {
-                device->GetPip().ResetPosition();
-            }
+        if (pipPositionChanged) {
+            device->GetPip().ResetPosition();
         }
         // Rebuilds only the filter graph. The 10-bit setting also moves the link depth, which the display applies with
         // its next video commit.
-        if (postProcChanged) {
-            if (auto *device = dynamic_cast<cVaapiDevice *>(cDevice::PrimaryDevice()); device != nullptr) {
-                device->RefreshVideoFilters();
-            }
+        if (filtersChanged) {
+            device->RefreshVideoFilters();
         }
         // Runs the last published format through the new policy, or the output would stay on the last match.
-        if (displayModeChanged) {
-            if (auto *device = dynamic_cast<cVaapiDevice *>(cDevice::PrimaryDevice()); device != nullptr) {
-                device->ReevaluateDisplayMode();
-            }
+        if (modeChanged) {
+            device->ReevaluateDisplayMode();
         }
         // Nothing else repaints a held picture before the next one.
-        if (static_cast<int>(prevHdrMode) != editHdrMode) {
-            if (auto *device = dynamic_cast<cVaapiDevice *>(cDevice::PrimaryDevice()); device != nullptr) {
-                device->RepaintHeldStill();
-            }
+        if (hdrChanged) {
+            device->RepaintHeldStill();
         }
         // Audio otherwise re-reads the mode only at the next codec change. The quick toggle restores a previous non-off
         // mode.
-        if (static_cast<int>(prevPassthrough) != editPassthroughMode) {
-            if (auto *device = dynamic_cast<cVaapiDevice *>(cDevice::PrimaryDevice()); device != nullptr) {
-                device->RefreshPassthrough(prevPassthrough);
-            }
+        if (passthroughChanged) {
+            device->RefreshPassthrough(prevPassthrough);
         }
-        // A menu change bypasses SetupParse() and would leave no trace in the log.
-        isyslog("vaapivideo: setup changed -- %s", vaapiConfig.BuildSummary().c_str());
     }
 
   private:
@@ -456,6 +396,15 @@ class cMenuSetupVaapi : public cMenuSetupPage {
         Add(new cMenuEditBoolItem(tr("Black on channel switch"), &editClearOnChannelSwitch, off, on));
         // Anything but off hides the main-menu entry the next time VDR builds that menu, which is on every open.
         Add(new cMenuEditStraItem(tr("Quick action"), &editQuickAction, kQuickActionCount, quickActionLabels.data()));
+    }
+
+    // ========================================================================
+    // === SETTINGS ===
+    // ========================================================================
+    /// Moves a scratch value to its setting and to setup.conf. Returns true if it differs from the one before.
+    template <typename T> [[nodiscard]] auto StoreSetting(const char *key, std::atomic<T> &setting, int value) -> bool {
+        SetupStore(key, value);
+        return static_cast<int>(setting.exchange(static_cast<T>(value), std::memory_order_relaxed)) != value;
     }
 
     // ========================================================================
@@ -1660,23 +1609,14 @@ auto cVaapiVideoPlugin::ResolveDrmDevice() const -> cString {
     }
     const int card0Error = errno; // mostly ENOENT: the boot framebuffer (simpledrm) took number 0 and is gone
 
-    cDrmDevices drmEnum;
-    if (!drmEnum.Enumerate()) {
-        esyslog("vaapivideo: cannot enumerate DRM devices -- pass one with -d /dev/dri/cardN");
+    const std::string path = FindPrimaryNode();
+    if (path.empty()) {
+        esyslog("vaapivideo: no DRM device with a primary node -- check 'ls -l /dev/dri/'");
         return {};
     }
-
-    for (const auto &drmDevice : drmEnum) {
-        if (drmDevice && (drmDevice->available_nodes & (1 << DRM_NODE_PRIMARY))) {
-            const char *primaryNode = drmDevice->nodes[DRM_NODE_PRIMARY];
-            dsyslog("vaapivideo: using '%s' -- first DRM device found, cannot use '/dev/dri/card0': %s", primaryNode,
-                    std::strerror(card0Error));
-            return primaryNode;
-        }
-    }
-
-    esyslog("vaapivideo: no DRM device with a primary node -- check 'ls -l /dev/dri/'");
-    return {};
+    dsyslog("vaapivideo: using '%s' -- first DRM device found, cannot use '/dev/dri/card0': %s", path.c_str(),
+            std::strerror(card0Error));
+    return path.c_str();
 }
 
 } // namespace

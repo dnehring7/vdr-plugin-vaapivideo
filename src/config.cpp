@@ -357,44 +357,53 @@ auto RejectValue(const char *key, const char *value, std::string_view why) -> vo
             static_cast<int>(why.size()), why.data());
 }
 
-/// Accepts only VDR's 0 and 1: anything else is a corrupt line, not a false.
-auto ParseBoolValue(const char *key, const char *value, std::atomic<bool> &target) -> void {
-    const std::string_view text{value};
-    if (text != "0" && text != "1") [[unlikely]] {
-        RejectValue(key, value, "is not 0 or 1");
-        return;
-    }
-    target.store(text == "1", std::memory_order_relaxed);
-}
+/// One setup.conf line. Each Read...() returns true if the line has its key, also when the value was rejected.
+struct SetupLine {
+    /// Compared case-insensitively like VDR's own lookup (cSetupLine::Compare): exact matching would ignore a
+    /// hand-edited key that Store() then updates.
+    const char *name;
+    const char *value; ///< As in the file
 
-/// Relaxed store: every consumer re-reads the value on its own (latency per frame, zoom and strengths per graph build).
-auto ParseBoundedIntValue(const char *key, const char *value, std::atomic<int> &target, int min, int max) -> void {
-    const auto parsed = ParseWholeInt(value);
-    if (!parsed) [[unlikely]] {
-        RejectValue(key, value, "is not a number");
-        return;
-    }
-    if (*parsed < min || *parsed > max) [[unlikely]] {
-        RejectValue(key, value, std::format("is outside [{},{}]", min, max));
-        return;
-    }
-    target.store(*parsed, std::memory_order_relaxed);
-}
+    [[nodiscard]] auto HasKey(const char *key) const -> bool { return strcasecmp(name, key) == 0; } ///< Compares name
 
-/// The setup menu writes enum indices contiguous from zero, so @p count alone bounds them.
-template <typename EnumT>
-auto ParseEnumValue(const char *key, const char *value, std::atomic<EnumT> &target, int count) -> void {
-    const auto parsed = ParseWholeInt(value);
-    if (!parsed) [[unlikely]] {
-        RejectValue(key, value, "is not a number");
-        return;
+    /// Accepts only VDR's 0 and 1: anything else is a corrupt line, not a false.
+    [[nodiscard]] auto ReadBool(const char *key, std::atomic<bool> &target) const -> bool {
+        if (!HasKey(key)) {
+            return false;
+        }
+        const std::string_view text{value};
+        if (text == "0" || text == "1") [[likely]] {
+            target.store(text == "1", std::memory_order_relaxed);
+        } else {
+            RejectValue(key, value, "is not 0 or 1");
+        }
+        return true;
     }
-    if (*parsed < 0 || *parsed >= count) [[unlikely]] {
-        RejectValue(key, value, std::format("is outside [0,{}]", count - 1));
-        return;
+
+    /// The setup menu writes enum indices contiguous from zero, so @p count alone bounds them.
+    template <typename EnumT>
+    [[nodiscard]] auto ReadEnum(const char *key, std::atomic<EnumT> &target, int count) const -> bool {
+        return ReadInt(key, target, 0, count - 1);
     }
-    target.store(static_cast<EnumT>(*parsed), std::memory_order_relaxed);
-}
+
+    /// Relaxed store: every consumer re-reads the value on its own (latency per frame, zoom and strengths per graph
+    /// build).
+    template <typename T>
+    [[nodiscard]] auto ReadInt(const char *key, std::atomic<T> &target, int min, int max) const -> bool {
+        if (!HasKey(key)) {
+            return false;
+        }
+        const auto parsed = ParseWholeInt(value);
+        if (!parsed) [[unlikely]] {
+            RejectValue(key, value, "is not a number");
+        } else if (*parsed < min || *parsed > max) [[unlikely]] {
+            RejectValue(key, value, std::format("is outside [{},{}]", min, max));
+        } else {
+            target.store(static_cast<T>(*parsed), std::memory_order_relaxed);
+        }
+        return true;
+    }
+};
 
 } // namespace
 
@@ -474,133 +483,60 @@ auto VaapiConfig::SetHyperionStatus(HyperionStatus status) -> void {
         return false;
     }
 
-    // Case-insensitive like VDR's own lookup (cSetupLine::Compare): exact matching would ignore a hand-edited key that
-    // Store() then updates. The spellings must match the SetupStore() calls (vaapivideo.cpp, mediaplayer.cpp), or a
-    // setting is lost silently.
+    // The spellings must match the stores (vaapivideo.cpp, mediaplayer.cpp), or a setting is lost silently.
+    const SetupLine line{.name = name, .value = value};
 
     // --- Audio ---
-    if (strcasecmp(name, "PassthroughMode") == 0) {
-        ParseEnumValue("PassthroughMode", value, passthroughMode, CONFIG_PASSTHROUGH_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "PcmChannelMode") == 0) {
-        ParseEnumValue("PcmChannelMode", value, pcmChannelMode, CONFIG_PCM_CHANNEL_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "PcmLatency") == 0) {
-        ParseBoundedIntValue("PcmLatency", value, pcmLatency, CONFIG_AUDIO_LATENCY_MIN_MS, CONFIG_AUDIO_LATENCY_MAX_MS);
-        return true;
-    }
-    if (strcasecmp(name, "PassthroughLatency") == 0) {
-        ParseBoundedIntValue("PassthroughLatency", value, passthroughLatency, CONFIG_AUDIO_LATENCY_MIN_MS,
-                             CONFIG_AUDIO_LATENCY_MAX_MS);
+    if (line.ReadEnum("PassthroughMode", passthroughMode, CONFIG_PASSTHROUGH_MODE_COUNT) ||
+        line.ReadEnum("PcmChannelMode", pcmChannelMode, CONFIG_PCM_CHANNEL_MODE_COUNT) ||
+        line.ReadInt("PcmLatency", pcmLatency, CONFIG_AUDIO_LATENCY_MIN_MS, CONFIG_AUDIO_LATENCY_MAX_MS) ||
+        line.ReadInt("PassthroughLatency", passthroughLatency, CONFIG_AUDIO_LATENCY_MIN_MS,
+                     CONFIG_AUDIO_LATENCY_MAX_MS)) {
         return true;
     }
 
     // --- Video ---
-    if (strcasecmp(name, "DeinterlaceMode") == 0) {
-        ParseEnumValue("DeinterlaceMode", value, deintMode, CONFIG_DEINT_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "DenoiseMode") == 0) {
-        ParseEnumValue("DenoiseMode", value, denoiseMode, CONFIG_DENOISE_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "DenoiseLevel") == 0) {
-        ParseBoundedIntValue("DenoiseLevel", value, denoiseLevel, CONFIG_DENOISE_LEVEL_MIN, CONFIG_DENOISE_LEVEL_MAX);
-        return true;
-    }
-    if (strcasecmp(name, "Deband") == 0) {
-        ParseBoolValue("Deband", value, deband);
-        return true;
-    }
-    if (strcasecmp(name, "ScaleMode") == 0) {
-        ParseEnumValue("ScaleMode", value, scaleMode, CONFIG_SCALE_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "SharpenMode") == 0) {
-        ParseEnumValue("SharpenMode", value, sharpenMode, CONFIG_SHARPEN_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "SharpenLevel") == 0) {
-        ParseBoundedIntValue("SharpenLevel", value, sharpenLevel, CONFIG_SHARPEN_LEVEL_MIN, CONFIG_SHARPEN_LEVEL_MAX);
-        return true;
-    }
-    if (strcasecmp(name, "HdrMode") == 0) {
-        ParseEnumValue("HdrMode", value, hdrMode, CONFIG_HDR_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "DeepColor") == 0) {
-        ParseEnumValue("DeepColor", value, deepColor, CONFIG_DEEP_COLOR_MODE_COUNT);
+    if (line.ReadEnum("DeinterlaceMode", deintMode, CONFIG_DEINT_MODE_COUNT) ||
+        line.ReadEnum("DenoiseMode", denoiseMode, CONFIG_DENOISE_MODE_COUNT) ||
+        line.ReadInt("DenoiseLevel", denoiseLevel, CONFIG_DENOISE_LEVEL_MIN, CONFIG_DENOISE_LEVEL_MAX) ||
+        line.ReadBool("Deband", deband) || line.ReadEnum("ScaleMode", scaleMode, CONFIG_SCALE_MODE_COUNT) ||
+        line.ReadEnum("SharpenMode", sharpenMode, CONFIG_SHARPEN_MODE_COUNT) ||
+        line.ReadInt("SharpenLevel", sharpenLevel, CONFIG_SHARPEN_LEVEL_MIN, CONFIG_SHARPEN_LEVEL_MAX) ||
+        line.ReadEnum("HdrMode", hdrMode, CONFIG_HDR_MODE_COUNT) ||
+        line.ReadEnum("DeepColor", deepColor, CONFIG_DEEP_COLOR_MODE_COUNT)) {
         return true;
     }
 
     // --- Display mode ---
-    if (strcasecmp(name, "MatchRefreshRate") == 0) {
-        ParseBoolValue("MatchRefreshRate", value, matchRefreshRate);
-        return true;
-    }
-    if (strcasecmp(name, "MatchResolution") == 0) {
-        ParseBoolValue("MatchResolution", value, matchResolution);
-        return true;
-    }
-    if (strcasecmp(name, "MinResolution") == 0) {
-        ParseEnumValue("MinResolution", value, minResolution, CONFIG_MIN_RESOLUTION_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "MaxRefreshRate") == 0) {
-        ParseEnumValue("MaxRefreshRate", value, maxRefreshRate, CONFIG_MAX_REFRESH_MODE_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "ModeSwitchLiveTv") == 0) {
-        ParseBoolValue("ModeSwitchLiveTv", value, modeSwitchLiveTv);
-        return true;
-    }
-    if (strcasecmp(name, "ModeSwitchReplay") == 0) {
-        ParseBoolValue("ModeSwitchReplay", value, modeSwitchReplay);
-        return true;
-    }
-    if (strcasecmp(name, "ModeSwitchMediaplayer") == 0) {
-        ParseBoolValue("ModeSwitchMediaplayer", value, modeSwitchMediaplayer);
+    if (line.ReadBool("MatchRefreshRate", matchRefreshRate) || line.ReadBool("MatchResolution", matchResolution) ||
+        line.ReadEnum("MinResolution", minResolution, CONFIG_MIN_RESOLUTION_MODE_COUNT) ||
+        line.ReadEnum("MaxRefreshRate", maxRefreshRate, CONFIG_MAX_REFRESH_MODE_COUNT) ||
+        line.ReadBool("ModeSwitchLiveTv", modeSwitchLiveTv) || line.ReadBool("ModeSwitchReplay", modeSwitchReplay) ||
+        line.ReadBool("ModeSwitchMediaplayer", modeSwitchMediaplayer)) {
         return true;
     }
 
     // --- Zoom ---
-    // Written by the SetupStore() loop in vaapivideo.cpp.
-    static_assert(CONFIG_ZOOM_PRESET_COUNT <= 9, "key decode below reads a single preset digit");
-    if (strncasecmp(name, "Zoom", 4) == 0 && name[4] != '\0' && name[5] == '\0') {
-        const int preset = name[4] - '1';
-        if (preset >= 0 && preset < CONFIG_ZOOM_PRESET_COUNT) {
-            ParseBoundedIntValue(name, value, zoomLevel.at(static_cast<size_t>(preset)), CONFIG_ZOOM_LEVEL_MIN,
-                                 CONFIG_ZOOM_LEVEL_MAX);
+    for (size_t i = 0; i < zoomLevel.size(); ++i) {
+        if (line.ReadInt(std::format("Zoom{}", i + 1).c_str(), zoomLevel.at(i), CONFIG_ZOOM_LEVEL_MIN,
+                         CONFIG_ZOOM_LEVEL_MAX)) {
             return true;
         }
     }
 
     // --- Picture in picture ---
-    if (strcasecmp(name, "PipSize") == 0) {
-        ParseBoundedIntValue("PipSize", value, pipSize, CONFIG_PIP_SIZE_MIN, CONFIG_PIP_SIZE_MAX);
-        return true;
-    }
-    if (strcasecmp(name, "PipPosition") == 0) {
-        ParseEnumValue("PipPosition", value, pipPosition, CONFIG_PIP_POSITION_COUNT);
-        return true;
-    }
-    if (strcasecmp(name, "PipMargin") == 0) {
-        ParseBoundedIntValue("PipMargin", value, pipMargin, CONFIG_PIP_MARGIN_MIN, CONFIG_PIP_MARGIN_MAX);
-        return true;
-    }
-    if (strcasecmp(name, "PipOpacity") == 0) {
-        ParseBoundedIntValue("PipOpacity", value, pipOpacity, CONFIG_PIP_OPACITY_MIN, CONFIG_PIP_OPACITY_MAX);
+    if (line.ReadInt("PipSize", pipSize, CONFIG_PIP_SIZE_MIN, CONFIG_PIP_SIZE_MAX) ||
+        line.ReadEnum("PipPosition", pipPosition, CONFIG_PIP_POSITION_COUNT) ||
+        line.ReadInt("PipMargin", pipMargin, CONFIG_PIP_MARGIN_MIN, CONFIG_PIP_MARGIN_MAX) ||
+        line.ReadInt("PipOpacity", pipOpacity, CONFIG_PIP_OPACITY_MIN, CONFIG_PIP_OPACITY_MAX)) {
         return true;
     }
 
     // --- Ambient light ---
-    if (strcasecmp(name, "Hyperion") == 0) {
-        ParseBoolValue("Hyperion", value, hyperion);
+    if (line.ReadBool("Hyperion", hyperion)) {
         return true;
     }
-    if (strcasecmp(name, "HyperionServer") == 0) {
+    if (line.HasKey("HyperionServer")) {
         if (!SetHyperionServer(value)) [[unlikely]] {
             RejectValue("HyperionServer", value, "is not a host[:port] with a port of 1 to 65535");
         }
@@ -608,12 +544,8 @@ auto VaapiConfig::SetHyperionStatus(HyperionStatus status) -> void {
     }
 
     // --- General ---
-    if (strcasecmp(name, "ClearOnChannelSwitch") == 0) {
-        ParseBoolValue("ClearOnChannelSwitch", value, clearOnChannelSwitch);
-        return true;
-    }
-    if (strcasecmp(name, "QuickAction") == 0) {
-        ParseEnumValue("QuickAction", value, quickAction, CONFIG_QUICK_ACTION_COUNT);
+    if (line.ReadBool("ClearOnChannelSwitch", clearOnChannelSwitch) ||
+        line.ReadEnum("QuickAction", quickAction, CONFIG_QUICK_ACTION_COUNT)) {
         return true;
     }
 

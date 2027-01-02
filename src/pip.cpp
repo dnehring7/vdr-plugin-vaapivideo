@@ -557,20 +557,17 @@ auto cVaapiPip::DecodePes(std::span<const uint8_t> data) -> void {
 }
 
 [[nodiscard]] auto cVaapiPip::PrepareChain(AVFrame *frame) -> bool {
-    uint32_t screenWidth = 0;
-    uint32_t screenHeight = 0;
-    display->GetOutputGeometry(screenWidth, screenHeight);
-    const AspectRatio pixelAspect = display->GetOutputPixelAspect();
+    const auto output = display->GetOutput();
     const auto percent = static_cast<uint32_t>(vaapiConfig.pipSize.load(std::memory_order_relaxed));
     const StreamHdrKind hdrKind = display->GetActiveHdrKind();
     const ChainFormat wanted{
-        .boxHeight = screenHeight * percent / 100,
-        .boxWidth = screenWidth * percent / 100,
+        .boxHeight = output.height * percent / 100,
+        .boxWidth = output.width * percent / 100,
         .hdrKind = hdrKind,
         .hdrPassthrough = hdrKind != StreamHdrKind::Sdr && ClassifyHdrKind(frame) == hdrKind,
         .interlaced = chainFormat.interlaced || WantsDeinterlace(frame, streamInterlaced),
-        .outputPixelAspectDen = pixelAspect.den,
-        .outputPixelAspectNum = pixelAspect.num,
+        .outputPixelAspectDen = output.pixelAspect.den,
+        .outputPixelAspectNum = output.pixelAspect.num,
         .source = FrameFormatOf(frame),
         .surfacePool = frame->hw_frames_ctx != nullptr ? frame->hw_frames_ctx->data : nullptr,
     };

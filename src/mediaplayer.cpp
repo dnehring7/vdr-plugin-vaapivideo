@@ -27,6 +27,7 @@
 #include "config.h"
 #include "device.h"
 #include "image.h"
+#include "kms.h"
 #include "stream.h"
 #include "subtitle.h"
 
@@ -1572,15 +1573,6 @@ auto cVaapiMediaSource::FillStreamInfo() -> void {
     if (!formatCtx) [[unlikely]] {
         return;
     }
-    videoInfo = VideoStreamInfo{};
-    audioInfo = AudioStreamInfo{};
-    videoExtradataStorage.clear();
-    audioTracks.clear();
-    currentAudioTrack = -1;
-    subtitleTracks.clear();
-    currentSubtitleTrack = -1;
-    subtitleStreamIndex = -1;
-    subtitleTimeBase = AVRational{.num = 1, .den = 90000};
 
     // One guarded load, for -Wnull-dereference.
     const AVStream *videoStream = videoStreamIndex >= 0 ? formatCtx->streams[videoStreamIndex] : nullptr;
